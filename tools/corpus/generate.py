@@ -32,11 +32,14 @@ def main():
     ap.add_argument('--out', default='corpus/raw')
     ap.add_argument('--teacher', default='glados')
     ap.add_argument('--cmd', help='command template for --teacher command')
+    ap.add_argument('--teacher-arg', action='append', default=[], metavar='KEY=VALUE',
+                    help='keyword argument for the teacher class (repeatable)')
     ap.add_argument('--takes', type=int, default=1)
     ap.add_argument('--shard', default='0/1', help='i/n: process every n-th sentence starting at i (multi-GPU)')
     args = ap.parse_args()
 
     kw = {'cmd': args.cmd} if args.cmd else {}
+    kw.update(a.split('=', 1) for a in args.teacher_arg)
     teacher = load_teacher(args.teacher, **kw)
     rows = read_tsv(args.text)
     si, sn = map(int, args.shard.split('/'))

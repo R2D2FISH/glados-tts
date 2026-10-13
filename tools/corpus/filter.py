@@ -23,14 +23,14 @@ import re
 import sys
 
 import numpy as np
-from scipy.io import wavfile
+import soundfile as sf
 
 sys.path.insert(0, os.getcwd())
 
 
 def load(path):
-    sr, a = wavfile.read(path)
-    a = a.astype(np.float32) / (32768.0 if a.dtype == np.int16 else 1.0)
+    # soundfile, not scipy: most real Portal lines are MP3 streams with a .wav name
+    a, sr = sf.read(path, dtype='float32')
     return (a.mean(1) if a.ndim > 1 else a), sr
 
 

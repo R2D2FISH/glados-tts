@@ -20,6 +20,7 @@ import os
 import sys
 
 import numpy as np
+import soundfile as sf
 from scipy.io import wavfile
 from scipy.signal import resample_poly
 
@@ -27,8 +28,8 @@ sys.path.insert(0, os.getcwd())
 
 
 def load(path):
-    sr, a = wavfile.read(path)
-    a = a.astype(np.float32) / (32768.0 if a.dtype == np.int16 else 1.0)
+    # soundfile, not scipy: most real Portal lines are MP3 streams with a .wav name
+    a, sr = sf.read(path, dtype='float32')
     return (a.mean(1) if a.ndim > 1 else a), sr
 
 
@@ -71,9 +72,9 @@ def main():
                                  delimiter='\t', quoting=csv.QUOTE_NONE))
     items = [(os.path.join(args.raw, s['file']), s['id'], args.speaker, s['text']) for s in scores if s['keep'] == '1']
     if args.real_metadata:
-        for line in open(args.real_metadata, encoding='utf-8'):
+        for line in open(args.real_metadata, encoding='utf-8-sig'):
             parts = line.rstrip('\n').split('|')
-            if len(parts) >= 2:
+            if len(parts) >= 2 and os.path.exists(os.path.join(args.real_wavs, parts[0] + '.wav')):
                 items.append((os.path.join(args.real_wavs, parts[0] + '.wav'), 'real_' + parts[0], 'glados_real', parts[-1]))
 
     os.makedirs(os.path.join(args.out, 'wavs'), exist_ok=True)
