@@ -96,6 +96,13 @@ PHONES_ESPEAK = {
 ALPHABETS = {'dp': PHONES, 'espeak': PHONES_ESPEAK}
 # espeak marks secondary stress sparingly; True writes ˌ on every non-final foot head
 ESPEAK_SECONDARY = True
+# Tunable by ear (see corpus/hawaiian_review/); the defaults are the current picks.
+ESPEAK_OPTS = {
+    'flat_min_syllables': None,   # words this long get no primary stress, only ˌ (Kamehameha)
+    'e_ay_secondary': True,       # e under secondary stress as eɪ too (False: ɛ)
+    'full_after_okina': False,    # a vowel right after an ʻokina keeps its full quality (Kaʻaʻawa)
+    'final_a': None,              # unstressed word-final a, e.g. 'ɐ' (None: the table's)
+}
 
 
 @dataclass
@@ -190,6 +197,11 @@ def to_ipa(word: str, register: Optional[str] = None, show_stress: bool = False,
     if sylls is None:
         return None
     assign_stress(sylls)
+    opts = ESPEAK_OPTS if alphabet == 'espeak' else {}
+    if opts.get('flat_min_syllables') and len(sylls) >= opts['flat_min_syllables']:
+        for x in sylls:
+            if x.stress == PRIMARY:
+                x.stress = SECONDARY
     ph = ALPHABETS[alphabet][register]
     show_stress = show_stress or alphabet == 'espeak'
     out = []
@@ -214,6 +226,12 @@ def to_ipa(word: str, register: Optional[str] = None, show_stress: bool = False,
             out.append(ph['long'][s.nucleus])
         else:
             primary, other, unstressed = ph['vowel'][s.nucleus]
+            if s.nucleus == 'e' and s.stress == SECONDARY and opts and not opts.get('e_ay_secondary', True):
+                other = 'ɛ'
+            if not s.stress and opts.get('full_after_okina') and s.onset == OKINA:
+                unstressed = other
+            if not s.stress and opts.get('final_a') and s.nucleus == 'a' and n == len(sylls) - 1:
+                unstressed = opts['final_a']
             out.append(primary if s.stress == PRIMARY else other if s.stress else unstressed)
         prev_vowel = s.nucleus[-1]
     return ''.join(out).strip()
@@ -263,7 +281,9 @@ class HawaiianClassifier:
             return 'strict'
         bare = token.lower()
         if bare in self.marked_forms and (bare in self.trusted or bare not in self.english):
-            return 'local'
+            # a known marked spelling (Kalanianaʻole) is read exactly as marked; the
+            # Hawaiʻi English reading of the bare form sounded wrong
+            return 'strict' if is_marked(self.marked_forms[bare]) else 'local'
         if bare in self.english or not self.min_unknown_syllables:
             return None
         return 'local' if len(syllabify(token)) >= self.min_unknown_syllables else None
@@ -273,7 +293,7 @@ class HawaiianClassifier:
         if reg is None:
             return None
         token = normalize_okina(token)
-        if reg == 'local':
+        if not is_marked(token):
             token = self.marked_forms.get(token.lower(), token)
         return to_ipa(token, reg, alphabet=self.alphabet)
 

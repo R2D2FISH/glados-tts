@@ -60,7 +60,7 @@ def test_stress(word, pattern):
 def test_registers():
     clf = HawaiianClassifier(['Kalanianaʻole', 'Kona'], english_vocab=['kona', 'pewaukee', 'main'], trusted=['Kona'])
     assert clf.register('Kalanianaʻole') == 'strict'
-    assert clf.register('Kalanianaole') == 'local'
+    assert clf.register('Kalanianaole') == 'strict'      # read exactly as its marked form
     assert clf.register('Kona') == 'local'
     assert clf.register('Pewaukee') is None       # CV-shaped but not Hawaiian
     assert clf.register('Main') is None

@@ -33,8 +33,13 @@ if str(REPO) not in sys.path:
 
 def render_styletts2(manifest: Path, out: Path, checkpoint: str, config: str, ref: str,
                      repo: str = '../StyleTTS2', shard: str = '0/1', device: str = 'auto', limit: int = 0,
-                     alpha: float = 0.3, beta: float = 0.7, seed: int = 0) -> int:
+                     alpha: float = 0.3, beta: float = 0.7, seed: int = 0, shape=None,
+                     lexicons=()) -> int:
+    """shape: tools.corpus.prosody.Shape for the duration shaping around Hawaiian
+    names (None: its defaults); lexicons: Hawaiian word lists for finding them."""
     import torch
+    from tools.corpus.frontend import Frontend
+    from tools.corpus.prosody import Shape, hawaiian_spans, token_scale
     from scipy.io.wavfile import write as write_wav
     from tools.corpus.styletts2_teacher import StyleTTS2Teacher
 
@@ -42,6 +47,8 @@ def render_styletts2(manifest: Path, out: Path, checkpoint: str, config: str, re
         device = 'cuda' if torch.cuda.is_available() else 'cpu'
     k, n = map(int, shard.split('/'))
     teacher = None
+    fe = Frontend(lexicons=lexicons)
+    shape = shape or Shape()
     (out / 'wav').mkdir(parents=True, exist_ok=True)
     (out / 'feat').mkdir(parents=True, exist_ok=True)
     meta = open(out / f'metadata.{k}.csv', 'a', encoding='utf-8')
@@ -62,7 +69,10 @@ def render_styletts2(manifest: Path, out: Path, checkpoint: str, config: str, re
                                            alpha=alpha, beta=beta, seed=seed + k, device=device)
             # StyleTTS2 has no speaking-rate knob; alpha scales the predicted durations
             teacher.length_scale = 1.0 / float(row.get('alpha') or 1.0)
-            audio, feat = teacher.synthesize(row['text'], row['phonemes'], features=True)
+            scale = None
+            if 'hawaiian' in (row.get('tags') or []):
+                scale = token_scale(row['phonemes'], hawaiian_spans(fe, row['text'], row['phonemes']), shape)
+            audio, feat = teacher.synthesize(row['text'], row['phonemes'], features=True, token_scale=scale)
             write_wav(out / 'wav' / f'{utt}.wav', teacher.sample_rate,
                       (np.clip(audio, -1, 1) * 32767).astype(np.int16))
             np.savez_compressed(out / 'feat' / f'{utt}.npz', **feat)

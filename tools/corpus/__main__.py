@@ -117,8 +117,13 @@ def cmd_render(args):
     # utterances already there, so each line is rendered once; manifests say which go where
     out = Path(args.out or Path(args.work) / 'render')
     if args.teacher == 'styletts2':
+        from tools.corpus.prosody import Shape
+        shape = Shape(haw=args.haw_scale, prev=args.prev_scale, after=args.after_gap,
+                      vowel_after_break=args.okina_vowel, min_syllables=args.haw_min_syllables)
+        lex = sorted(Path(args.work).glob('regions/*/hawaiian_lexicon.tsv'))
         n = render_styletts2(manifest, out, args.checkpoint, args.config, args.ref, repo=args.repo,
-                             shard=args.shard, device=args.device, limit=args.limit, seed=args.seed)
+                             shard=args.shard, device=args.device, limit=args.limit, seed=args.seed,
+                             shape=shape, lexicons=lex)
     else:
         n = render(manifest, out, Path(args.model), Path(args.vocoder), Path(args.emb),
                    shard=args.shard, device=args.device, limit=args.limit)
@@ -186,6 +191,11 @@ def main(argv=None):
     p.add_argument('--checkpoint', default='Models/GLaDOS/epoch_2nd_00079.pth', help='styletts2: epoch 80')
     p.add_argument('--ref', default=str(Path('corpus/refs_p2').resolve()),
                    help='styletts2: reference wav or folder whose style vectors are averaged')
+    p.add_argument('--haw-scale', type=float, default=1.15, help='styletts2: Hawaiian word durations')
+    p.add_argument('--prev-scale', type=float, default=0.9, help='styletts2: the word before a Hawaiian name')
+    p.add_argument('--after-gap', type=float, default=1.0, help='styletts2: word boundary after one (smaller = shorter)')
+    p.add_argument('--okina-vowel', type=float, default=1.0, help='styletts2: vowel after an ʻokina break')
+    p.add_argument('--haw-min-syllables', type=int, default=0, help='styletts2: only shape names this long')
     p.add_argument('--model', default='models/glados-new.pt', help='forwardtacotron only, as are the next two')
     p.add_argument('--vocoder', default='models/vocoder-gpu.pt')
     p.add_argument('--emb', default='models/emb/glados_p2.pt')
