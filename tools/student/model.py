@@ -1,29 +1,40 @@
-"""Compact StyleTTS-shaped student (docs/student-spec.md), K210-legal by construction.
+"""Compact StyleTTS-shaped student (docs/SPEC.md), K210-legal by construction.
 
-Two exported networks with the length regulator between them on the CPU:
+Exported networks, with CPU stages between them (int8 output strategy):
 
-  PhonemeNet  phonemes -> text encoder -> (encoder features, log-durations)
-              phoneme rate; may use a small BiLSTM (CPU on the K210)
-  FrameNet    aligned features -> F0/energy predictor -> decoder -> head
-              frame rate; only conv k1/k3 + BN + (Leaky)ReLU + add + concat
-              (+ an optional stride-2 down / nearest-up pair)
+  PhonemeNet   phonemes -> text encoder -> (encoder features, log-durations)
+               phoneme rate, CPU on both targets; may use a small BiLSTM
+  [length regulator, CPU]
+  F0Net        aligned features -> log-F0, voicing logit, energy        (accelerator)
+  [smooth_f0, CPU float]
+  DecoderNet   aligned features + smoothed F0/energy -> features        (accelerator,
+               ends at its last int8 feature layer)
+  [SpectralHead, CPU float: 257 log-magnitudes + 257 (cos, sin) pairs]
+  [istft_glue: normalize the phase pair, iSTFT + overlap-add]
 
-The head emits 257 log-magnitudes and 257 raw (cos, sin) pairs; normalizing the
-pair (sqrt/div) and the iSTFT happen outside the network, in istft_glue().
-Batch norm is folded into the convs at export. With layout='k210' every Conv1d
-is exported as a Conv2d on an [N, C, 1, T] image (3x3 kernel, only the middle
-row non-zero), since the KPU takes 1x1 and 3x3 kernels only.
+Frame-rate blocks are either dense residual conv-k3 (ConvBlock; the Pi is happy)
+or RepDWBlock: depthwise-separable, trained with MobileOne-style parallel branches
+(k3 + k1 + identity, each with BN) and folded by reparameterize() into one plain
+depthwise k3 + pointwise 1x1 pair with no adds, which is what fits the K210
+(docs/student-smoke-test.md). With layout='k210' every Conv1d is exported as a
+Conv2d on [N, C, 1, T] (3x3 kernel, only the middle row non-zero).
 """
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 N_TOKENS = 178        # StyleTTS2's symbol table (text_utils.py)
 N_FFT, N_BINS = 512, 257
+F0_OUT = 3            # log-F0, voicing logit, energy
 
+
+# ---------------------------------------------------------------------------
+# blocks
 
 class ConvBlock(nn.Module):
-    """x + act(bn(conv_k3(x))): the only frame-rate building block."""
+    """x + act(bn(conv_k3(x))): dense residual block (phoneme rate, or the Pi)."""
 
     def __init__(self, ch, act='leaky'):
         super().__init__()
@@ -35,33 +46,68 @@ class ConvBlock(nn.Module):
         return x + self.act(self.bn(self.conv(x)))
 
 
-class DWBlock(nn.Module):
-    """Depthwise-separable variant: depthwise k3 + BN + act, pointwise 1x1 + BN + act.
-    ~1/3 the weights of a dense k3 block (and ~1/9 in the K210 3x3 layout, where
-    only the tiny depthwise kernel pays for the zero rows). residual=False gives the
-    plain chain a RepVGG/MobileOne-style reparameterization exports, with no adds."""
+class RepDWBlock(nn.Module):
+    """Depthwise-separable block with reparameterizable branches.
 
-    def __init__(self, ch, act='leaky', residual=True):
+    training: act(BN(dw_k3 x) + BN(dw_k1 x) + BN(x))  then  act(BN(pw x) + BN(x))
+    deployed: act(dw_k3' x)  then  act(pw' x)   (plain chain: no adds on the KPU)
+    """
+
+    def __init__(self, ch, act='leaky'):
         super().__init__()
-        self.dw = nn.Conv1d(ch, ch, 3, padding=1, groups=ch, bias=False)
-        self.bn1 = nn.BatchNorm1d(ch)
-        self.pw = nn.Conv1d(ch, ch, 1, bias=False)
-        self.bn2 = nn.BatchNorm1d(ch)
+        self.ch = ch
+        self.dw3, self.dw3_bn = nn.Conv1d(ch, ch, 3, padding=1, groups=ch, bias=False), nn.BatchNorm1d(ch)
+        self.dw1, self.dw1_bn = nn.Conv1d(ch, ch, 1, groups=ch, bias=False), nn.BatchNorm1d(ch)
+        self.dw_id = nn.BatchNorm1d(ch)
+        self.pw, self.pw_bn = nn.Conv1d(ch, ch, 1, bias=False), nn.BatchNorm1d(ch)
+        self.pw_id = nn.BatchNorm1d(ch)
         self.act = nn.LeakyReLU(0.1) if act == 'leaky' else nn.ReLU()
-        self.residual = residual
+        self.deployed = None                      # (dw, pw) after reparameterize()
 
     def forward(self, x):
-        y = self.act(self.bn2(self.pw(self.act(self.bn1(self.dw(x))))))
-        return x + y if self.residual else y
+        if self.deployed is not None:
+            dw, pw = self.deployed
+            return self.act(pw(self.act(dw(x))))
+        y = self.act(self.dw3_bn(self.dw3(x)) + self.dw1_bn(self.dw1(x)) + self.dw_id(x))
+        return self.act(self.pw_bn(self.pw(y)) + self.pw_id(y))
+
+    @staticmethod
+    def _bn(bn):
+        scale = bn.weight / torch.sqrt(bn.running_var + bn.eps)
+        return scale, bn.bias - bn.running_mean * scale
+
+    @torch.no_grad()
+    def reparameterize(self):
+        ch = self.ch
+        # depthwise: k3 + k1 (centre tap) + identity (centre tap 1)
+        w = torch.zeros(ch, 1, 3)
+        b = torch.zeros(ch)
+        s, c = self._bn(self.dw3_bn); w += self.dw3.weight * s[:, None, None]; b += c
+        s, c = self._bn(self.dw1_bn); w[:, :, 1] += self.dw1.weight[:, :, 0] * s[:, None]; b += c
+        s, c = self._bn(self.dw_id); w[:, 0, 1] += s; b += c
+        dw = nn.Conv1d(ch, ch, 3, padding=1, groups=ch, bias=True)
+        dw.weight.copy_(w); dw.bias.copy_(b)
+        # pointwise: 1x1 + identity
+        s, c = self._bn(self.pw_bn); pw_w = self.pw.weight * s[:, None, None]; pw_b = c.clone()
+        s, c = self._bn(self.pw_id); pw_w = pw_w + torch.diag(s)[:, :, None]; pw_b += c
+        pw = nn.Conv1d(ch, ch, 1, bias=True)
+        pw.weight.copy_(pw_w); pw.bias.copy_(pw_b)
+        self.deployed = nn.ModuleList([dw, pw])
+        for name in ('dw3', 'dw3_bn', 'dw1', 'dw1_bn', 'dw_id', 'pw', 'pw_bn', 'pw_id'):
+            delattr(self, name)
 
 
-def make_block(ch, kind='dense', act='leaky', residual=True):
-    return ConvBlock(ch, act) if kind == 'dense' else DWBlock(ch, act, residual)
+def make_block(ch, kind, act='leaky'):
+    return ConvBlock(ch, act) if kind == 'dense' else RepDWBlock(ch, act)
 
+
+# ---------------------------------------------------------------------------
+# networks
 
 class PhonemeNet(nn.Module):
     def __init__(self, dim=192, blocks=6, lstm=True, dur_dim=128, dur_blocks=3):
         super().__init__()
+        self.dim = dim
         self.emb = nn.Embedding(N_TOKENS, dim)
         self.enc = nn.Sequential(*[ConvBlock(dim, 'relu') for _ in range(blocks)])
         self.lstm = nn.LSTM(dim, dim // 2, batch_first=True, bidirectional=True) if lstm else None
@@ -69,58 +115,116 @@ class PhonemeNet(nn.Module):
         self.dur = nn.Sequential(*[ConvBlock(dur_dim, 'relu') for _ in range(dur_blocks)])
         self.dur_out = nn.Conv1d(dur_dim, 1, 1)
 
-    def forward(self, tokens):                      # [N, L] int64
+    def forward(self, tokens, lengths=None):        # [N, L] int64
         x = self.enc(self.emb(tokens).transpose(1, 2))
         if self.lstm is not None:
-            x = x + self.lstm(x.transpose(1, 2))[0].transpose(1, 2)
+            h = x.transpose(1, 2)
+            if lengths is not None:
+                h = nn.utils.rnn.pack_padded_sequence(h, lengths.cpu(), batch_first=True, enforce_sorted=False)
+                h = nn.utils.rnn.pad_packed_sequence(self.lstm(h)[0], batch_first=True, total_length=x.shape[-1])[0]
+            else:
+                h = self.lstm(h)[0]
+            x = x + h.transpose(1, 2)
         log_dur = self.dur_out(self.dur(self.dur_in(x))).squeeze(1)
         return x, log_dur                           # [N, dim, L], [N, L]
 
 
-class FrameNet(nn.Module):
-    def __init__(self, in_dim=192, f0_dim=128, f0_blocks=4, dec_dim=256, dec_blocks=12, updown=False,
-                 block='dense', residual=True):
+class F0Net(nn.Module):
+    """Aligned features -> (log-F0, voicing logit, energy) per frame. Accelerator."""
+
+    def __init__(self, in_dim=192, ch=128, blocks=4, block='rep'):
         super().__init__()
-        mk = lambda ch: make_block(ch, block, 'leaky', residual)
-        self.f0_in = nn.Conv1d(in_dim, f0_dim, 1)
-        self.f0 = nn.Sequential(*[mk(f0_dim) for _ in range(f0_blocks)])
-        self.f0_out = nn.Conv1d(f0_dim, 3, 1)       # log-F0, voicing logit, energy
-        self.dec_in = nn.Conv1d(in_dim + 3, dec_dim, 1)
-        half = dec_blocks // 2
-        self.dec_a = nn.Sequential(*[mk(dec_dim) for _ in range(half)])
-        self.down = nn.Conv1d(dec_dim, dec_dim, 3, stride=2, padding=1) if updown else None
-        self.dec_b = nn.Sequential(*[mk(dec_dim) for _ in range(dec_blocks - half)])
-        self.head = nn.Conv1d(dec_dim, N_BINS * 3, 1)   # log-mag, cos, sin
+        self.inp = nn.Conv1d(in_dim, ch, 1)
+        self.blocks = nn.Sequential(*[make_block(ch, block) for _ in range(blocks)])
+        self.out = nn.Conv1d(ch, F0_OUT, 1)
 
-    def forward(self, aligned):                     # [N, in_dim, T]
-        f0e = self.f0_out(self.f0(self.f0_in(aligned)))
-        x = self.dec_a(self.dec_in(torch.cat([aligned, f0e], 1)))
+    def forward(self, aligned):
+        return self.out(self.blocks(self.inp(aligned)))
+
+    def receptive_field(self):
+        return 1 + 2 * len(self.blocks)
+
+
+class DecoderNet(nn.Module):
+    """Aligned features + smoothed F0/energy -> features. Accelerator; ends at the
+    last int8 feature layer (the spectral projection is SpectralHead, on the CPU)."""
+
+    def __init__(self, in_dim=192, ch=256, blocks=12, block='rep', updown=False):
+        super().__init__()
+        self.inp = nn.Conv1d(in_dim + F0_OUT, ch, 1)
+        half = blocks // 2
+        self.a = nn.Sequential(*[make_block(ch, block) for _ in range(half)])
+        self.down = nn.Conv1d(ch, ch, 3, stride=2, padding=1) if updown else None
+        self.b = nn.Sequential(*[make_block(ch, block) for _ in range(blocks - half)])
+
+    def forward(self, aligned, f0e):
+        x = self.a(self.inp(torch.cat([aligned, f0e], 1)))
         if self.down is not None:
-            x = x + F.interpolate(self.dec_b(self.down(x)), scale_factor=2, mode='nearest')[..., :x.shape[-1]]
-        else:
-            x = self.dec_b(x)
-        return f0e, self.head(x)                    # [N, 3, T], [N, 771, T]
+            return x + F.interpolate(self.b(self.down(x)), scale_factor=2, mode='nearest')[..., :x.shape[-1]]
+        return self.b(x)
 
-    def receptive_field(self) -> int:
-        """Frames each output sees: every k3 conv adds 2 (4 after a stride-2 down)."""
-        n_a = len(self.dec_a) + len(self.f0)        # the F0 path feeds the decoder input
+    def receptive_field(self):
         if self.down is None:
-            return 1 + 2 * (n_a + len(self.dec_b))
-        return 1 + 2 * n_a + 2 * 2 + 4 * len(self.dec_b)
+            return 1 + 2 * (len(self.a) + len(self.b))
+        return 1 + 2 * len(self.a) + 4 + 4 * len(self.b)
 
 
-def length_regulate(feats, log_dur, min_dur=1):
-    """CPU glue: repeat each phoneme's features round(exp(log_dur)) frames."""
-    dur = torch.clamp(torch.round(torch.exp(log_dur)), min=min_dur).long()
-    return torch.repeat_interleave(feats, dur[0], dim=-1), dur
+class SpectralHead(nn.Module):
+    """Float 1x1 projection to log-magnitude + raw (cos, sin) pairs. CPU, never int8."""
+
+    def __init__(self, ch=256, bins=N_BINS):
+        super().__init__()
+        self.bins = bins
+        self.proj = nn.Conv1d(ch, bins * 3, 1)
+
+    def forward(self, feats):
+        return self.proj(feats)
 
 
-def istft_glue(head, hop):
-    """CPU / FFT-unit glue: normalize the phase pair, then iSTFT + overlap-add."""
-    logmag, cos, sin = head.split(N_BINS, dim=1)
+# ---------------------------------------------------------------------------
+# CPU glue (float); differentiable, so it sits in the QAT training graph too
+
+def length_regulate(feats, frames):
+    """Repeat each phoneme's features by its integer frame count (one utterance)."""
+    return torch.repeat_interleave(feats, frames, dim=-1)
+
+
+def frames_from_teacher(dur, src_frame_sec=600 / 24000, dst_frame_sec=256 / 24000):
+    """Teacher durations (25 ms frames) -> integer student frames by cumulative
+    rounding, so rounding error never accumulates along the utterance."""
+    t = torch.cumsum(dur.double() * (src_frame_sec / dst_frame_sec), -1)
+    edges = torch.round(t).long()
+    return torch.diff(edges, prepend=torch.zeros_like(edges[..., :1]))
+
+
+def smooth_f0(f0e, taps=5):
+    """Light low-pass on log-F0 (channel 0) in float: a Hann FIR. int8 log-F0 steps are
+    ~16 cents, near audible in glides; this hides them. Voicing and energy pass through."""
+    w = torch.hann_window(taps + 2, periodic=False, dtype=f0e.dtype, device=f0e.device)[1:-1]
+    w = (w / w.sum()).view(1, 1, -1)
+    lf0 = F.conv1d(F.pad(f0e[:, :1], (taps // 2, taps // 2), mode='replicate'), w)
+    return torch.cat([lf0, f0e[:, 1:]], 1)
+
+
+def istft_glue(head, hop, bins=N_BINS):
+    logmag, cos, sin = head.split(bins, dim=1)
     norm = torch.sqrt(cos ** 2 + sin ** 2).clamp(min=1e-6)
     spec = torch.exp(logmag.clamp(max=8)) * torch.complex(cos / norm, sin / norm)
-    return torch.istft(spec, N_FFT, hop_length=hop, window=torch.hann_window(N_FFT))
+    if bins != N_BINS:     # fewer bins on the K210 if the float head is too slow: zero-fill the top
+        spec = F.pad(spec, (0, 0, 0, N_BINS - bins))
+    return torch.istft(spec, N_FFT, hop_length=hop, window=torch.hann_window(N_FFT, device=head.device))
+
+
+class Student(nn.Module):
+    """The whole pipeline for training and evaluation; export takes its parts."""
+
+    def __init__(self, block='rep', dec_blocks=12, dec_ch=256, updown=False, hop=256):
+        super().__init__()
+        self.hop = hop
+        self.phoneme = PhonemeNet()
+        self.f0 = F0Net(block=block)
+        self.decoder = DecoderNet(ch=dec_ch, blocks=dec_blocks, block=block, updown=updown)
+        self.head = SpectralHead(ch=dec_ch)
 
 
 # ---------------------------------------------------------------------------
@@ -135,26 +239,21 @@ def _fold(conv: nn.Conv1d, bn: nn.BatchNorm1d) -> nn.Conv1d:
     return new
 
 
-def fold_bn(model: nn.Module) -> nn.Module:
-    """Fold every block's batch norm into its conv (eval statistics)."""
+@torch.no_grad()
+def deploy(model: nn.Module) -> nn.Module:
+    """Fold batch norm into dense blocks and reparameterize RepDW blocks (eval stats)."""
+    model.eval()
     for m in model.modules():
-        if isinstance(m, DWBlock) and isinstance(m.bn1, nn.BatchNorm1d):
-            m.dw, m.bn1 = _fold(m.dw, m.bn1), nn.Identity()
-            m.pw, m.bn2 = _fold(m.pw, m.bn2), nn.Identity()
-    for m in model.modules():
-        if isinstance(m, ConvBlock) and isinstance(m.bn, nn.BatchNorm1d):
-            w, bn = m.conv.weight, m.bn
-            scale = bn.weight / torch.sqrt(bn.running_var + bn.eps)
-            conv = nn.Conv1d(w.shape[1], w.shape[0], 3, padding=1, bias=True)
-            conv.weight.data = w.data * scale[:, None, None]
-            conv.bias.data = bn.bias.data - bn.running_mean * scale
-            m.conv, m.bn = conv, nn.Identity()
+        if isinstance(m, RepDWBlock) and m.deployed is None:
+            m.reparameterize()
+        elif isinstance(m, ConvBlock) and isinstance(m.bn, nn.BatchNorm1d):
+            m.conv, m.bn = _fold(m.conv, m.bn), nn.Identity()
     return model
 
 
 class Conv1dAs2d(nn.Module):
-    """A Conv1d run as Conv2d on [N, C, 1, T] with a 3x3 (or 1x1) kernel whose
-    other rows are zero, for accelerators that only take square kernels."""
+    """A Conv1d run as Conv2d on [N, C, 1, T] with a 3x3 (or 1x1) kernel whose other
+    rows are zero, for accelerators that only take square kernels."""
 
     def __init__(self, conv: nn.Conv1d):
         super().__init__()

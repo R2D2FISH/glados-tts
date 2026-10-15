@@ -1,24 +1,29 @@
-"""Smoke test of the untrained student skeleton (docs/student-spec.md, "Smoke test").
+"""Smoke test of the untrained student skeleton (docs/SPEC.md, "Smoke test").
 
-    python -m tools.student.smoke --out ~/hdd/machine-learning/tts/student/smoke
+    python -m tools.student.smoke --out ~/hdd/machine-learning/tts/student/smoke --nncase
 
-Builds PhonemeNet and FrameNet at the starting sizes with random weights, folds
-batch norm, exports ONNX (1-D layout for the Pi, [N, C, 1, T] 3x3 layout for the
-K210), audits every frame-rate op against the allowlist, checks chunked
-synthesis against whole-utterance synthesis, and times ONNX Runtime with one
-thread for Pi 24 kHz / hop 256 and K210 16 kHz / hop 128.
+Builds the Student at the starting sizes with random weights and random BN
+statistics, checks that deploy() (BN folding + RepDW reparameterization) leaves
+the outputs unchanged and that chunked synthesis matches whole-utterance
+synthesis, exports PhonemeNet / F0Net / DecoderNet to ONNX (1-D layout for the
+Pi, [N, C, 1, T] 3x3 layout for the K210) and the float SpectralHead as .npz,
+audits the accelerator networks' ops, and times one thread of ONNX Runtime plus
+the float CPU stages (F0 smoothing, head) for Pi 24 kHz / hop 256 and K210
+16 kHz / hop 128. --nncase also compiles the two K210 networks (env nncase-k210).
 """
 import argparse
 import json
+import subprocess
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from tools.student.model import FrameNet, PhonemeNet, fold_bn, to_k210_layout
+from tools.student.model import F0_OUT, Student, deploy, smooth_f0, to_k210_layout
 
-FRAME_OPS = {'Conv', 'Relu', 'LeakyRelu', 'Add', 'Concat', 'Resize', 'Slice', 'Identity'}   # Resize/Slice: up/down pair
+ACCEL_OPS = {'Conv', 'Relu', 'LeakyRelu', 'Add', 'Concat', 'Resize', 'Slice', 'Identity'}
+NNCASE_PY = Path('~/miniconda3/envs/nncase-k210/bin/python').expanduser()
 
 
 def params(m):
@@ -35,84 +40,113 @@ def ops(path):
     return sorted({n.op_type for n in onnx.load(str(path)).graph.node})
 
 
-def time_onnx(path, feeds, runs=20):
+def session(path):
     import onnxruntime as ort
     so = ort.SessionOptions()
     so.intra_op_num_threads = so.inter_op_num_threads = 1
-    s = ort.InferenceSession(str(path), so, providers=['CPUExecutionProvider'])
-    s.run(None, feeds)
+    return ort.InferenceSession(str(path), so, providers=['CPUExecutionProvider'])
+
+
+def bench(fn, runs=20):
+    fn()
     t0 = time.perf_counter()
     for _ in range(runs):
-        s.run(None, feeds)
+        fn()
     return (time.perf_counter() - t0) / runs
+
+
+def randomize_bn(model):
+    for b in model.modules():
+        if isinstance(b, torch.nn.BatchNorm1d):
+            b.running_mean.uniform_(-0.1, 0.1); b.running_var.uniform_(0.5, 1.5)
+            b.weight.data.uniform_(0.5, 1.5); b.bias.data.uniform_(-0.1, 0.1)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--out', required=True)
-    ap.add_argument('--updown', action='store_true', help='decoder with one stride-2 down / nearest up pair')
+    ap.add_argument('--block', choices=['dense', 'rep'], default='rep')
     ap.add_argument('--dec-blocks', type=int, default=12)
+    ap.add_argument('--dec-ch', type=int, default=256)
+    ap.add_argument('--updown', action='store_true')
     ap.add_argument('--chunk-sec', type=float, default=1.0)
-    ap.add_argument('--block', choices=['dense', 'dws'], default='dense')
-    ap.add_argument('--no-residual', action='store_true', help='plain chain (as exported after reparameterization)')
-    ap.add_argument('--dec-dim', type=int, default=256)
+    ap.add_argument('--nncase', action='store_true', help='compile F0Net and DecoderNet for the K210')
     args = ap.parse_args()
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
+    kw = dict(block=args.block, dec_blocks=args.dec_blocks, dec_ch=args.dec_ch, updown=args.updown)
     torch.manual_seed(0)
-    fkw = dict(dec_blocks=args.dec_blocks, updown=args.updown, block=args.block, residual=not args.no_residual,
-               dec_dim=args.dec_dim)
-    pn, fn = PhonemeNet().eval(), FrameNet(**fkw).eval()
-    for m in (pn, fn):          # random BN statistics, so folding is actually exercised
-        for b in m.modules():
-            if isinstance(b, torch.nn.BatchNorm1d):
-                b.running_mean.uniform_(-0.1, 0.1); b.running_var.uniform_(0.5, 1.5)
-    report = {'params': {'phoneme_net': params(pn), 'frame_net': params(fn)},
-              'receptive_field_frames': fn.receptive_field()}
+    st = Student(**kw).eval()
+    randomize_bn(st)
+    report = {'params': {k: params(getattr(st, k)) for k in ('phoneme', 'f0', 'decoder', 'head')}}
+    rf = st.f0.receptive_field() + st.decoder.receptive_field() - 1
+    report['receptive_field_frames'] = rf
 
-    # batch-norm folding must not change the output
     x = torch.randn(1, 192, 200)
     with torch.no_grad():
-        ref = fn(x)[1]
-        fold_bn(fn); fold_bn(pn)
-        report['bn_fold_max_err'] = float((fn(x)[1] - ref).abs().max())
-
-    # chunked synthesis matches whole-utterance synthesis away from chunk edges
-    rf = fn.receptive_field()
-    with torch.no_grad():
-        full = fn(x)[1]
-        ctx = rf // 2 + 1
+        def frame_path(m, a):
+            return m.head(m.decoder(a, smooth_f0(m.f0(a))))
+        ref = frame_path(st, x)
+        deploy(st)
+        report['deploy_max_err'] = float((frame_path(st, x) - ref).abs().max())
+        full = frame_path(st, x)
+        ctx = rf // 2 + 3                         # + the smoothing taps
         a, b = 60, 140
-        part = fn(x[..., a - ctx:b + ctx])[1][..., ctx:ctx + (b - a)]
+        part = frame_path(st, x[..., a - ctx:b + ctx])[..., ctx:ctx + (b - a)]
         report['chunk_max_err'] = float((part - full[..., a:b]).abs().max())
         report['chunk_context_frames'] = ctx
 
     tok = torch.randint(0, 178, (1, 40))
-    export(pn, (tok,), out / 'phoneme_net.onnx', (['tokens'], ['feats', 'log_dur']),
+    f0e = torch.randn(1, F0_OUT, 200)
+    export(st.phoneme, (tok,), out / 'phoneme_net.onnx', (['tokens'], ['feats', 'log_dur']),
            {'tokens': {1: 'L'}, 'feats': {2: 'L'}, 'log_dur': {1: 'L'}})
-    export(fn, (x,), out / 'frame_net.onnx', (['aligned'], ['f0e', 'head']),
-           {'aligned': {2: 'T'}, 'f0e': {2: 'T'}, 'head': {2: 'T'}})
-    k = to_k210_layout(fold_bn(FrameNet(**fkw).eval()))
-    export(k, (x[:, :, None, :],), out / 'frame_net_k210.onnx', (['aligned'], ['f0e', 'head']), None)
+    export(st.f0, (x,), out / 'f0_net.onnx', (['aligned'], ['f0e']), {'aligned': {2: 'T'}, 'f0e': {2: 'T'}})
+    export(st.decoder, (x, f0e), out / 'decoder_net.onnx', (['aligned', 'f0e'], ['feats']),
+           {'aligned': {2: 'T'}, 'f0e': {2: 'T'}, 'feats': {2: 'T'}})
+    np.savez(out / 'spectral_head.npz', weight=st.head.proj.weight.detach().numpy()[:, :, 0],
+             bias=st.head.proj.bias.detach().numpy())
+    kf0, kdec = to_k210_layout(st.f0), to_k210_layout(st.decoder)     # last use of st
+    export(kf0, (x[:, :, None, :],), out / 'f0_net_k210.onnx', (['aligned'], ['f0e']), None)
+    export(kdec, (x[:, :, None, :], f0e[:, :, None, :]), out / 'decoder_net_k210.onnx', (['aligned', 'f0e'], ['feats']), None)
 
-    report['ops'] = {'phoneme_net': ops(out / 'phoneme_net.onnx'), 'frame_net': ops(out / 'frame_net.onnx'),
-                     'frame_net_k210': ops(out / 'frame_net_k210.onnx')}
-    report['frame_ops_not_allowed'] = sorted(set(report['ops']['frame_net_k210']) - FRAME_OPS)
+    names = ('phoneme_net', 'f0_net', 'decoder_net', 'f0_net_k210', 'decoder_net_k210')
+    report['ops'] = {n: ops(out / f'{n}.onnx') for n in names}
+    report['accelerator_ops_not_allowed'] = sorted(
+        (set(report['ops']['f0_net_k210']) | set(report['ops']['decoder_net_k210'])) - ACCEL_OPS)
 
-    # speed: one second of speech in chunks, single thread
+    # speed: one second of speech per chunk, one thread; the CPU stages in numpy/torch float
+    head = np.load(out / 'spectral_head.npz')
+    sf0, sdec = session(out / 'f0_net.onnx'), session(out / 'decoder_net.onnx')
     timing = {}
     for name, sr, hop in (('pi_24k_hop256', 24000, 256), ('k210_16k_hop128', 16000, 128)):
         fps = sr / hop
         T = int(round(fps * args.chunk_sec)) + 2 * ctx
-        t = time_onnx(out / 'frame_net.onnx', {'aligned': np.random.randn(1, 192, T).astype(np.float32)})
+        al = np.random.randn(1, 192, T).astype(np.float32)
+        t_f0 = bench(lambda: sf0.run(None, {'aligned': al}))
+        fe = smooth_f0(torch.from_numpy(sf0.run(None, {'aligned': al})[0])).numpy()
+        t_dec = bench(lambda: sdec.run(None, {'aligned': al, 'f0e': fe}))
+        feats = sdec.run(None, {'aligned': al, 'f0e': fe})[0][0]
+        t_head = bench(lambda: head['weight'] @ feats + head['bias'][:, None])
         timing[name] = {'frames_per_sec': round(fps, 1), 'chunk_frames': T,
-                        'frame_net_rtf': round(t / args.chunk_sec, 4)}
-    tp = time_onnx(out / 'phoneme_net.onnx', {'tokens': np.random.randint(0, 178, (1, 15)).astype(np.int64)})
-    timing['phoneme_net_sec_per_sec_of_speech'] = round(tp, 5)       # ~15 phonemes per second of speech
+                        'f0_net_rtf': round(t_f0 / args.chunk_sec, 4), 'decoder_net_rtf': round(t_dec / args.chunk_sec, 4),
+                        'float_head_rtf': round(t_head / args.chunk_sec, 4),
+                        'float_head_mmac_per_sec': round(head['weight'].size * fps / 1e6, 1)}
+    sp = session(out / 'phoneme_net.onnx')
+    tk = np.random.randint(0, 178, (1, 15)).astype(np.int64)
+    timing['phoneme_net_sec_per_sec_of_speech'] = round(bench(lambda: sp.run(None, {'tokens': tk})), 5)
     report['x86_single_thread'] = timing
-    report['frame_net_macs_per_frame'] = sum(m.weight.numel() for m in fn.modules() if isinstance(m, torch.nn.Conv1d))
+
+    if args.nncase:
+        script = Path(__file__).with_name('k210_compile.py')
+        report['k210'] = {}
+        for n in ('f0_net_k210', 'decoder_net_k210'):
+            d = out / f'{n}_dump'
+            d.mkdir(exist_ok=True)
+            r = subprocess.run([str(NNCASE_PY), str(script), str(out / f'{n}.onnx'), str(d)], capture_output=True, text=True)
+            size = next((int(l.split()[-1]) for l in r.stdout.splitlines() if l.startswith('kmodel bytes')), None)
+            report['k210'][n] = {'kmodel_bytes': size, 'ok': r.returncode == 0}
     (out / 'report.json').write_text(json.dumps(report, indent=1))
-    print(json.dumps(report, indent=1))
+    print(json.dumps({k: v for k, v in report.items() if k != 'ops'}, indent=1))
 
 
 if __name__ == '__main__':
