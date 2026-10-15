@@ -184,8 +184,81 @@ def assign_stress(sylls: List[Syllable]) -> None:
         sylls[head].stress = PRIMARY if n == 0 else SECONDARY
 
 
+def load_pronunciation_tables(paths) -> dict:
+    """Dictionary pronunciation tables (TSV with headword, syllables, stress, long
+    columns; see tools/corpus/g2p_data.py). Keys are the lowercased headword,
+    marked and bare; values are lists of (stress, long) variants, best table
+    first. Old sources print no kahakō, so homographs (ala "path" vs alā) share a
+    key; _apply_table picks among them. Only entries with stress are kept."""
+    import csv
+    table = {}
+    for path in paths:
+        with open(path, encoding='utf-8') as f:
+            for r in csv.DictReader(f, delimiter='\t', quoting=csv.QUOTE_NONE):
+                stress = (r.get('stress') or '').strip()
+                head = normalize_okina(unicodedata.normalize('NFC', (r.get('headword') or '').strip())).lower()
+                if not head or not stress or not stress.isdigit():
+                    continue
+                entry = (stress, (r.get('long') or '').strip())
+                for key in (head, strip_marks(head)):
+                    if entry not in table.setdefault(key, []):
+                        table[key].append(entry)
+    return table
+
+
+def default_tables() -> dict:
+    """Tables named in $HAWAIIAN_DICT_TABLES (colon-separated paths, best source
+    first). Kept outside the repo: some sources are copyrighted, for local use only."""
+    import os
+    paths = [p for p in os.environ.get('HAWAIIAN_DICT_TABLES', '').split(':') if p and os.path.exists(os.path.expanduser(p))]
+    return load_pronunciation_tables([os.path.expanduser(p) for p in paths]) if paths else {}
+
+
+def _per_syllable(stress: str, sylls: List[Syllable]) -> Optional[str]:
+    if len(stress) == len(sylls):
+        return stress
+    if len(stress) != sum(len(x.nucleus) for x in sylls):
+        return None
+    per, i = [], 0
+    for x in sylls:
+        ds = stress[i:i + len(x.nucleus)]
+        per.append('1' if '1' in ds else '2' if '2' in ds else '0')
+        i += len(x.nucleus)
+    return ''.join(per)
+
+
+def _apply_table(word: str, sylls: List[Syllable], table: dict) -> None:
+    """Take stress (and length, where marked) from a dictionary entry whose
+    syllable count matches ours."""
+    variants = table.get(word.lower()) or table.get(strip_marks(word).lower())
+    if not variants:
+        return
+    if len(variants) > 1:
+        # a homograph: take the variant whose main stress agrees with the rules
+        rule_main = next((k for k, x in enumerate(sylls) if x.stress == PRIMARY), None)
+        def main(st):
+            per = _per_syllable(st, sylls)
+            return per.rfind('1') if per else None
+        variants = [v for v in variants if main(v[0]) == rule_main] or variants[:1]
+    stress, long = variants[0]
+    if len(stress) != len(sylls):
+        # some sources (Parker 1922) give one digit per vowel, splitting our
+        # diphthongs (ai -> a.i): a syllable is stressed if any of its vowels is
+        stress, long = _per_syllable(stress, sylls), ''
+        if stress is None:
+            return
+    # sources that mark only one kind of accent: the last one is primary, as in
+    # Hawaiian stress (rightmost foot), the earlier ones secondary
+    last = stress.rfind('1')
+    for k, (x, d) in enumerate(zip(sylls, stress)):
+        x.stress = PRIMARY if (d == '1' and k == last) else SECONDARY if d in '12' and d != '0' else ''
+    if long and len(long) == len(sylls) and not is_marked(word):
+        for x, d in zip(sylls, long):
+            x.long = x.long or d == '1'
+
+
 def to_ipa(word: str, register: Optional[str] = None, show_stress: bool = False,
-           alphabet: str = 'dp') -> Optional[str]:
+           alphabet: str = 'dp', table: Optional[dict] = None) -> Optional[str]:
     """IPA for one Hawaiian word. None if the word isn't Hawaiian-shaped.
     alphabet 'dp': the deep-phonemizer's (no stress marks; show_stress=True adds
     them for debugging only, since that model has never seen them). 'espeak':
@@ -197,6 +270,8 @@ def to_ipa(word: str, register: Optional[str] = None, show_stress: bool = False,
     if sylls is None:
         return None
     assign_stress(sylls)
+    if table:
+        _apply_table(word, sylls, table)
     opts = ESPEAK_OPTS if alphabet == 'espeak' else {}
     if opts.get('flat_min_syllables') and len(sylls) >= opts['flat_min_syllables']:
         for x in sylls:
@@ -259,8 +334,9 @@ class HawaiianClassifier:
 
     def __init__(self, lexicon: Iterable[str] = (), english_vocab: Iterable[str] = (),
                  min_unknown_syllables: Optional[int] = None, trusted: Iterable[str] = (),
-                 alphabet: str = 'dp'):
+                 alphabet: str = 'dp', table: Optional[dict] = None):
         self.alphabet = alphabet
+        self.table = default_tables() if table is None else table
         self.marked_forms = {}
         self.trusted = {strip_marks(normalize_okina(w)).lower() for w in trusted}
         for w in lexicon:
@@ -295,7 +371,7 @@ class HawaiianClassifier:
         token = normalize_okina(token)
         if not is_marked(token):
             token = self.marked_forms.get(token.lower(), token)
-        return to_ipa(token, reg, alphabet=self.alphabet)
+        return to_ipa(token, reg, alphabet=self.alphabet, table=self.table)
 
 
 def load_lexicon(path) -> List[str]:
