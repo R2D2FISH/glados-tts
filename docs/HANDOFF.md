@@ -121,7 +121,7 @@ and after any crash. If you find it unset, set it before continuing. Remove it w
   **Checkpoints now live on the HDD**: `~/hdd/machine-learning/tts/styletts2_models/GLaDOS`
   (`../StyleTTS2/Models/GLaDOS` is a symlink to it); the SSD is ~90% full. stdout:
   `corpus/styletts2_ft/train_resume.out`. Listening page per checkpoint: `corpus/finetune_eval/`.
-- Checkpoint listening: `python -m tools.teacher.eval_checkpoints 44 49 ...` (styletts2 env, CPU so it can
+- Checkpoint listening: `python -m tools.teacher.eval_checkpoints 44 49 ...` (glados env, CPU so it can
   run beside training, ~real time) renders `corpus/holdout.tsv` -> `corpus/finetune_eval/` and the unseen
   `corpus/novel_eval.tsv` (general / directions / numbers) -> `corpus/novel_eval/`; then rebuild each page
   with `python -m tools.corpus.listen <folder> --text <tsv>`.

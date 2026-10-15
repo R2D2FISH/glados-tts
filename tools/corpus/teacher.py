@@ -1,5 +1,14 @@
 """Render a manifest with the teacher: audio plus everything a student needs.
 
+StyleTTS2 (default, `render_styletts2`; manifests built with the espeak alphabet).
+Per utterance this writes
+  wav/<utt>.wav          24 kHz int16
+  feat/<utt>.npz         tokens, dur (frames of 300 samples per token), f0, energy
+                         (two values per frame)
+and appends utt|phonemes|frames to metadata.<shard>.csv. Mels are left to each
+student, since students differ in sample rate and mel setup.
+
+ForwardTacotron (`render`, the old teacher; manifests built with --alphabet dp).
 Per utterance this writes
   wav/<utt>.wav          22.05 kHz int16 from the teacher vocoder
   feat/<utt>.npz         tokens, mel_post (80 x T), dur, pitch, energy
@@ -20,6 +29,52 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+
+
+def render_styletts2(manifest: Path, out: Path, checkpoint: str, config: str, ref: str,
+                     repo: str = '../StyleTTS2', shard: str = '0/1', device: str = 'auto', limit: int = 0,
+                     alpha: float = 0.3, beta: float = 0.7, seed: int = 0) -> int:
+    import torch
+    from scipy.io.wavfile import write as write_wav
+    from tools.corpus.styletts2_teacher import StyleTTS2Teacher
+
+    if device == 'auto':
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    k, n = map(int, shard.split('/'))
+    teacher = None
+    (out / 'wav').mkdir(parents=True, exist_ok=True)
+    (out / 'feat').mkdir(parents=True, exist_ok=True)
+    meta = open(out / f'metadata.{k}.csv', 'a', encoding='utf-8')
+    done = 0
+    t0 = time.time()
+    with open(manifest, encoding='utf-8') as f:
+        for i, line in enumerate(f):
+            if i % n != k:
+                continue
+            row = json.loads(line)
+            utt = row['utt']
+            if (out / 'feat' / f'{utt}.npz').exists():
+                continue
+            if 'ˈ' not in row['phonemes'] and 'ˌ' not in row['phonemes']:
+                raise SystemExit(f'{manifest}: phonemes are not espeak-style; rebuild with --alphabet espeak')
+            if teacher is None:
+                teacher = StyleTTS2Teacher(repo=repo, config=config, checkpoint=checkpoint, ref=ref,
+                                           alpha=alpha, beta=beta, seed=seed + k, device=device)
+            # StyleTTS2 has no speaking-rate knob; alpha scales the predicted durations
+            teacher.length_scale = 1.0 / float(row.get('alpha') or 1.0)
+            audio, feat = teacher.synthesize(row['text'], row['phonemes'], features=True)
+            write_wav(out / 'wav' / f'{utt}.wav', teacher.sample_rate,
+                      (np.clip(audio, -1, 1) * 32767).astype(np.int16))
+            np.savez_compressed(out / 'feat' / f'{utt}.npz', **feat)
+            meta.write(f"{utt}|{row['phonemes']}|{int(feat['dur'].sum())}\n")
+            done += 1
+            if done % 100 == 0:
+                meta.flush()
+                print(f'{done} rendered, {done / (time.time() - t0):.2f} utt/s')
+            if limit and done >= limit:
+                break
+    meta.close()
+    return done
 
 
 def render(manifest: Path, out: Path, model: Path, vocoder: Path, emb: Path,

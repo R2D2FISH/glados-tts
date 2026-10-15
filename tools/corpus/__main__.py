@@ -93,7 +93,7 @@ def cmd_osm(args):
 def cmd_prose_llm(args):
     from tools.corpus.prose_llm import generate
     path = generate(Path(args.work) / 'prose', batches=args.batches, per_batch=args.per_batch, seed=args.seed,
-                    backend=args.backend, model=args.model, jobs=args.jobs)
+                    backend=args.backend, model=args.model, jobs=args.jobs, mode=args.mode, work=Path(args.work))
     print(f'wrote {path}')
 
 
@@ -101,7 +101,7 @@ def cmd_build(args):
     _, regions = _regions(args)
     report = build_mod.build(Path(args.work), [p.strip() for p in args.profiles.split(',')], regions,
                              extra_dirs=[Path(d) for d in args.extra_dir], seed=args.seed,
-                             profiles_cfg=Path(args.profiles_config))
+                             profiles_cfg=Path(args.profiles_config), alphabet=args.alphabet)
     for section, cats in report.items():
         tot_h = sum(c['hours'] for c in cats.values())
         tot_n = sum(c['items'] for c in cats.values())
@@ -111,24 +111,28 @@ def cmd_build(args):
 
 
 def cmd_render(args):
-    from tools.corpus.teacher import render
+    from tools.corpus.teacher import render, render_styletts2
     manifest = Path(args.manifest)
     out = Path(args.out or Path(args.work) / 'render' / manifest.stem)
-    n = render(manifest, out, Path(args.model), Path(args.vocoder), Path(args.emb),
-               shard=args.shard, device=args.device, limit=args.limit)
+    if args.teacher == 'styletts2':
+        n = render_styletts2(manifest, out, args.checkpoint, args.config, args.ref, repo=args.repo,
+                             shard=args.shard, device=args.device, limit=args.limit, seed=args.seed)
+    else:
+        n = render(manifest, out, Path(args.model), Path(args.vocoder), Path(args.emb),
+                   shard=args.shard, device=args.device, limit=args.limit)
     print(f'rendered {n} utterances into {out}')
 
 
 def cmd_say(args):
     from tools.corpus.frontend import Frontend
     lex = sorted(Path(args.work).glob('regions/*/hawaiian_lexicon.tsv'))
-    fe = Frontend(lexicons=lex)
+    fe = Frontend(alphabet=args.alphabet, lexicons=lex)
     print('spoken:  ', fe.spoken(args.text, args.nav))
     print('phonemes:', fe(args.text, args.nav))
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog='python -m corpus', description=__doc__,
+    ap = argparse.ArgumentParser(prog='python -m tools.corpus', description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--work', default='corpus_work')
     ap.add_argument('--regions-config', default=str(CONFIG / 'regions.yaml'))
@@ -150,7 +154,10 @@ def main(argv=None):
     region_cmd('routes', cmd_routes, 'sample routes').add_argument('--n', type=int)
     region_cmd('osm', cmd_osm, 'fetch + harvest + tiles + routes').add_argument('--n', type=int)
 
-    p = sub.add_parser('prose-llm', help='generate original prose with Claude (Claude Code or the API)')
+    p = sub.add_parser('prose-llm', help='generate original text with Claude (Claude Code or the API)')
+    p.add_argument('--mode', default='glados',
+                   choices=['glados', 'home', 'agent', 'internet', 'nav-asides', 'nav-rewrite'],
+                   help='what to write (see tools/corpus/prose_llm.py)')
     p.add_argument('--backend', choices=['claude-code', 'api'], default='claude-code')
     p.add_argument('--model', help='default: claude-sonnet-5-5 (claude-code), claude-opus-5-5 (api)')
     p.add_argument('--batches', type=int, default=20)
@@ -159,16 +166,24 @@ def main(argv=None):
     p.set_defaults(fn=cmd_prose_llm)
 
     p = sub.add_parser('build', help='assemble pool and write profile manifests')
-    p.add_argument('--profiles', default='eval,tiny,small,general')
+    p.add_argument('--profiles', default='eval,base,base_small,ft_nav,ft_home,ft_agent')
     p.add_argument('--regions', default='all')
     p.add_argument('--extra-dir', action='append', default=[],
                    help='more text: curated files ("# category: X" header) or plain books')
+    p.add_argument('--alphabet', choices=['espeak', 'dp'], default='espeak',
+                   help='espeak: the StyleTTS2 teacher; dp: the old ForwardTacotron')
     p.set_defaults(fn=cmd_build)
 
     p = sub.add_parser('render', help='render a manifest with the teacher model')
     p.add_argument('--manifest', required=True)
     p.add_argument('--out')
-    p.add_argument('--model', default='models/glados-new.pt')
+    p.add_argument('--teacher', choices=['styletts2', 'forwardtacotron'], default='styletts2')
+    p.add_argument('--repo', default='../StyleTTS2', help='styletts2: its checkout (paths below are relative to it)')
+    p.add_argument('--config', default='Models/GLaDOS/config.yml')
+    p.add_argument('--checkpoint', default='Models/GLaDOS/epoch_2nd_00079.pth', help='styletts2: epoch 80')
+    p.add_argument('--ref', default=str(Path('corpus/refs_p2').resolve()),
+                   help='styletts2: reference wav or folder whose style vectors are averaged')
+    p.add_argument('--model', default='models/glados-new.pt', help='forwardtacotron only, as are the next two')
     p.add_argument('--vocoder', default='models/vocoder-gpu.pt')
     p.add_argument('--emb', default='models/emb/glados_p2.pt')
     p.add_argument('--shard', default='0/1')
@@ -179,6 +194,7 @@ def main(argv=None):
     p = sub.add_parser('say', help='show normalization and phonemes for a line')
     p.add_argument('text')
     p.add_argument('--nav', action='store_true')
+    p.add_argument('--alphabet', choices=['espeak', 'dp'], default='espeak')
     p.set_defaults(fn=cmd_say)
 
     args = ap.parse_args(argv)

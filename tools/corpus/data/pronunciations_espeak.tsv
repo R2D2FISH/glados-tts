@@ -1,0 +1,61 @@
+# Single-word pronunciation overrides for the espeak alphabet (the StyleTTS2 teacher).
+# word<TAB>IPA in espeak-ng en-us style, as `phonemizer` writes it: stress mark right
+# before the vowel (spoʊkˈæn), ɹ not r, ɡ not g, ɚ unstressed / ɜː stressed r-vowel,
+# ɑː and uː always long, unstressed final -y as i. Same words as pronunciations.tsv
+# (the deep-phonemizer alphabet); keep the two lists in step.
+# Only list words whose local pronunciation is unambiguous wherever they occur.
+ojai	ˈoʊhaɪ
+puyallup	pjuːˈæləp
+sequim	skwˈɪm
+snoqualmie	snoʊkwˈɑːlmi
+spokane	spoʊkˈæn
+boise	bˈɔɪsi
+jolla	hˈɔɪə
+cahuenga	kəwˈɛŋɡə
+tehachapi	təhˈætʃəpi
+lompoc	lˈɑːmpoʊk
+pojoaque	poʊwˈɑːki
+salida	səlˈaɪdə
+tooele	tuːˈɪlə
+worcester	wˈʊstɚ
+gloucester	ɡlˈɑːstɚ
+leominster	lˈɛmɪnstɚ
+haverhill	hˈeɪvɹɪl
+peabody	pˈiːbədi
+scituate	sˈɪtʃuːɪt
+billerica	bɪlɹˈɪkə
+schuylkill	skˈuːkəl
+passyunk	pˈæʃʌŋk
+cynwyd	kˈɪnwɪd
+poughkeepsie	pəkˈɪpsi
+skaneateles	skˌɪniˈætləs
+tchoupitoulas	tʃˌɑːpətˈuːləs
+natchitoches	nˈækətɪʃ
+thibodaux	tˈɪbədoʊ
+plaquemines	plˈækmɪnz
+atchafalaya	ətʃˌæfəlˈaɪə
+okeechobee	ˌoʊkiːtʃˈoʊbi
+kissimmee	kɪsˈɪmi
+biloxi	bəlˈʌksi
+oconomowoc	oʊkˈɑːnəmoʊwˌɑːk
+kinnickinnic	kˈɪnɪkɪnˌɪk
+mukwonago	mʌkwˈɑːnəɡoʊ
+wauwatosa	wˌɔːwətˈoʊsə
+waukesha	wˈɔːkɪʃɔː
+pewaukee	piːwˈɔːki
+ashwaubenon	æʃwˈɑːbənɑːn
+ypsilanti	ˌɪpsɪlˈænti
+kalamazoo	kˌæləməzˈuː
+gratiot	ɡɹˈæʃət
+charlevoix	ʃˈɑːɹləvˌɔɪ
+mackinac	mˈækɪnˌɔː
+wayzata	waɪzˈɛɾə
+pflugerville	flˈuːɡɚvˌɪl
+gruene	ɡɹˈiːn
+boerne	bˈɜːni
+mexia	məhˈeɪə
+refugio	ɹəfjˈʊɹioʊ
+valdez	vældˈiːz
+kenai	kˈiːnaɪ
+butte	bjˈuːt
+pierre	pˈɪɹ

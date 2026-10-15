@@ -21,13 +21,14 @@ import yaml
 
 from tools.corpus import passages
 from tools.corpus.hawaiian import HawaiianClassifier, load_lexicon
-from tools.corpus.instructions import render_route, signature
+from tools.corpus.instructions import load_asides, render_route, signature
+from tools.corpus.frontend import count_phones
 from tools.corpus.routes import read_routes
 
 CONFIG = Path(__file__).parent / 'config'
-NAV_CATEGORIES = {'nav_terse', 'nav_verbal', 'hawaiian', 'numbers', 'place_names'}
+NAV_CATEGORIES = {'nav_terse', 'nav_verbal', 'nav_glados', 'hawaiian', 'numbers', 'place_names'}
 SEC_PER_PHONE = 0.065          # teacher at alpha 1.0: ~204 frames for 37 symbols
-SIGNATURE_CAP = {'nav_terse': 40, 'nav_verbal': 40, 'hawaiian': 400, 'numbers': 60}
+SIGNATURE_CAP = {'nav_terse': 40, 'nav_verbal': 40, 'nav_glados': 40, 'hawaiian': 400, 'numbers': 60}
 
 
 def item_id(item: Dict) -> str:
@@ -39,13 +40,17 @@ def item_id(item: Dict) -> str:
 
 def region_items(work: Path, regions: Dict, seed: int = 0) -> List[Dict]:
     items = []
+    asides = {}
+    for path in [passages.DATA / 'nav_asides.tsv', *sorted((work / 'prose').glob('nav_asides_*.tsv'))]:
+        for ctx, lines in load_asides(path).items():
+            asides.setdefault(ctx, []).extend(lines)
     for name, cfg in regions.items():
         rdir = work / 'regions' / name
         routes = rdir / 'routes.jsonl'
         if routes.exists():
             rng = random.Random(f'{seed}:{name}')
             for i, route in enumerate(read_routes(routes)):
-                for it in render_route(route, rng, name, i):
+                for it in render_route(route, rng, name, i, asides=asides):
                     it['nav'] = True
                     items.append(it)
         names = rdir / 'names.tsv'
@@ -98,14 +103,15 @@ def build_pool(work: Path, regions: Dict, extra_dirs: Iterable[Path] = (), seed:
 # ---------------------------------------------------------------------------
 # phonemes (cached)
 
-def phonemize_pool(pool: List[Dict], work: Path, lexicons: List[Path]) -> None:
+def phonemize_pool(pool: List[Dict], work: Path, lexicons: List[Path], alphabet: str = 'espeak') -> None:
     from tools.corpus.frontend import Frontend
 
-    h = hashlib.sha1()
+    h = hashlib.sha1(alphabet.encode())
     for p in sorted(lexicons) + [passages.DATA / 'hawaiian_seed.txt']:
         if p.exists():
             h.update(p.read_bytes())
-    h.update((passages.DATA / 'pronunciations.tsv').read_bytes())
+    for name in ('pronunciations.tsv', 'pronunciations_espeak.tsv'):
+        h.update((passages.DATA / name).read_bytes())
     for mod in ('normalize.py', 'hawaiian.py', 'frontend.py'):
         h.update((Path(__file__).parent / mod).read_bytes())
     version = h.hexdigest()[:10]
@@ -117,7 +123,7 @@ def phonemize_pool(pool: List[Dict], work: Path, lexicons: List[Path]) -> None:
             cache[(r['text'], r['nav'])] = r
     todo = [it for it in pool if (it['text'], it['nav']) not in cache]
     if todo:
-        fe = Frontend(lexicons=lexicons)
+        fe = Frontend(alphabet=alphabet, lexicons=lexicons)
         print(f'phonemizing {len(todo)} items ({len(cache)} cached)')
         with open(cache_path, 'a', encoding='utf-8') as f:
             for nav in (True, False):
@@ -134,7 +140,7 @@ def phonemize_pool(pool: List[Dict], work: Path, lexicons: List[Path]) -> None:
     for it in pool:
         r = cache[(it['text'], it['nav'])]
         it['spoken'], it['phonemes'] = r['spoken'], r['phonemes']
-        it['est_sec'] = round(len(r['phonemes']) * SEC_PER_PHONE, 2)
+        it['est_sec'] = round(count_phones(r['phonemes']) * SEC_PER_PHONE, 2)
         if r['hawaiian'] and 'hawaiian' not in it['tags']:
             it['tags'].append('hawaiian')
         # route instructions that mention Hawaiian names count toward the Hawaiian budget
@@ -266,11 +272,11 @@ def write_manifest(items: List[Dict], alphas: List[float], path: Path) -> Dict:
 
 
 def build(work: Path, profiles: List[str], regions: Dict, extra_dirs: Iterable[Path] = (), seed: int = 0,
-          profiles_cfg: Path = CONFIG / 'profiles.yaml') -> Dict:
+          profiles_cfg: Path = CONFIG / 'profiles.yaml', alphabet: str = 'espeak') -> Dict:
     cfg = yaml.safe_load(open(profiles_cfg))['profiles']
     pool = build_pool(work, regions, extra_dirs, seed)
     lexicons = [work / 'regions' / r / 'hawaiian_lexicon.tsv' for r, c in regions.items() if c.get('hawaiian')]
-    phonemize_pool(pool, work, lexicons)
+    phonemize_pool(pool, work, lexicons, alphabet)
     pool = [it for it in pool if it['phonemes'] and len(it['phonemes']) > 1]
     cats = Counter(it['category'] for it in pool)
     report = {'pool': {c: {'items': n, 'hours': round(sum(i['est_sec'] for i in pool if i['category'] == c) / 3600, 2)}
@@ -281,10 +287,18 @@ def build(work: Path, profiles: List[str], regions: Dict, extra_dirs: Iterable[P
     exclude = {it['id'] for it in eval_items}
     if eval_cfg:
         report['eval'] = write_manifest(eval_items, eval_cfg.get('alphas', [1.0]), out / 'eval.jsonl')
-    for name in profiles:
+    picked = {}
+    # profiles with `disjoint_from` are built after the ones they exclude
+    for name in sorted(profiles, key=lambda n: bool(cfg[n].get('disjoint_from'))):
         if name == 'eval':
             continue
-        chosen = select_profile(pool, cfg[name], exclude, seed)
+        skip = set(exclude)
+        for other in cfg[name].get('disjoint_from', []):
+            if other not in picked:
+                picked[other] = {it['id'] for it in select_profile(pool, cfg[other], exclude, seed)}
+            skip |= picked[other]
+        chosen = select_profile(pool, cfg[name], skip, seed)
+        picked[name] = {it['id'] for it in chosen}
         report[name] = write_manifest(chosen, cfg[name].get('alphas', [1.0]), out / f'{name}.jsonl')
     (out / 'report.json').write_text(json.dumps(report, indent=1))
     return report

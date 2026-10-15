@@ -8,9 +8,10 @@ The pretrained checkpoints carry a usage condition: if a cloned voice is made
 public without the speaker's permission, it must be announced as synthesized.
 
 Phonemes: StyleTTS2 (and its PL-BERT) were trained on espeak-ng IPA with stress
-marks, so by default the text is phonemized with espeak here and our own
-DeepPhonemizer IPA is ignored. Words covered by lexicon.txt or the Hawaiian
-rules are the exception: those are spliced in from our IPA (see `_phonemize`).
+marks. `phonemes` from tools.corpus.frontend (alphabet 'espeak', the default) are
+used as given, since they already carry the Hawaiian G2P, the pronunciation
+overrides and the nav-aware normalizer. Anything else (empty, or DeepPhonemizer
+IPA, which never has stress marks) is ignored and the raw text goes to espeak.
 
 Style: `ref` is a wav, or a folder of wavs whose style vectors are averaged
 (the average of many real lines is a steadier GLaDOS than any single clip).
@@ -38,6 +39,7 @@ class StyleTTS2Teacher:
         import yaml
         self.torch = torch
         self.device = device
+        self.length_scale = 1.0  # >1 speaks slower (scales the predicted durations)
         self.alpha, self.beta = float(alpha), float(beta)
         self.diffusion_steps, self.embedding_scale = int(diffusion_steps), float(embedding_scale)
         self.rng = torch.Generator(device='cpu').manual_seed(int(seed))
@@ -122,12 +124,17 @@ class StyleTTS2Teacher:
     # --- text
     def _phonemize(self, text, phonemes):
         from nltk.tokenize import word_tokenize
+        if phonemes and ('ˈ' in phonemes or 'ˌ' in phonemes):
+            return phonemes                # espeak-style, already tokenized by the frontend
         ps = self.espeak.phonemize([text.strip()])[0]
-        # TODO: splice in lexicon.txt / Hawaiian overrides from `phonemes`
         return ' '.join(word_tokenize(ps))
 
     # --- synthesis
-    def synthesize(self, text, phonemes='', ref_s=None):
+    def synthesize(self, text, phonemes='', ref_s=None, features=False):
+        """Audio at 24 kHz. features=True also returns a dict with the token ids, the
+        predicted frames per token (`dur`, 300-sample hops), and the predicted F0 and
+        energy curves (`f0`, `energy`, two values per frame), free targets for
+        students with explicit duration/pitch."""
         torch = self.torch
         ref_s = self.ref_s if ref_s is None else ref_s
         if ref_s is None:
@@ -149,7 +156,8 @@ class StyleTTS2Teacher:
 
             d = m.predictor.text_encoder(d_en, s, lengths, mask)
             x, _ = m.predictor.lstm(d)
-            dur = torch.round(torch.sigmoid(m.predictor.duration_proj(x)).sum(-1).squeeze()).clamp(min=1).long()
+            dur = torch.sigmoid(m.predictor.duration_proj(x)).sum(-1).squeeze() * self.length_scale
+            dur = torch.round(dur).clamp(min=1).long()
             aln = torch.repeat_interleave(torch.eye(len(dur), device=self.device), dur, dim=1).unsqueeze(0)
 
             en = d.transpose(-1, -2) @ aln
@@ -159,4 +167,9 @@ class StyleTTS2Teacher:
                 asr = torch.cat([asr[:, :, :1], asr[:, :, :-1]], 2)
             f0, n = m.predictor.F0Ntrain(en, s)
             out = m.decoder(asr, f0, n, ref.squeeze().unsqueeze(0))
-        return out.squeeze().float().cpu().numpy()[:-50]  # the model leaves a click in the last samples
+        audio = out.squeeze().float().cpu().numpy()[:-50]  # the model leaves a click in the last samples
+        if not features:
+            return audio
+        return audio, {'tokens': tokens.squeeze(0).cpu().numpy().astype(np.int16),
+                       'dur': dur.reshape(-1).cpu().numpy().astype(np.int16),
+                       'f0': f0.squeeze(0).float().cpu().numpy(), 'energy': n.squeeze(0).float().cpu().numpy()}

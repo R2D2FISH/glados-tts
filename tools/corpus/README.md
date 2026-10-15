@@ -1,9 +1,11 @@
 # Distillation corpus
 
-Builds text corpora for distilling the GLaDOS teacher into small students. A
-nav-heavy mix suits a Pi Zero-class voice; a prose-heavy mix suits a general
-voice. It also renders that text with the teacher, so each student gets the
-teacher's audio, mels and per-token durations, pitch and energy.
+Builds text corpora for distilling the GLaDOS teacher (StyleTTS2, GLaDOS fine-tune,
+epoch 80) into small students: one generic `base` corpus covering all kinds of text,
+with extra strength in directions, home-assistant lines and chatbot/agent replies,
+plus scenario fine-tune sets (`ft_nav`, `ft_home`, `ft_agent`) for specialising the
+smallest students. It also renders that text with the teacher, so each student gets
+the teacher's audio and per-token durations, F0 and energy.
 
 ```
 OSM extracts ──► harvest ──► names, Hawaiian lexicon, route endpoints
@@ -34,11 +36,12 @@ GB of RAM and some minutes. Hawaii takes seconds.
 ```bash
 python -m tools.corpus osm --regions hawaii                 # download, harvest, tiles, routes
 python -m tools.corpus osm --regions all                    # every region in config/regions.yaml
-python -m tools.corpus prose-llm --batches 200              # optional: Sonnet 5.5 via your Claude Code login
+python -m tools.corpus prose-llm --mode glados --batches 60     # Sonnet 5.5 via your Claude Code login
+python -m tools.corpus prose-llm --mode home --batches 100      # also: agent, internet, nav-asides, nav-rewrite
 python -m tools.corpus prose-llm --backend api              # or the Anthropic API (key or `ant auth login`)
-python -m tools.corpus build --profiles eval,tiny,small,general --extra-dir ~/books
-python -m tools.corpus render --manifest corpus_work/manifests/tiny.jsonl \
-       --model path/to/your/epoch80.pt --shard 0/2    # run 1/2 in another process
+python -m tools.corpus build --extra-dir ~/gutenberg        # eval, base, base_small, ft_nav, ft_home, ft_agent
+python -m tools.corpus render --manifest corpus_work/manifests/base.jsonl \
+       --shard 0/2                                          # StyleTTS2 epoch 80; run 1/2 in another process
 python -m tools.corpus say "In 0.3 mi, turn L onto Kalanianaʻole Hwy" --nav
 python -m pytest tools/corpus/tests
 ```
@@ -54,17 +57,20 @@ Everything is written under `corpus_work/` (or the path given to `--work`):
 | `regions/<r>/routes.jsonl` | raw Valhalla maneuvers, so text can be re-rendered without routing again |
 | `prose/*.txt` | Claude-written prose (`prose-llm` appends and dedupes; a new `--seed` starts a new file) |
 | `phonemes.<hash>.jsonl` | frontend cache; a new hash appears when the frontend or lexicons change |
-| `manifests/{eval,tiny,small,general}.jsonl` | `utt, category, text, spoken, phonemes, alpha, est_sec, ...` |
+| `manifests/{eval,base,base_small,ft_nav,ft_home,ft_agent}.jsonl` | `utt, category, text, spoken, phonemes, alpha, est_sec, ...` |
 | `manifests/report.json` | hours and items per category, for the pool and for each profile |
-| `render/<manifest>/` | `wav/`, `feat/*.npz` (tokens, mel_post, dur, pitch, energy), `metadata.<shard>.csv` |
+| `render/<manifest>/` | `wav/` (24 kHz), `feat/*.npz` (tokens, dur, f0, energy), `metadata.<shard>.csv` |
 
 ## Profiles
 
 `config/profiles.yaml` sets the hours and per-category weights for each
 profile. Weights are shares of audio time, not item counts.
 
-- **tiny** is about 60% navigation.
-- **general** is about 60% prose and balanced text.
+- **base** (30 h, three speaking rates) / **base_small** (8 h): the generic mix
+  every student pretrains on: GLaDOS prose, internet-style text, books, agent and
+  home-assistant lines, with nav, Hawaiian names and numbers at about a quarter.
+- **ft_nav**, **ft_home**, **ft_agent**: scenario fine-tune sets, `disjoint_from`
+  base, for specialising a small student after pretraining.
 - **eval** is drawn first and excluded from every training profile. Render it
   with every checkpoint and vocoder you want to compare.
 
@@ -72,11 +78,25 @@ Within each category, items are chosen greedily by new diphones, words and
 street names gained per second of audio. Near-duplicate templates are capped,
 so "Turn right onto X" can't fill the nav budget. If a category runs short,
 the build prints a note and gives the leftover time to the other categories.
-Prose will run short until you add books (`--extra-dir`) or run `prose-llm`.
+Prose, home, agent, internet and books run short until you run `prose-llm` and
+add plain-text books (`--extra-dir`; Project Gutenberg works as is).
+
+Nav text is varied on purpose: the distance can lead or trail ("In 300 ft, turn
+left" / "Turn left in 300 ft" / "Coming up in 300 ft: ..."), chained maneuvers use
+several joiners, turns are sometimes announced instead of ordered, and about 8% of
+instructions get an in-character aside matched to the maneuver (`data/nav_asides.tsv`
+plus `prose-llm --mode nav-asides`), filed as `nav_glados`. `prose-llm --mode
+nav-rewrite` rewrites real instructions in character with the names kept.
 
 ## Text frontend
 
-`corpus/frontend.py` is the student's text frontend too. Keep it identical
+`tools/corpus/frontend.py` is the student's text frontend too. Its default
+alphabet is espeak-ng IPA with stress marks, the teacher's own (StyleTTS2 was
+fine-tuned on `phonemizer` espeak output); Hawaiian words and the place-name
+overrides (`data/pronunciations_espeak.tsv`) are spliced in as espeak-style IPA,
+and the teacher uses those phonemes as given. `--alphabet dp` keeps the old
+DeepPhonemizer alphabet for ForwardTacotron; the plan is to retrain
+deep-phonemizer on espeak-style IPA for unseen words. Keep it identical
 between teacher render and student inference.
 
 - **Normalizer** (`normalize.py`, nav mode): handles street-type suffixes

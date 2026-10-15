@@ -3,79 +3,119 @@
 # relative shares of audio duration, not item counts, so long prose passages
 # don't silently crowd out short nav prompts (or vice versa).
 #
+# Layout: one generic `base` corpus that every student pretrains on (all kinds of
+# text, with extra weight on directions, home assistant and agent replies), plus
+# scenario fine-tune sets (`ft_*`) that are disjoint from base, so a small
+# student can be pretrained on base and then specialised. `base_small` is a
+# shorter base for students too small to be worth 30 h.
+#
 # Categories (assigned by the builders):
-#   nav_terse      app-style instructions ("In 0.3 mi, turn left onto Pali Hwy")
+#   nav_terse      app-style instructions ("In 0.3 mi, turn left onto Pali Hwy"), varied frames
 #   nav_verbal     Valhalla's spoken instructions, full sentences
+#   nav_glados     instructions with an in-character aside, or rewritten in character (prose-llm nav-rewrite)
 #   hawaiian       Hawaiian street names in nav templates (strict + local forms)
 #   place_names    curated hard US names in short carrier sentences
 #   numbers        times, distances, addresses, exits, phone-style digits
 #   simple         short phrases, single words, confirmations
-#   prose          GLaDOS-tone passages and general narrative prose
-#   balanced       phonetically balanced sentences (Harvard/Arctic style)
+#   prose          GLaDOS-tone lines and passages (curated + prose-llm glados)
+#   home           GLaDOS home-assistant lines (prose-llm home)
+#   agent          chatbot / agent replies, mostly in character (prose-llm agent)
+#   internet       neutral internet-style text (prose-llm internet; or your own files)
+#   books          plain text from --extra-dir (e.g. Project Gutenberg)
 #   hard_text      heteronyms, acronyms, punctuation, questions, lists
 #   vocoder_stress sibilant/plosive/nasal-dense lines, long pauses, sustained vowels
 #
-# `alphas` renders the same item at several speaking rates; for a tiny student
-# this mostly teaches robustness, so keep it to the general profiles.
+# `alphas` renders the same item at several speaking rates (StyleTTS2: scales the
+# predicted durations by 1/alpha).
 
 profiles:
-  tiny:          # nav voice on a Pi Zero class device
-    hours: 6
-    alphas: [1.0]
-    weights:
-      nav_terse: 45
-      nav_verbal: 15
-      hawaiian: 12
-      place_names: 5
-      numbers: 10
-      simple: 5
-      prose: 3
-      balanced: 3
-      hard_text: 1
-      vocoder_stress: 1
-
-  small:         # nav-first but still conversational
-    hours: 12
-    alphas: [1.0]
-    weights:
-      nav_terse: 25
-      nav_verbal: 12
-      hawaiian: 10
-      place_names: 5
-      numbers: 8
-      simple: 5
-      prose: 20
-      balanced: 7
-      hard_text: 5
-      vocoder_stress: 3
-
-  general:       # general-purpose GLaDOS on a Pi 4/5
+  base:          # the generic corpus every student starts from
     hours: 30
     alphas: [0.9, 1.0, 1.1]
     weights:
+      prose: 16
+      internet: 14
+      books: 12
+      agent: 12
+      home: 10
       nav_terse: 6
-      nav_verbal: 6
-      hawaiian: 5
-      place_names: 3
+      nav_verbal: 4
+      nav_glados: 4
+      hawaiian: 4
       numbers: 5
+      place_names: 2
       simple: 4
-      prose: 50
-      balanced: 10
-      hard_text: 8
-      vocoder_stress: 3
+      hard_text: 5
+      vocoder_stress: 2
+
+  base_small:    # same mix, for students too small to need 30 h
+    hours: 8
+    alphas: [1.0]
+    weights:
+      prose: 16
+      internet: 14
+      books: 12
+      agent: 12
+      home: 10
+      nav_terse: 6
+      nav_verbal: 4
+      nav_glados: 4
+      hawaiian: 4
+      numbers: 5
+      place_names: 2
+      simple: 4
+      hard_text: 5
+      vocoder_stress: 2
+
+  ft_nav:        # directions fine-tune (e.g. a Pi Zero class nav voice)
+    hours: 5
+    alphas: [1.0]
+    disjoint_from: [base, base_small]
+    weights:
+      nav_terse: 35
+      nav_verbal: 15
+      nav_glados: 15
+      hawaiian: 15
+      numbers: 10
+      place_names: 7
+      simple: 3
+
+  ft_home:       # home-assistant fine-tune
+    hours: 3
+    alphas: [1.0]
+    disjoint_from: [base, base_small]
+    weights:
+      home: 60
+      numbers: 15
+      simple: 15
+      prose: 10
+
+  ft_agent:      # chatbot / agent fine-tune
+    hours: 3
+    alphas: [1.0]
+    disjoint_from: [base, base_small]
+    weights:
+      agent: 60
+      internet: 15
+      hard_text: 15
+      prose: 10
 
   eval:          # fixed regression set: render every checkpoint/vocoder on this
-    items: 400
+    items: 480
     alphas: [1.0]
     stratified: true
     weights:
       nav_terse: 1
       nav_verbal: 1
+      nav_glados: 1
       hawaiian: 1
       place_names: 1
       numbers: 1
       simple: 1
       prose: 1
-      balanced: 1
+      home: 1
+      agent: 1
+      internet: 1
+      books: 1
       hard_text: 1
       vocoder_stress: 1

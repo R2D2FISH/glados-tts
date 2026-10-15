@@ -61,7 +61,32 @@ PHONES = {
         'okina': '',
     },
 }
-PRIMARY, SECONDARY = 'ˈ', 'ˌ'          # internal only; never emitted
+PRIMARY, SECONDARY = 'ˈ', 'ˌ'          # emitted only in the espeak alphabet
+
+# espeak-ng style, for the StyleTTS2 teacher (and PL-BERT), which were trained on
+# `phonemizer` espeak en-us output: stress marks right before the vowel (həlˈoʊ),
+# ʔ for a glottal stop (bˈʌʔn̩). en-us espeak never writes a bare ɑ or u, only ɑː
+# and uː, so those are used everywhere; unstressed a reduces to ə (strict) or
+# espeak's ɐ (Hawaiʻi English, as in ɐɡˈɛn).
+PHONES_ESPEAK = {
+    'strict': {
+        'vowel': {'a': ('ɑː', 'ɑː', 'ə'), 'e': ('ɛ', 'ɛ', 'ɛ'), 'i': ('iː', 'iː', 'i'),
+                  'o': ('oʊ', 'oʊ', 'oʊ'), 'u': ('uː', 'uː', 'uː')},
+        'long': {'a': 'ɑː', 'e': 'eɪ', 'i': 'iː', 'o': 'oʊ', 'u': 'uː'},
+        'diphthong': {'ai': 'aɪ', 'ae': 'aɪ', 'ao': 'aʊ', 'au': 'aʊ', 'ei': 'eɪ',
+                      'eu': 'ɛuː', 'oi': 'ɔɪ', 'ou': 'oʊ', 'iu': 'juː'},
+        'okina': 'ʔ',
+    },
+    'local': {
+        'vowel': {'a': ('ɑː', 'ɑː', 'ɐ'), 'e': ('ɛ', 'ɛ', 'ɛ'), 'i': ('iː', 'iː', 'i'),
+                  'o': ('oʊ', 'oʊ', 'oʊ'), 'u': ('uː', 'uː', 'uː')},
+        'long': {'a': 'ɑː', 'e': 'ɛ', 'i': 'iː', 'o': 'oʊ', 'u': 'uː'},
+        'diphthong': {'ai': 'aɪ', 'ae': 'aɪ', 'ao': 'aʊ', 'au': 'aʊ', 'ei': 'eɪ',
+                      'eu': 'ɛuː', 'oi': 'ɔɪ', 'ou': 'oʊ', 'iu': 'juː'},
+        'okina': '',
+    },
+}
+ALPHABETS = {'dp': PHONES, 'espeak': PHONES_ESPEAK}
 
 
 @dataclass
@@ -143,10 +168,12 @@ def assign_stress(sylls: List[Syllable]) -> None:
         sylls[head].stress = PRIMARY if n == 0 else SECONDARY
 
 
-def to_ipa(word: str, register: Optional[str] = None, show_stress: bool = False) -> Optional[str]:
-    """IPA for one Hawaiian word in the phonemizer's alphabet. None if the word
-    isn't Hawaiian-shaped. show_stress=True adds ˈ/ˌ for debugging only; the
-    model has never seen those symbols."""
+def to_ipa(word: str, register: Optional[str] = None, show_stress: bool = False,
+           alphabet: str = 'dp') -> Optional[str]:
+    """IPA for one Hawaiian word. None if the word isn't Hawaiian-shaped.
+    alphabet 'dp': the deep-phonemizer's (no stress marks; show_stress=True adds
+    them for debugging only, since that model has never seen them). 'espeak':
+    espeak-ng style for the StyleTTS2 teacher, always with stress marks."""
     word = normalize_okina(word)
     if register is None:
         register = 'strict' if is_marked(word) else 'local'
@@ -154,7 +181,8 @@ def to_ipa(word: str, register: Optional[str] = None, show_stress: bool = False)
     if sylls is None:
         return None
     assign_stress(sylls)
-    ph = PHONES[register]
+    ph = ALPHABETS[alphabet][register]
+    show_stress = show_stress or alphabet == 'espeak'
     out = []
     prev_vowel = ''
     for n, s in enumerate(sylls):
@@ -200,7 +228,9 @@ class HawaiianClassifier:
     """
 
     def __init__(self, lexicon: Iterable[str] = (), english_vocab: Iterable[str] = (),
-                 min_unknown_syllables: Optional[int] = None, trusted: Iterable[str] = ()):
+                 min_unknown_syllables: Optional[int] = None, trusted: Iterable[str] = (),
+                 alphabet: str = 'dp'):
+        self.alphabet = alphabet
         self.marked_forms = {}
         self.trusted = {strip_marks(normalize_okina(w)).lower() for w in trusted}
         for w in lexicon:
@@ -233,7 +263,7 @@ class HawaiianClassifier:
         token = normalize_okina(token)
         if reg == 'local':
             token = self.marked_forms.get(token.lower(), token)
-        return to_ipa(token, reg)
+        return to_ipa(token, reg, alphabet=self.alphabet)
 
 
 def load_lexicon(path) -> List[str]:

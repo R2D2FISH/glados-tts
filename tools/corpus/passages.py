@@ -178,8 +178,8 @@ def _titlecase_haw(s: str) -> str:
 _SENT = re.compile(r'(?<=[.!?])["”\']?\s+(?=["“\']?[A-Z])')
 
 
-def prose_from_text(path: Path, category: str = 'prose', min_words: int = 4, max_words: int = 45,
-                    max_items: Optional[int] = None, seed: int = 0, tags=('prose',)) -> List[Dict]:
+def prose_from_text(path: Path, category: str = 'books', min_words: int = 4, max_words: int = 45,
+                    max_items: Optional[int] = None, seed: int = 0, tags=('books',)) -> List[Dict]:
     """Split a plain-text file (e.g. a Project Gutenberg book) into sentence
     items. Strips Gutenberg boilerplate, joins wrapped lines, drops lines with
     odd characters. Pairs short neighbouring sentences so passages carry some

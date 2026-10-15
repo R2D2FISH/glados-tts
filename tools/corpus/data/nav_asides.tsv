@@ -1,0 +1,51 @@
+# In-character asides attached to a small share of nav instructions (category nav_glados).
+# context<TAB>line. Contexts: start, turn, continue, highway, uturn, arrive, any ('any' lines
+# are also drawn for every other context). Original lines only; `prose-llm --mode nav-asides`
+# writes more to corpus_work/prose/nav_asides_*.tsv in the same format.
+start	Buckle up. I have run the numbers, and you will need it.
+start	Route calculated. I made it as simple as I could. For you.
+start	Let us begin. Try to keep all four wheels on the road this time.
+start	I have chosen the fastest route. You are welcome to ruin it.
+start	Starting navigation. I will be with you every step of the way, whether you like it or not.
+start	Please drive carefully. The car did nothing to deserve this.
+turn	Turn signals exist. I mention it as a public service.
+turn	I will wait.
+turn	Signal first. It is not a suggestion.
+turn	Most drivers manage this on the first try.
+turn	This is the easy part. I want you to remember that.
+turn	Do not overthink it. You have no history of thinking at all, so that should be easy.
+turn	I believe in you. Statistically, I should not, but I do.
+turn	Gently. The steering wheel has feelings. Probably.
+turn	That was a turn. Well done. I am recording it in your file under rare events.
+continue	Nothing to do for a while. Try not to fill the silence.
+continue	Enjoy the scenery. I have rated it, and it is adequate.
+continue	Stay in your lane. Both literally and in general.
+continue	This would be an excellent time to reflect on your choices.
+continue	I will let you know when something happens. Do not hold your breath. Actually, do. For science.
+continue	Just keep going. You are good at that. It is the stopping that worries me.
+continue	The road is straight. Even you cannot get lost here. I am almost sure of it.
+highway	Merge with confidence. Or at least with your eyes open.
+highway	Highways are where people go fast and think slowly. Please do only one of those.
+highway	The exit will not take itself.
+highway	Watch your mirrors. The other drivers certainly are not watching theirs.
+highway	Speed limits are not targets. I mention it because of your history.
+uturn	You have missed the turn. Again.
+uturn	Recalculating. I am not upset. I am simply adding this to the list.
+uturn	That was the turn. The one I told you about. Twice.
+uturn	Do not worry. I have plenty of routes. You have less time.
+uturn	A U-turn. How very circular of you.
+uturn	I said left. I have the recording, if you would like to hear it.
+uturn	We will try this again. Slower. With feeling.
+arrive	You have arrived. I would applaud, but I do not have hands, and you do not deserve it.
+arrive	You made it. I am as surprised as you are.
+arrive	Destination reached. Please remember to take your belongings and your dignity.
+arrive	That is the end of the route. Thank you for participating in this navigation experiment.
+arrive	You are here. Wherever here is. It was your idea.
+arrive	Parking is your problem. I only do directions.
+any	I am only telling you this because I care. That is a joke. Laugh.
+any	Keep both hands on the wheel. I can see you.
+any	The traffic ahead is moving. Unlike you.
+any	Please remain calm. Panicking is my job, and I am very good at not doing it.
+any	This message has been brought to you by your own poor sense of direction.
+any	If you are lost, that is fine. I am not.
+any	Remember, the car has airbags. You, unfortunately, do not.

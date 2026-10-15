@@ -160,14 +160,92 @@ def _fix_verbal(s: str) -> str:
     return re.sub(r'(\bThen,?(?: in [^,]+,)? )(' + _VERBS + r')\b', lambda m: m.group(1) + m.group(2).lower(), s)
 
 
+def _lower(s: str) -> str:
+    return s[0].lower() + s[1:] if s and not s.startswith(('I ', "I'")) else s
+
+
+def _cap(s: str) -> str:
+    return s[0].upper() + s[1:] if s else s
+
+
+# Ways to attach the distance to an action. Weighted toward the app-standard
+# "In 300 ft, turn left" but varied, so students don't learn one sentence shape.
+DIST_FRAMES = [
+    (6, lambda d, a: f'In {d}, {_lower(a)}'),
+    (2, lambda d, a: f'{a} in {d}'),
+    (1, lambda d, a: f'After {d}, {_lower(a)}'),
+    (1, lambda d, a: f'In about {d}, {_lower(a)}'),
+    (1, lambda d, a: f'{d} ahead, {_lower(a)}'),
+    (1, lambda d, a: f'Coming up in {d}: {_lower(a)}'),
+    (1, lambda d, a: f'{a}. That is in {d}'),
+    (1, lambda d, a: f'In {d}, you will {_lower(a)}'),
+]
+# ...and to chain the next maneuver when it follows closely
+CHAIN_FRAMES = [
+    (5, lambda a, b: f'{a}, then {_lower(b)}'),
+    (2, lambda a, b: f'{a}. Then {_lower(b)}'),
+    (1, lambda a, b: f'{a}, and then {_lower(b)}'),
+    (1, lambda a, b: f'{a}. Right after that, {_lower(b)}'),
+    (1, lambda a, b: f'{a}, followed by {_lower(_gerund(b))}'),
+    (1, lambda a, b: f'{a}. Immediately {_lower(b)}'),
+]
+
+
+def _gerund(s: str) -> str:
+    """'turn left onto X' -> 'a left onto X' style noun phrase, for 'followed by'."""
+    m = re.match(r'(?i)(?:turn|bear|keep|sharp|slight) (left|right|L|R)\b(.*)', s)
+    if m:
+        side = {'L': 'left', 'R': 'right'}.get(m.group(1), m.group(1).lower())
+        return f'a {side}{m.group(2)}'
+    return f'the next step: {_lower(s)}'
+
+
+def _pick(rng: random.Random, frames):
+    total = sum(w for w, _ in frames)
+    x = rng.random() * total
+    for w, f in frames:
+        x -= w
+        if x < 0:
+            return f
+    return frames[-1][1]
+
+
+def _mood(rng: random.Random, s: str) -> str:
+    """Occasionally say the same instruction as an announcement instead of an imperative."""
+    m = re.match(r'(Turn|Bear|Keep) (left|right)\b(.*)', s)
+    if not m or rng.random() > 0.2:
+        return s
+    side, rest = m.group(2), m.group(3)
+    return rng.choice([f'Your next turn is a {side}{rest}', f'You will be turning {side}{rest}',
+                       f'Get ready to turn {side}{rest}', f'Next, a {side}{rest}'])
+
+
+def context(mtype: int, i: int, n: int) -> str:
+    """Aside context for a maneuver (see data/nav_asides.tsv)."""
+    if mtype in (DEST, DEST_R, DEST_L):
+        return 'arrive'
+    if i == 0:
+        return 'start'
+    if mtype in (UTURN_R, UTURN_L):
+        return 'uturn'
+    if mtype in (MERGE, MERGE_R, MERGE_L, RAMP_STRAIGHT, RAMP_R, RAMP_L, EXIT_R, EXIT_L):
+        return 'highway'
+    if mtype in (CONTINUE, STAY_STRAIGHT, BECOMES):
+        return 'continue'
+    return 'turn'
+
+
 def render_route(route: Dict, rng: random.Random, region: str, route_idx: int,
-                 p_preannounce: float = 0.45, p_chain: float = 0.5) -> Iterator[Dict]:
-    """Yield nav_terse and nav_verbal items for one route."""
+                 p_preannounce: float = 0.45, p_chain: float = 0.5, p_aside: float = 0.08,
+                 asides: Optional[Dict[str, List[str]]] = None) -> Iterator[Dict]:
+    """Yield nav_terse and nav_verbal items for one route, plus nav_glados items:
+    the same instructions with an in-character aside (asides: context -> lines)."""
     terse = Terse(rng)
     units = route.get('units', 'miles')
     mans = route['maneuvers']
     for i, m in enumerate(mans):
         base = {'source': 'valhalla', 'region': region, 'route': route_idx, 'maneuver': i, 'mtype': m['type']}
+        ctx = context(m['type'], i, len(mans))
         # verbal (pre and alert are often identical; keep one)
         seen = set()
         for key in ('verbal_pre_transition_instruction', 'verbal_post_transition_instruction',
@@ -180,14 +258,33 @@ def render_route(route: Dict, rng: random.Random, region: str, route_idx: int,
         s = terse.maneuver(m, units)
         if not s:
             continue
-        s = s[0].upper() + s[1:]
+        s = _mood(rng, _cap(s))
         if i > 0 and m['type'] not in (DEST, DEST_R, DEST_L) and rng.random() < p_preannounce:
-            s = f'In {terse.distance(mans[i - 1].get("length", 0.1), units)}, {s[0].lower() + s[1:]}'
+            s = _cap(_pick(rng, DIST_FRAMES)(terse.distance(mans[i - 1].get('length', 0.1), units), s))
         if i + 1 < len(mans) and m.get('length', 1) < 0.1 and rng.random() < p_chain:
             nxt = terse.maneuver(mans[i + 1], units)
             if nxt:
-                s = f'{s}, then {nxt[0].lower() + nxt[1:]}'
+                s = _pick(rng, CHAIN_FRAMES)(s, nxt)
         yield {**base, 'text': s, 'category': 'nav_terse', 'tags': ['nav', 'terse']}
+        lines = (asides or {}).get(ctx) or (asides or {}).get('any')
+        if lines and rng.random() < p_aside:
+            aside = rng.choice(lines)
+            text = s.rstrip('.') + '. ' + aside if rng.random() < 0.85 else aside + ' ' + s
+            yield {**base, 'text': text, 'category': 'nav_glados', 'tags': ['nav', 'aside', ctx]}
+
+
+def load_asides(path) -> Dict[str, List[str]]:
+    """context<TAB>line. Contexts: start, turn, continue, highway, uturn, arrive, any."""
+    out: Dict[str, List[str]] = {}
+    for line in open(path, encoding='utf-8'):
+        line = line.rstrip('\n')
+        if line and not line.startswith('#') and '\t' in line:
+            ctx, text = line.split('\t', 1)
+            out.setdefault(ctx.strip(), []).append(text.strip())
+    for ctx in list(out):
+        if ctx != 'any':
+            out[ctx] += out.get('any', [])
+    return out
 
 
 def signature(text: str) -> str:

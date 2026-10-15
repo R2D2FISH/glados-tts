@@ -69,3 +69,22 @@ Findings that bear on it:
    filter's speaker-similarity reference.
 4. Optional: feed the corpus prose/nav pool to StyleTTS2's `OOD_data` for the SLM
    adversarial stage, phonemized with the same frontend.
+
+## Status 2026-10-14 (desktop)
+- Merged into `tts-retraining`; the package now lives in `tools/corpus/` (`python -m tools.corpus ...`),
+  because `corpus/` on that branch is the git-ignored local data folder.
+- Alphabet decided: **espeak-ng** (the fine-tune list has `ˈ` 7350, `ɹ` 2421, `r` 0). Frontend default is
+  espeak; Hawaiian G2P has an espeak table (`PHONES_ESPEAK`: stress marks, `ʔ`, only `ɑː`/`uː` since en-us
+  espeak never writes bare `ɑ`/`u`); overrides in `data/pronunciations_espeak.tsv`. `--alphabet dp` remains.
+  Later: retrain deep-phonemizer on espeak-style IPA. 748/927 fine-tune lines reproduce exactly (most of
+  the rest only gain a final period).
+- Teacher: StyleTTS2 epoch 80 (user's pick by ear). `StyleTTS2Teacher` now uses espeak-style phonemes as
+  given (the old TODO sent raw text to espeak, which is how "Likelike"/"Kalanianaʻole" were misread), and
+  `features=True` returns tokens, dur, f0, energy. `render` defaults to it.
+- Hawaii OSM run works locally (86 s, 3000 routes). Valhalla writes `HI 93`, `I H1`, `’` for ʻokina; all
+  handled. Fixed: multi-ref `HI 63/HI 83/Likelike` slashes, em dashes kept (teacher token), phonemizer
+  dropping empty chunks (reordered words).
+- Corpus shape (user): generic `base` + `ft_nav`/`ft_home`/`ft_agent`; varied nav frames + `nav_glados`
+  asides; `prose-llm --mode glados|home|agent|internet|nav-asides|nav-rewrite`, all tested.
+- Env: conda `glados` is now Python 3.14 (torch 2.14.1+cu126; `av<19` for faster-whisper 1.2.1) and also
+  runs StyleTTS2 training/inference; the separate `styletts2` env is gone.

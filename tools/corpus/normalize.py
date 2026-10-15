@@ -286,10 +286,14 @@ _NAV_PASSES = [
 
 
 def normalize(text: str, nav: bool = False) -> str:
-    text = text.replace('–', '-').replace('—', ', ').replace('…', '...')
+    # an em dash is a pause the StyleTTS2 teacher has a token for; the dp frontend
+    # turns it back into a comma
+    text = text.replace('–', '-').replace('…', '...')
+    text = re.sub(r'\s*—\s*', ' — ', text)
     text = re.sub(r'\s*&\s*', ' and ', text)
     if nav:
-        text = re.sub(r'(?<=[A-Za-z])\s*/\s*(?=[A-Za-z])', ', ', text)     # "Kamehameha Hwy/HI-83"
+        # "Kamehameha Hwy/HI-83", "HI 63/HI 83/Likelike Hwy"; never "1/4"
+        text = re.sub(r'(?<=[A-Za-z])\s*/\s*(?=[A-Za-z0-9])|(?<=[0-9])\s*/\s*(?=[A-Za-z])', ', ', text)
     passes = (_NAV_PASSES[:4] + _COMMON_PASSES + _NAV_PASSES[4:]) if nav else _COMMON_PASSES
     for regex, fn in passes:
         text = regex.sub(fn, text)
