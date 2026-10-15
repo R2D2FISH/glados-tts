@@ -98,8 +98,8 @@ ALPHABETS = {'dp': PHONES, 'espeak': PHONES_ESPEAK}
 ESPEAK_SECONDARY = True
 # Tunable by ear (see corpus/hawaiian_review/); the defaults are the current picks.
 ESPEAK_OPTS = {
-    'flat_min_syllables': None,   # words this long get no primary stress, only ˌ (Kamehameha)
-    'e_ay_secondary': True,       # e under secondary stress as eɪ too (False: ɛ)
+    'flat_min_syllables': 5,      # words this long get no primary stress, only ˌ (Kamehameha)
+    'e_ay_secondary': False,      # e under secondary stress as ɛ ("eh"); True: eɪ like primary
     'full_after_okina': False,    # a vowel right after an ʻokina keeps its full quality (Kaʻaʻawa)
     'final_a': None,              # unstressed word-final a, e.g. 'ɐ' (None: the table's)
 }
@@ -206,11 +206,23 @@ def load_pronunciation_tables(paths) -> dict:
     return table
 
 
-def default_tables() -> dict:
-    """Tables named in $HAWAIIAN_DICT_TABLES (colon-separated paths, best source
-    first). Kept outside the repo: some sources are copyrighted, for local use only."""
+TABLES_FILE = 'corpus_work/hawaiian_dict_tables'
+
+
+def table_paths() -> List[str]:
+    """Dictionary tables, best source first: $HAWAIIAN_DICT_TABLES (colon-separated),
+    else one path per line in corpus_work/hawaiian_dict_tables. Both live outside
+    git: some sources are copyrighted, for local use only."""
     import os
-    paths = [p for p in os.environ.get('HAWAIIAN_DICT_TABLES', '').split(':') if p and os.path.exists(os.path.expanduser(p))]
+    raw = os.environ.get('HAWAIIAN_DICT_TABLES')
+    if raw is None and os.path.exists(TABLES_FILE):
+        raw = ':'.join(l.strip() for l in open(TABLES_FILE, encoding='utf-8') if l.strip() and not l.startswith('#'))
+    return [os.path.expanduser(p) for p in (raw or '').split(':') if p and os.path.exists(os.path.expanduser(p))]
+
+
+def default_tables() -> dict:
+    import os
+    paths = table_paths()
     return load_pronunciation_tables([os.path.expanduser(p) for p in paths]) if paths else {}
 
 
@@ -289,8 +301,10 @@ def to_ipa(word: str, register: Optional[str] = None, show_stress: bool = False,
         elif not s.onset and n:
             out.append(ph.get('hiatus', ''))
         elif s.onset == 'w':
-            # strict: [v] after i/e, [w] after u/o, either after a (we pick w)
-            out.append('v' if register == 'strict' and prev_vowel in ('i', 'e') else 'w')
+            # strict: [v] after i/e, [w] after u/o; after a, [v] before a plain a
+            # (Kaʻaʻawa "ka-a-a-va"), else [w] (Hawaiʻi, Kawaihae)
+            v = prev_vowel in ('i', 'e') or (prev_vowel == 'a' and s.nucleus == 'a')    # not Hawaiʻi
+            out.append('v' if register == 'strict' and v else 'w')
         else:
             out.append(s.onset)
         if show_stress and (s.stress != SECONDARY or alphabet != 'espeak' or ESPEAK_SECONDARY):

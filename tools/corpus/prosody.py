@@ -2,7 +2,8 @@
 
 The teacher rushes into Hawaiian words (and slows on the word before them), since
 it learned English rhythm from 1.5 h of GLaDOS. Picked by ear on the review pages:
-Hawaiian words x1.15, the word before x0.9 ("D"). Everything here is a duration
+Hawaiian words x1.15, the word before x0.9 ("D"), the gap after x0.6, and the
+vowel after an ʻokina x1.7 (Nuʻuanu). Everything here is a duration
 multiplier over the phoneme string, passed as StyleTTS2Teacher(token_scale=...).
 """
 import re
@@ -18,8 +19,8 @@ from tools.corpus.hawaiian import syllabify
 class Shape:
     haw: float = 1.15               # Hawaiian words
     prev: float = 0.9               # the word right before one
-    after: float = 1.0              # the word boundary right after one (smaller = shorter gap)
-    vowel_after_break: float = 1.0  # vowel after an in-word break (ʻokina), e.g. Nuʻuanu
+    after: float = 0.6              # the word boundary right after one (smaller = shorter gap)
+    vowel_after_break: float = 1.7  # vowel after an in-word break (ʻokina), e.g. Nuʻuanu
     min_syllables: int = 0          # only scale words with at least this many syllables
 
 

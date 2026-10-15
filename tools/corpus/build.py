@@ -112,10 +112,9 @@ def phonemize_pool(pool: List[Dict], work: Path, lexicons: List[Path], alphabet:
             h.update(p.read_bytes())
     for name in ('pronunciations.tsv', 'pronunciations_espeak.tsv'):
         h.update((passages.DATA / name).read_bytes())
-    import os
-    for t in os.environ.get('HAWAIIAN_DICT_TABLES', '').split(':'):    # dictionary tables change the output
-        if t and os.path.exists(os.path.expanduser(t)):
-            h.update(Path(os.path.expanduser(t)).read_bytes())
+    from tools.corpus.hawaiian import table_paths
+    for t in table_paths():                                            # dictionary tables change the output
+        h.update(Path(t).read_bytes())
     for mod in ('normalize.py', 'hawaiian.py', 'frontend.py', 'specifics.py'):
         h.update((Path(__file__).parent / mod).read_bytes())
     version = h.hexdigest()[:10]
