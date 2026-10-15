@@ -181,4 +181,6 @@ class StyleTTS2Teacher:
             return audio
         return audio, {'tokens': tokens.squeeze(0).cpu().numpy().astype(np.int16),
                        'dur': dur.reshape(-1).cpu().numpy().astype(np.int16),
-                       'f0': f0.squeeze(0).float().cpu().numpy(), 'energy': n.squeeze(0).float().cpu().numpy()}
+                       'f0': f0.squeeze(0).float().cpu().numpy(), 'energy': n.squeeze(0).float().cpu().numpy(),
+                       # the style actually used: acoustic (decoder) and prosodic (predictor) halves
+                       'style_ref': ref.squeeze(0).float().cpu().numpy(), 'style_s': s.squeeze(0).float().cpu().numpy()}

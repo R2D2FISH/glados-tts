@@ -123,7 +123,7 @@ def cmd_render(args):
         lex = sorted(Path(args.work).glob('regions/*/hawaiian_lexicon.tsv'))
         n = render_styletts2(manifest, out, args.checkpoint, args.config, args.ref, repo=args.repo,
                              shard=args.shard, device=args.device, limit=args.limit, seed=args.seed,
-                             shape=shape, lexicons=lex)
+                             shape=shape, lexicons=lex, alpha=args.alpha, beta=args.beta)
     else:
         n = render(manifest, out, Path(args.model), Path(args.vocoder), Path(args.emb),
                    shard=args.shard, device=args.device, limit=args.limit)
@@ -191,6 +191,8 @@ def main(argv=None):
     p.add_argument('--checkpoint', default='Models/GLaDOS/epoch_2nd_00079.pth', help='styletts2: epoch 80')
     p.add_argument('--ref', default=str(Path('corpus/refs_p2').resolve()),
                    help='styletts2: reference wav or folder whose style vectors are averaged')
+    p.add_argument('--alpha', type=float, default=0.0, help='styletts2: timbre mixing with the sampled style (0 = frozen to the reference)')
+    p.add_argument('--beta', type=float, default=0.7, help='styletts2: prosody mixing with the sampled style')
     p.add_argument('--haw-scale', type=float, default=1.15, help='styletts2: Hawaiian word durations')
     p.add_argument('--prev-scale', type=float, default=0.9, help='styletts2: the word before a Hawaiian name')
     p.add_argument('--after-gap', type=float, default=0.6, help='styletts2: word boundary after one (smaller = shorter)')
