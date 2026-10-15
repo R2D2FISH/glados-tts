@@ -34,7 +34,7 @@ if str(REPO) not in sys.path:
 def render_styletts2(manifest: Path, out: Path, checkpoint: str, config: str, ref: str,
                      repo: str = '../StyleTTS2', shard: str = '0/1', device: str = 'auto', limit: int = 0,
                      alpha: float = 0.3, beta: float = 0.7, seed: int = 0, shape=None,
-                     lexicons=()) -> int:
+                     lexicons=(), fixed_noise=None) -> int:
     """shape: tools.corpus.prosody.Shape for the duration shaping around Hawaiian
     names (None: its defaults); lexicons: Hawaiian word lists for finding them."""
     import torch
@@ -72,6 +72,10 @@ def render_styletts2(manifest: Path, out: Path, checkpoint: str, config: str, re
             scale = None
             if 'hawaiian' in (row.get('tags') or []):
                 scale = token_scale(row['phonemes'], hawaiian_spans(fe, row['text'], row['phonemes']), shape)
+            if fixed_noise is not None:
+                # the same diffusion noise for every utterance: prosody stays text-driven
+                # (beta) but becomes a consistent, learnable function of the text
+                teacher.rng.manual_seed(int(fixed_noise))
             audio, feat = teacher.synthesize(row['text'], row['phonemes'], features=True, token_scale=scale)
             write_wav(out / 'wav' / f'{utt}.wav', teacher.sample_rate,
                       (np.clip(audio, -1, 1) * 32767).astype(np.int16))

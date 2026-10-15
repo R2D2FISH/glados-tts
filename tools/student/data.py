@@ -7,6 +7,7 @@ cumulative rounding (frames_from_teacher), F0/energy by linear interpolation on
 frame centres. Voicing is F0 > 40 Hz (the teacher writes ~0 Hz when unvoiced).
 """
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
@@ -21,6 +22,7 @@ VOICED_HZ = 40.0
 @dataclass
 class Item:
     utt: str
+    alpha: float              # speaking rate the teacher rendered at (durations scaled by 1/alpha)
     tokens: np.ndarray        # [L] int64
     dur: np.ndarray           # [L] teacher frames (25 ms)
     frames: np.ndarray        # [L] student frames
@@ -48,7 +50,9 @@ def load_item(path: Path, sr: int, hop: int) -> Optional[Item]:
     f0s, ens = np.interp(dst, src, f0), np.interp(dst, src, en)
     voiced = (f0s > VOICED_HZ).astype(np.float32)
     log_f0 = np.where(voiced > 0, np.log(np.maximum(f0s, VOICED_HZ)), 0.0).astype(np.float32)
-    return Item(path.stem, tokens, dur.astype(np.float32), frames, log_f0, voiced, ens.astype(np.float32))
+    m = re.search(r'_a(\d{3})$', path.stem)
+    alpha = int(m.group(1)) / 100 if m else 1.0
+    return Item(path.stem, alpha, tokens, dur.astype(np.float32), frames, log_f0, voiced, ens.astype(np.float32))
 
 
 def manifest_utts(manifests: List[Path]) -> List[str]:
@@ -95,7 +99,8 @@ def collate(items: List[Item], stats: Stats):
         l, t = len(it.tokens), int(it.frames.sum())
         b['tokens'][i, :l] = torch.from_numpy(it.tokens)
         b['tok_len'][i] = l
-        b['log_dur'][i, :l] = torch.log(torch.from_numpy(it.dur).clamp(min=1))
+        # duration target at the normal rate: the 0.9/1.0/1.1 renders of a line are one target
+        b['log_dur'][i, :l] = torch.log((torch.from_numpy(it.dur) * it.alpha).clamp(min=1))
         b['frames'][i, :l] = torch.from_numpy(it.frames)
         b['log_f0'][i, :t] = torch.from_numpy(it.log_f0)
         b['voiced'][i, :t] = torch.from_numpy(it.voiced)
