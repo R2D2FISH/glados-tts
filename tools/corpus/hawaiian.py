@@ -98,7 +98,9 @@ ALPHABETS = {'dp': PHONES, 'espeak': PHONES_ESPEAK}
 ESPEAK_SECONDARY = True
 # Tunable by ear (see corpus/hawaiian_review/); the defaults are the current picks.
 ESPEAK_OPTS = {
-    'flat_min_syllables': 5,      # words this long get no primary stress, only ˌ (Kamehameha)
+    'flat_min_syllables': 5,      # words this long with a reduplicated ending (Kamehameha:
+                                  # ...meha.meha) get no primary stress, only ˌ; Kalanianaʻole
+                                  # and Kapiʻolani keep theirs
     'e_ay_secondary': False,      # e under secondary stress as ɛ ("eh"); True: eɪ like primary
     'full_after_okina': False,    # a vowel right after an ʻokina keeps its full quality (Kaʻaʻawa)
     'final_a': None,              # unstressed word-final a, e.g. 'ɐ' (None: the table's)
@@ -285,7 +287,9 @@ def to_ipa(word: str, register: Optional[str] = None, show_stress: bool = False,
     if table:
         _apply_table(word, sylls, table)
     opts = ESPEAK_OPTS if alphabet == 'espeak' else {}
-    if opts.get('flat_min_syllables') and len(sylls) >= opts['flat_min_syllables']:
+    key = [(x.onset, x.nucleus) for x in sylls]
+    if (opts.get('flat_min_syllables') and len(sylls) >= opts['flat_min_syllables']
+            and key[-4:-2] == key[-2:]):
         for x in sylls:
             if x.stress == PRIMARY:
                 x.stress = SECONDARY

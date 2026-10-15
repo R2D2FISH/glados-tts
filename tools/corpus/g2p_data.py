@@ -58,12 +58,18 @@ def hawaiian(out: Path, work: Path, name: str, dicts):
         words.update(hw.load_lexicon(lex))
     table = hw.load_pronunciation_tables(dicts) if dicts else {}
     words.update(table)
-    rows = []
+    rows, seen = [], set()
     for w in sorted(words):
         w = hw.normalize_okina(w)
         ipa = hw.to_ipa(w, 'strict', alphabet='espeak', table=table)
-        if ipa:
-            rows.append(('haw', w.lower(), ipa))
+        if not ipa:
+            continue
+        # the bare spelling of a marked word reads like the marked one (as in the
+        # frontend), so the model learns street-sign spellings (Kalanianaole) too
+        for spelling in (w.lower(), hw.strip_marks(w).lower()):
+            if spelling not in seen:
+                seen.add(spelling)
+                rows.append(('haw', spelling, ipa))
     path = out / f'{name}.tsv'
     with open(path, 'w', encoding='utf-8') as f:
         f.writelines(f'{a}\t{b}\t{c}\n' for a, b, c in rows)
