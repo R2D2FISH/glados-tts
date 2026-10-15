@@ -59,7 +59,7 @@ Everything is written under `corpus_work/` (or the path given to `--work`):
 | `phonemes.<hash>.jsonl` | frontend cache; a new hash appears when the frontend or lexicons change |
 | `manifests/{eval,base,base_small,ft_nav,ft_home,ft_agent}.jsonl` | `utt, category, text, spoken, phonemes, alpha, est_sec, ...` |
 | `manifests/report.json` | hours and items per category, for the pool and for each profile |
-| `render/<manifest>/` | `wav/` (24 kHz), `feat/*.npz` (tokens, dur, f0, energy), `metadata.<shard>.csv` |
+| `render/` (shared by all manifests; each utt rendered once) | `wav/` (24 kHz), `feat/*.npz` (tokens, dur, f0, energy), `metadata.<shard>.csv` |
 
 ## Profiles
 

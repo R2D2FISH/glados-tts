@@ -70,7 +70,8 @@ PRIMARY, SECONDARY = 'ˈ', 'ˌ'          # emitted only in the espeak alphabet
 # espeak's ɐ (Hawaiʻi English, as in ɐɡˈɛn).
 PHONES_ESPEAK = {
     'strict': {
-        'vowel': {'a': ('ɑː', 'ɑː', 'ə'), 'e': ('ɛ', 'ɛ', 'ɛ'), 'i': ('iː', 'iː', 'i'),
+        # stressed e is English "ay" (ka-MAY-ha-MAY-ha, ʻAi-AY-a); as ɛ it was rushed
+        'vowel': {'a': ('ɑː', 'ɑː', 'ə'), 'e': ('eɪ', 'eɪ', 'ɛ'), 'i': ('iː', 'iː', 'i'),
                   'o': ('oʊ', 'oʊ', 'oʊ'), 'u': ('uː', 'uː', 'uː')},
         'long': {'a': 'ɑː', 'e': 'eɪ', 'i': 'iː', 'o': 'oʊ', 'u': 'uː'},
         'diphthong': {'ai': 'aɪ', 'ae': 'aɪ', 'ao': 'aʊ', 'au': 'aʊ', 'ei': 'eɪ',
@@ -82,7 +83,7 @@ PHONES_ESPEAK = {
         'hiatus': '',       # between vowels with no consonant or ʻokina (ʻA-i-e-a)
     },
     'local': {
-        'vowel': {'a': ('ɑː', 'ɑː', 'ɐ'), 'e': ('ɛ', 'ɛ', 'ɛ'), 'i': ('iː', 'iː', 'i'),
+        'vowel': {'a': ('ɑː', 'ɑː', 'ɐ'), 'e': ('eɪ', 'eɪ', 'ɛ'), 'i': ('iː', 'iː', 'i'),
                   'o': ('oʊ', 'oʊ', 'oʊ'), 'u': ('uː', 'uː', 'uː')},
         'long': {'a': 'ɑː', 'e': 'ɛ', 'i': 'iː', 'o': 'oʊ', 'u': 'uː'},
         'diphthong': {'ai': 'aɪ', 'ae': 'aɪ', 'ao': 'aʊ', 'au': 'aʊ', 'ei': 'eɪ',
@@ -92,6 +93,8 @@ PHONES_ESPEAK = {
     },
 }
 ALPHABETS = {'dp': PHONES, 'espeak': PHONES_ESPEAK}
+# espeak marks secondary stress sparingly; True writes ˌ on every non-final foot head
+ESPEAK_SECONDARY = True
 
 
 @dataclass
@@ -201,7 +204,7 @@ def to_ipa(word: str, register: Optional[str] = None, show_stress: bool = False,
             out.append('v' if register == 'strict' and prev_vowel in ('i', 'e') else 'w')
         else:
             out.append(s.onset)
-        if show_stress:
+        if show_stress and (s.stress != SECONDARY or alphabet != 'espeak' or ESPEAK_SECONDARY):
             out.append(s.stress)
         if len(s.nucleus) == 2:
             out.append(ph['diphthong'][s.nucleus])

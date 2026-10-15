@@ -4,5 +4,5 @@ audio/*
 onnx/
 /distill/
 /corpus/
-/corpus_work/
+/corpus_work
 .pytest_cache/

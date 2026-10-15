@@ -113,7 +113,9 @@ def cmd_build(args):
 def cmd_render(args):
     from tools.corpus.teacher import render, render_styletts2
     manifest = Path(args.manifest)
-    out = Path(args.out or Path(args.work) / 'render' / manifest.stem)
+    # one shared folder: profiles overlap (base_small is mostly base), and render skips
+    # utterances already there, so each line is rendered once; manifests say which go where
+    out = Path(args.out or Path(args.work) / 'render')
     if args.teacher == 'styletts2':
         n = render_styletts2(manifest, out, args.checkpoint, args.config, args.ref, repo=args.repo,
                              shard=args.shard, device=args.device, limit=args.limit, seed=args.seed)
