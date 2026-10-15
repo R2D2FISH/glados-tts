@@ -114,6 +114,7 @@ def main():
     ap.add_argument('--rate-range', type=float, nargs=2, default=(0.7, 1.4), help='allowed ratio to median s/phoneme')
     ap.add_argument('--max-pause', type=float, default=0.8, help='seconds')
     ap.add_argument('--min-utmos', type=float, default=3.0)
+    ap.add_argument('--shard', default='0/1', help='k/n: score every n-th clip from k (scores.<k>.tsv); merge after')
     args = ap.parse_args()
 
     from resemblyzer import VoiceEncoder, preprocess_wav
@@ -122,6 +123,8 @@ def main():
 
     rows = list(csv.DictReader(open(os.path.join(args.raw, 'manifest.tsv'), encoding='utf-8'),
                                delimiter='\t', quoting=csv.QUOTE_NONE))
+    sk, sn = map(int, args.shard.split('/'))
+    rows = rows[sk::sn]
     enc = VoiceEncoder(device='cpu')
 
     # --- reference statistics from the real lines
@@ -210,7 +213,8 @@ def main():
 
     cols = ['file', 'id', 'kind', 'keep', 'reasons', 'seconds', 'wer', 'spk_sim', 'f0_med', 'f0_std', 'voiced',
             'sec_per_ph', 'max_pause', 'clipped', 'utmos', 'text', 'asr']
-    with open(os.path.join(args.raw, 'scores.tsv'), 'w', encoding='utf-8') as f:
+    name = 'scores.tsv' if sn == 1 else f'scores.{sk}.tsv'
+    with open(os.path.join(args.raw, name), 'w', encoding='utf-8') as f:
         f.write('\t'.join(cols) + '\n')
         for m in results:
             f.write('\t'.join(f'{m[c]:.4f}' if isinstance(m.get(c), float) else str(m.get(c, '')) for c in cols) + '\n')
