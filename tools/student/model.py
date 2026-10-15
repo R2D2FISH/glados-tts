@@ -35,6 +35,30 @@ class ConvBlock(nn.Module):
         return x + self.act(self.bn(self.conv(x)))
 
 
+class DWBlock(nn.Module):
+    """Depthwise-separable variant: depthwise k3 + BN + act, pointwise 1x1 + BN + act.
+    ~1/3 the weights of a dense k3 block (and ~1/9 in the K210 3x3 layout, where
+    only the tiny depthwise kernel pays for the zero rows). residual=False gives the
+    plain chain a RepVGG/MobileOne-style reparameterization exports, with no adds."""
+
+    def __init__(self, ch, act='leaky', residual=True):
+        super().__init__()
+        self.dw = nn.Conv1d(ch, ch, 3, padding=1, groups=ch, bias=False)
+        self.bn1 = nn.BatchNorm1d(ch)
+        self.pw = nn.Conv1d(ch, ch, 1, bias=False)
+        self.bn2 = nn.BatchNorm1d(ch)
+        self.act = nn.LeakyReLU(0.1) if act == 'leaky' else nn.ReLU()
+        self.residual = residual
+
+    def forward(self, x):
+        y = self.act(self.bn2(self.pw(self.act(self.bn1(self.dw(x))))))
+        return x + y if self.residual else y
+
+
+def make_block(ch, kind='dense', act='leaky', residual=True):
+    return ConvBlock(ch, act) if kind == 'dense' else DWBlock(ch, act, residual)
+
+
 class PhonemeNet(nn.Module):
     def __init__(self, dim=192, blocks=6, lstm=True, dur_dim=128, dur_blocks=3):
         super().__init__()
@@ -54,16 +78,18 @@ class PhonemeNet(nn.Module):
 
 
 class FrameNet(nn.Module):
-    def __init__(self, in_dim=192, f0_dim=128, f0_blocks=4, dec_dim=256, dec_blocks=12, updown=False):
+    def __init__(self, in_dim=192, f0_dim=128, f0_blocks=4, dec_dim=256, dec_blocks=12, updown=False,
+                 block='dense', residual=True):
         super().__init__()
+        mk = lambda ch: make_block(ch, block, 'leaky', residual)
         self.f0_in = nn.Conv1d(in_dim, f0_dim, 1)
-        self.f0 = nn.Sequential(*[ConvBlock(f0_dim) for _ in range(f0_blocks)])
+        self.f0 = nn.Sequential(*[mk(f0_dim) for _ in range(f0_blocks)])
         self.f0_out = nn.Conv1d(f0_dim, 3, 1)       # log-F0, voicing logit, energy
         self.dec_in = nn.Conv1d(in_dim + 3, dec_dim, 1)
         half = dec_blocks // 2
-        self.dec_a = nn.Sequential(*[ConvBlock(dec_dim) for _ in range(half)])
+        self.dec_a = nn.Sequential(*[mk(dec_dim) for _ in range(half)])
         self.down = nn.Conv1d(dec_dim, dec_dim, 3, stride=2, padding=1) if updown else None
-        self.dec_b = nn.Sequential(*[ConvBlock(dec_dim) for _ in range(dec_blocks - half)])
+        self.dec_b = nn.Sequential(*[mk(dec_dim) for _ in range(dec_blocks - half)])
         self.head = nn.Conv1d(dec_dim, N_BINS * 3, 1)   # log-mag, cos, sin
 
     def forward(self, aligned):                     # [N, in_dim, T]
@@ -100,8 +126,21 @@ def istft_glue(head, hop):
 # ---------------------------------------------------------------------------
 # export helpers
 
+def _fold(conv: nn.Conv1d, bn: nn.BatchNorm1d) -> nn.Conv1d:
+    scale = bn.weight / torch.sqrt(bn.running_var + bn.eps)
+    new = nn.Conv1d(conv.in_channels, conv.out_channels, conv.kernel_size[0], padding=conv.padding[0],
+                    groups=conv.groups, bias=True)
+    new.weight.data = conv.weight.data * scale[:, None, None]
+    new.bias.data = bn.bias.data - bn.running_mean * scale
+    return new
+
+
 def fold_bn(model: nn.Module) -> nn.Module:
-    """Fold every ConvBlock's batch norm into its conv (eval statistics)."""
+    """Fold every block's batch norm into its conv (eval statistics)."""
+    for m in model.modules():
+        if isinstance(m, DWBlock) and isinstance(m.bn1, nn.BatchNorm1d):
+            m.dw, m.bn1 = _fold(m.dw, m.bn1), nn.Identity()
+            m.pw, m.bn2 = _fold(m.pw, m.bn2), nn.Identity()
     for m in model.modules():
         if isinstance(m, ConvBlock) and isinstance(m.bn, nn.BatchNorm1d):
             w, bn = m.conv.weight, m.bn
@@ -121,7 +160,7 @@ class Conv1dAs2d(nn.Module):
         super().__init__()
         k = conv.kernel_size[0]
         self.conv = nn.Conv2d(conv.in_channels, conv.out_channels, (k, k), stride=(1, conv.stride[0]),
-                              padding=(k // 2, conv.padding[0]), bias=conv.bias is not None)
+                              padding=(k // 2, conv.padding[0]), groups=conv.groups, bias=conv.bias is not None)
         w = torch.zeros_like(self.conv.weight)
         w[:, :, k // 2, :] = conv.weight.data
         self.conv.weight.data = w

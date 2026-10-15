@@ -53,11 +53,16 @@ def main():
     ap.add_argument('--updown', action='store_true', help='decoder with one stride-2 down / nearest up pair')
     ap.add_argument('--dec-blocks', type=int, default=12)
     ap.add_argument('--chunk-sec', type=float, default=1.0)
+    ap.add_argument('--block', choices=['dense', 'dws'], default='dense')
+    ap.add_argument('--no-residual', action='store_true', help='plain chain (as exported after reparameterization)')
+    ap.add_argument('--dec-dim', type=int, default=256)
     args = ap.parse_args()
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(0)
-    pn, fn = PhonemeNet().eval(), FrameNet(dec_blocks=args.dec_blocks, updown=args.updown).eval()
+    fkw = dict(dec_blocks=args.dec_blocks, updown=args.updown, block=args.block, residual=not args.no_residual,
+               dec_dim=args.dec_dim)
+    pn, fn = PhonemeNet().eval(), FrameNet(**fkw).eval()
     for m in (pn, fn):          # random BN statistics, so folding is actually exercised
         for b in m.modules():
             if isinstance(b, torch.nn.BatchNorm1d):
@@ -87,7 +92,7 @@ def main():
            {'tokens': {1: 'L'}, 'feats': {2: 'L'}, 'log_dur': {1: 'L'}})
     export(fn, (x,), out / 'frame_net.onnx', (['aligned'], ['f0e', 'head']),
            {'aligned': {2: 'T'}, 'f0e': {2: 'T'}, 'head': {2: 'T'}})
-    k = to_k210_layout(fold_bn(FrameNet(dec_blocks=args.dec_blocks, updown=args.updown).eval()))
+    k = to_k210_layout(fold_bn(FrameNet(**fkw).eval()))
     export(k, (x[:, :, None, :],), out / 'frame_net_k210.onnx', (['aligned'], ['f0e', 'head']), None)
 
     report['ops'] = {'phoneme_net': ops(out / 'phoneme_net.onnx'), 'frame_net': ops(out / 'frame_net.onnx'),

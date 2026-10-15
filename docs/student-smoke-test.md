@@ -42,3 +42,24 @@ Candidates, cheapest first:
    skip connections only every few blocks.
 3. Shrink FrameNet for the K210 build (e.g. 128-192 ch decoder), since weights, not compute, are the limit.
 The Pi build is unaffected: the 1-D ONNX runs everything the spec asks for.
+
+## Fitting the K210: depthwise-separable + plain chain (2026-10-15)
+
+| FrameNet variant | params | kmodel | x86 RTF (24 kHz) |
+|---|---|---|---|
+| dense k3 + residual adds (spec start) | 2.84M | 14.8 MB | 0.021 |
+| depthwise-separable (`--block dws`) + residual adds | 1.15M | 8.1 MB | 0.010 |
+| depthwise-separable, plain chain (`--no-residual`) | 1.15M | **1.26 MB** | 0.010 |
+
+- Depthwise k3 + pointwise 1x1 cuts weights ~2.5x, and in the 3x3 KPU layout only the tiny depthwise
+  kernel pays for the zero rows.
+- The residual adds were most of the 8.1 MB. A plain chain at inference needs reparameterization at
+  training time: MobileOne-style parallel branches (k3 + k1 + identity, each with BN) inside each conv,
+  folded into one conv at export. A residual around a nonlinearity cannot be folded, so the training-time
+  block keeps skips only inside the linear part.
+- nncase still reports 36 KPU regions for both; whether those are per-layer regions or CPU fallbacks
+  needs the board.
+- Weight streaming from SPI flash (MaixPy's `kpu.load_flash` style, per-layer double buffering) is the
+  fallback for bigger models: bandwidth needed = model size / chunk length (3 MB at 1 s chunks = 3 MB/s,
+  well inside QSPI flash). An SD card over SPI (~2-6 MB/s, no SDIO on the K210) is storage, not a place
+  to run from.
