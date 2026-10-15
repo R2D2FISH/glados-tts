@@ -3,9 +3,9 @@
 StyleTTS2 (default, `render_styletts2`; manifests built with the espeak alphabet).
 Per utterance this writes
   wav/<utt>.wav          24 kHz int16
-  feat/<utt>.npz         tokens, dur (frames of 300 samples per token), f0, energy
-                         (two values per frame)
-and appends utt|phonemes|frames to metadata.<shard>.csv. Mels are left to each
+  feat/<utt>.npz         tokens, dur (frames of 600 samples = 25 ms per token),
+                         f0 and energy (one value per 300 samples)
+and appends utt|phonemes|duration frames to metadata.<shard>.csv. Mels are left to each
 student, since students differ in sample rate and mel setup.
 
 ForwardTacotron (`render`, the old teacher; manifests built with --alphabet dp).

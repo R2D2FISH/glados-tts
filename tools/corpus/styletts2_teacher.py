@@ -132,8 +132,9 @@ class StyleTTS2Teacher:
     # --- synthesis
     def synthesize(self, text, phonemes='', ref_s=None, features=False):
         """Audio at 24 kHz. features=True also returns a dict with the token ids, the
-        predicted frames per token (`dur`, 300-sample hops), and the predicted F0 and
-        energy curves (`f0`, `energy`, two values per frame), free targets for
+        predicted frames per token (`dur`, frames of 600 samples = 25 ms), and the
+        predicted F0 and energy curves (`f0`, `energy`, one value per 300 samples, two
+        per duration frame), free targets for
         students with explicit duration/pitch."""
         torch = self.torch
         ref_s = self.ref_s if ref_s is None else ref_s
