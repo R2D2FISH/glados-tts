@@ -75,7 +75,11 @@ PHONES_ESPEAK = {
         'long': {'a': 'ɑː', 'e': 'eɪ', 'i': 'iː', 'o': 'oʊ', 'u': 'uː'},
         'diphthong': {'ai': 'aɪ', 'ae': 'aɪ', 'ao': 'aʊ', 'au': 'aʊ', 'ei': 'eɪ',
                       'eu': 'ɛuː', 'oi': 'ɔɪ', 'ou': 'oʊ', 'iu': 'juː'},
-        'okina': 'ʔ',
+        # a word break, not ʔ: in en-us espeak ʔ is almost only a glottalized t
+        # (bˈʌʔn̩), so the teacher reads it as one ("Kalanianatole"). English speakers
+        # glottalize a vowel-initial word by themselves, which is the ʻokina.
+        'okina': ' ',
+        'hiatus': '',       # between vowels with no consonant or ʻokina (ʻA-i-e-a)
     },
     'local': {
         'vowel': {'a': ('ɑː', 'ɑː', 'ɐ'), 'e': ('ɛ', 'ɛ', 'ɛ'), 'i': ('iː', 'iː', 'i'),
@@ -84,6 +88,7 @@ PHONES_ESPEAK = {
         'diphthong': {'ai': 'aɪ', 'ae': 'aɪ', 'ao': 'aʊ', 'au': 'aʊ', 'ei': 'eɪ',
                       'eu': 'ɛuː', 'oi': 'ɔɪ', 'ou': 'oʊ', 'iu': 'juː'},
         'okina': '',
+        'hiatus': '',
     },
 }
 ALPHABETS = {'dp': PHONES, 'espeak': PHONES_ESPEAK}
@@ -189,6 +194,8 @@ def to_ipa(word: str, register: Optional[str] = None, show_stress: bool = False,
         if s.onset == OKINA:
             if n:                          # word-initial ʻokina needs no break
                 out.append(ph['okina'])
+        elif not s.onset and n:
+            out.append(ph.get('hiatus', ''))
         elif s.onset == 'w':
             # strict: [v] after i/e, [w] after u/o, either after a (we pick w)
             out.append('v' if register == 'strict' and prev_vowel in ('i', 'e') else 'w')
