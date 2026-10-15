@@ -82,6 +82,15 @@ def test_general_specifics(raw, spoken):
     assert n(raw) == spoken
 
 
+@pytest.mark.parametrize('raw,spoken', [
+    ('Moonrise is at 8:47 in the evening.', 'Moonrise is at eight forty seven in the evening.'),
+    ('Take exit 8 toward Wahiawa.', 'Take exit eight toward Wahiawa.'),
+    ('Take Exit 23 B toward Aiea.', 'Take Exit twenty three B toward Aiea.'),
+])
+def test_no_glued_words(raw, spoken):
+    assert n(raw, nav=True) == spoken
+
+
 def test_letter_mark():
     # spelled letters are marked so the frontend can read A as "ay", never "uh"
     assert normalize('At 7:45 a.m.') == f'At seven forty five A{LETTER} M{LETTER}.'

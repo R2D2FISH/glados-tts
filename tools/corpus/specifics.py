@@ -92,7 +92,9 @@ TIMEZONES = {'ET': 'Eastern', 'CT': 'Central', 'MT': 'Mountain', 'PT': 'Pacific'
              'PST': 'Pacific Standard Time', 'PDT': 'Pacific Daylight Time', 'HST': 'Hawaii Standard Time',
              'AKST': 'Alaska Standard Time', 'AKDT': 'Alaska Daylight Time', 'UTC': spell('UTC'), 'GMT': spell('GMT')}
 _TZ = r"(?:\s+(?P<tz>" + '|'.join(sorted(TIMEZONES, key=len, reverse=True)) + r")\b)?"
-TIME_RE = re.compile(r"\b(\d{1,2}):(\d{2})\s*(?P<ap>[AaPp]\.?\s?[Mm]\b\.?)?" + _TZ + r"(?!\d)")
+# the space before a.m./p.m. belongs to that optional group: a bare "\s*" here ate the
+# space before the next word ("8:47 in" -> "eight forty sevenin")
+TIME_RE = re.compile(r"\b(\d{1,2}):(\d{2})(?:\s*(?P<ap>[AaPp]\.?\s?[Mm]\b\.?))?" + _TZ + r"(?!\d)")
 
 
 def time(m):

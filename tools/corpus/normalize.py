@@ -267,7 +267,9 @@ _COMMON_PASSES = [
     (re.compile(r"(\d+(?:\.\d+)?)\s*%"), lambda m: (_decimal(m.group(1)) if '.' in m.group(1) else cardinal(int(m.group(1)))) + ' percent'),
 ]
 _NAV_PASSES = [
-    (re.compile(r"\b([Ee]xits?)\s+(\d{1,4})\s*([A-Za-z])?\b"),
+    # (the space before an exit letter lives inside the optional group, or "exit 8 toward"
+    # loses its space: "eighttoward")
+    (re.compile(r"\b([Ee]xits?)\s+(\d{1,4})(?:\s*([A-Za-z])\b)?"),
      lambda m: m.group(1) + ' ' + paired(m.group(2)) + (' ' + spell(m.group(3)) if m.group(3) else '')),
     # state + ZIP: "Honolulu, HI 96813"
     (re.compile(r"\b(" + '|'.join(STATES) + r")\s+(\d{5})(?:-\d{4})?\b"),
