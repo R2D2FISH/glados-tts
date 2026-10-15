@@ -104,6 +104,7 @@ def main():
     ap.add_argument('--raw', default='corpus/raw')
     ap.add_argument('--reference', required=True, help='folder of real GLaDOS wavs (speaker + pitch reference)')
     ap.add_argument('--whisper', default=None, help='faster-whisper model, e.g. small.en (omit to skip)')
+    ap.add_argument('--beam', type=int, default=1, help='Whisper beam size (1 = greedy, ~2x faster; enough to catch TTS errors)')
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--utmos', action='store_true', help='score naturalness with UTMOS (downloads via torch.hub)')
     ap.add_argument('--max-wer', type=float, default=0.1)
@@ -162,7 +163,7 @@ def main():
         m['f0_med'], m['f0_std'], m['voiced'] = pitch_stats(a, sr)
         m['spk_sim'] = float(enc.embed_utterance(preprocess_wav(a, source_sr=sr)) @ centroid)
         if whisper:
-            segs, _ = whisper.transcribe(a if sr == 16000 else _resample(a, sr, 16000), language='en', beam_size=5)
+            segs, _ = whisper.transcribe(a if sr == 16000 else _resample(a, sr, 16000), language='en', beam_size=args.beam)
             hyp = ' '.join(s.text for s in segs)
             ref_words = norm_words(r['text'])
             skip = {w for w in ref_words if is_hawaiian(w, english)}
