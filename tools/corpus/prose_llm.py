@@ -18,6 +18,11 @@ weight them:
                tagged by context (see data/nav_asides.tsv)       -> nav_asides_<seed>.tsv
   nav-rewrite  real Valhalla instructions from corpus_work
                rewritten in character, names and numbers kept    -> nav_glados
+  hard-text    heteronyms, acronyms, and times/dates/years/money/
+               units written in digits for the normalizer        -> hard_text
+  simple       one- to four-word utterances                      -> simple
+  vocoder-stress  sibilant/plosive/nasal-dense lines, long vowels,
+               dramatic pauses                                    -> vocoder_stress
 
 Lines are original; the prompts forbid quoting game scripts.
 
@@ -124,6 +129,34 @@ INTERNET_SHAPES = [
     'writing with abbreviations and acronyms that are common online', 'questions and answers',
     'writing with quotes from people, using quotation marks',
 ]
+
+HARD_TOPICS = [
+    'clock times (7:45 a.m., 12:00, 0930, noon, midnight, quarter past)', 'dates (3/14, March 3rd, 2026-10-14, the 1st)',
+    'years and decades (1999, 2008, 1900s, the 90s, 1066, 2010)', 'money ($4.99, $1,250, 50 cents, $3.5 million, £20)',
+    'phone numbers and extensions', 'street addresses with numbers and abbreviations (St., Ave., Apt. 4B)',
+    'measurements and units (5 km, 12 oz, 72°F, 3.5 GB, 120 V, 1/2 cup)', 'percentages, decimals and fractions',
+    'ordinals and rankings (1st, 22nd, 103rd)', 'sports scores and records (21-14, 3-for-4)',
+    'version numbers, model numbers and serial codes', 'flight numbers, gates and seat numbers',
+    'acronyms read as words (NASA, scuba) versus initialisms read as letters (FBI, USB)',
+    'heteronyms (read/read, lead/lead, wind/wind, tear/tear, live/live, bass/bass, close/close)',
+    'titles and abbreviations (Dr., Mr., Mrs., St. as Saint, Jr., vs., etc., e.g.)', 'roman numerals (Chapter IV, World War II, Louis XIV)',
+    'math read aloud (2 + 2 = 4, 10%, x², 3 × 4)', 'email-style and web-style references written in words',
+    'nested punctuation: quotes, parentheses, semicolons, colons, dashes', 'questions with unusual intonation and tag questions',
+]
+HARD_SHAPES = [
+    'one sentence per line, each with two or three different number formats written in digits',
+    'short announcements written the way an app or a sign would print them',
+    'sentences where the same word is used in both of its pronunciations',
+    'lines a GLaDOS-style AI might say that happen to contain these formats',
+]
+SIMPLE_TOPICS = ['confirmations and acknowledgements', 'status words a device says', 'navigation one-liners',
+                 'greetings and farewells', 'single words of all kinds (nouns, verbs, adjectives)', 'numbers and letters alone',
+                 'exclamations and interjections', 'yes/no answers with attitude', 'error and warning words', 'names of the days and months']
+SIMPLE_SHAPES = ['one to four words per line, with final punctuation', 'one or two words per line, mixing . ! and ?']
+VOCODER_TOPICS = ['sibilants and fricatives (s, sh, z, f, th)', 'plosives and stops (p, t, k, b, d, g)', 'nasals and liquids (m, n, ng, l, r)',
+                  'long sustained vowels and drawn-out words', 'dramatic pauses written with ellipses and dashes',
+                  'whispery, breathy words (h, wh)', 'rapid repeated syllables', 'very long sentences with no punctuation break']
+VOCODER_SHAPES = ['original tongue twisters', 'deadpan GLaDOS-style lines dense in these sounds', 'lists of words dense in these sounds']
 
 NAV_CONTEXTS = {
     'start': 'when the route begins', 'turn': 'right after telling the driver to turn',
@@ -267,6 +300,10 @@ def _jobs(mode: str, rng: random.Random, batches: int, n: int, work: Path) -> Li
             'agent': (AGENT_TOPICS, AGENT_SHAPES, None),
             'internet': (INTERNET_TOPICS, INTERNET_SHAPES, 'ordinary people and websites writing on the internet '
                          '(not a character, no jokes required); each line is one or a few sentences of that text'),
+            'hard-text': (HARD_TOPICS, HARD_SHAPES, 'a text-to-speech test suite (lines that are hard to read aloud '
+                          'correctly; write the numbers and abbreviations exactly as printed text would, in digits)'),
+            'simple': (SIMPLE_TOPICS, SIMPLE_SHAPES, GLADOS + ' (very short utterances only)'),
+            'vocoder-stress': (VOCODER_TOPICS, VOCODER_SHAPES, 'a text-to-speech audio stress test'),
         }[mode]
         voice = voice or _weighted(rng, AGENT_VOICES)
         topic, shape = rng.choice(topics), rng.choice(shapes)
@@ -282,6 +319,9 @@ MODES = {  # mode -> (file stem, category, tags)
     'internet': ('internet_llm', 'internet', 'internet, llm'),
     'nav-rewrite': ('nav_llm', 'nav_glados', 'nav, glados, llm'),
     'nav-asides': ('nav_asides', None, None),
+    'hard-text': ('hard_text_llm', 'hard_text', 'hard_text, llm'),
+    'simple': ('simple_llm', 'simple', 'short, llm'),
+    'vocoder-stress': ('vocoder_llm', 'vocoder_stress', 'vocoder, llm'),
 }
 
 
@@ -334,6 +374,6 @@ def _clean(text: str) -> List[str]:
         line = re.sub(r'^\s*(?:[-*•]|\d+[.)])\s*', '', line).strip()
         if len(line) > 1 and line[0] in '"“' and line[-1] in '"”':     # whole line quoted
             line = line[1:-1].strip()
-        if len(line.split()) >= 2 and not line.startswith('#') and not re.search(r'[*_#<>\[\]{}|\t]', line):
+        if line and not line.startswith('#') and not re.search(r'[*_<>\[\]{}|\t]', line):
             out.append(line)
     return out

@@ -130,12 +130,14 @@ class StyleTTS2Teacher:
         return ' '.join(word_tokenize(ps))
 
     # --- synthesis
-    def synthesize(self, text, phonemes='', ref_s=None, features=False):
+    def synthesize(self, text, phonemes='', ref_s=None, features=False, token_scale=None):
         """Audio at 24 kHz. features=True also returns a dict with the token ids, the
         predicted frames per token (`dur`, frames of 600 samples = 25 ms), and the
         predicted F0 and energy curves (`f0`, `energy`, one value per 300 samples, two
         per duration frame), free targets for
-        students with explicit duration/pitch."""
+        students with explicit duration/pitch. token_scale: optional per-character
+        duration multipliers over the phoneme string (len(phonemes) floats), e.g. to
+        slow just the Hawaiian names."""
         torch = self.torch
         ref_s = self.ref_s if ref_s is None else ref_s
         if ref_s is None:
@@ -158,6 +160,12 @@ class StyleTTS2Teacher:
             d = m.predictor.text_encoder(d_en, s, lengths, mask)
             x, _ = m.predictor.lstm(d)
             dur = torch.sigmoid(m.predictor.duration_proj(x)).sum(-1).squeeze() * self.length_scale
+            if token_scale is not None:
+                # token 0 is the start pad; tokens 1.. are the phoneme characters
+                scale = torch.ones_like(dur)
+                ts = torch.as_tensor(np.asarray(token_scale, np.float32), device=dur.device)
+                scale[1:1 + len(ts)] = ts[:len(scale) - 1]
+                dur = dur * scale
             dur = torch.round(dur).clamp(min=1).long()
             aln = torch.repeat_interleave(torch.eye(len(dur), device=self.device), dur, dim=1).unsqueeze(0)
 

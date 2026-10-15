@@ -2,7 +2,12 @@
 import pytest
 
 from tools.corpus.hawaiian import HawaiianClassifier, assign_stress, syllabify, to_ipa, PRIMARY, SECONDARY
-from tools.corpus.normalize import normalize, paired
+from tools.corpus.normalize import LETTER, paired
+from tools.corpus.normalize import normalize as _normalize
+
+
+def normalize(text, nav=False):
+    return _normalize(text, nav=nav).replace(LETTER, "")
 
 
 @pytest.mark.parametrize('n,spoken', [

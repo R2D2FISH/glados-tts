@@ -22,14 +22,19 @@ from typing import Dict, List, Optional, Sequence
 from unidecode import unidecode
 
 from tools.corpus.hawaiian import HawaiianClassifier, OKINA, load_lexicon, normalize_okina
-from tools.corpus.normalize import normalize
+from tools.corpus.normalize import LETTER, normalize
 
 REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 DATA = Path(__file__).parent / 'data'
-_TOKEN = re.compile(r"[A-Za-zÀ-ɏ" + OKINA + r"]+")
+_TOKEN = re.compile(r"[A-Za-z](?=" + LETTER + r")|[A-Za-zÀ-ɏ" + OKINA + r"]+")
+# letter names, for letters the normalizer marked as spelled (espeak reads a lone
+# "A" as the article); as phonemizer's espeak en-us writes them
+LETTER_IPA = dict(zip('ABCDEFGHIJKLMNOPQRSTUVWXYZ', [
+    'ˈeɪ', 'bˈiː', 'sˈiː', 'dˈiː', 'ˈiː', 'ˈɛf', 'dʒˈiː', 'ˈeɪtʃ', 'ˈaɪ', 'dʒˈeɪ', 'kˈeɪ', 'ˈɛl', 'ˈɛm',
+    'ˈɛn', 'ˈoʊ', 'pˈiː', 'kjˈuː', 'ˈɑːɹ', 'ˈɛs', 'tˈiː', 'jˈuː', 'vˈiː', 'dˈʌbəljuː', 'ˈɛks', 'wˈaɪ', 'zˈiː']))
 OVERRIDES = {'espeak': DATA / 'pronunciations_espeak.tsv', 'dp': DATA / 'pronunciations.tsv'}
 
 # StyleTTS2's text_utils.py symbol table (minus the pad), which the teacher's
@@ -116,6 +121,14 @@ class Frontend:
         pronunciation overrides come back as IPA, everything else as text."""
         pos, buf = 0, []
         for m in _TOKEN.finditer(text):
+            if text[m.end():m.end() + 1] == LETTER:
+                ipa = LETTER_IPA[m.group(0).upper()] if self.alphabet == 'espeak' else None
+                if ipa is None:
+                    continue
+                buf.append((False, text[pos:m.start()]))
+                buf.append((True, ipa))
+                pos = m.end() + 1
+                continue
             ipa = self.overrides.get(m.group(0).lower()) or self.hawaiian.ipa(m.group(0))
             if ipa is None:
                 continue
@@ -161,7 +174,7 @@ class Frontend:
     def batch(self, texts: Sequence[str], nav: bool = False) -> List[str]:
         spoken = [normalize(normalize_okina(t), nav=nav) for t in texts]
         if self.alphabet == 'dp':
-            spoken = [t.replace(' — ', ', ') for t in spoken]
+            spoken = [t.replace(' — ', ', ').replace(LETTER, '') for t in spoken]
         segs = [self.segments(t) for t in spoken]
         whole = self._whole_sentences(segs) if self.espeak is not None else [None] * len(segs)
         # unidecode would turn — into --, which espeak reads as nothing
@@ -194,4 +207,4 @@ class Frontend:
         return out
 
     def spoken(self, text: str, nav: bool = False) -> str:
-        return normalize(normalize_okina(text), nav=nav)
+        return normalize(normalize_okina(text), nav=nav).replace(LETTER, '')

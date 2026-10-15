@@ -14,6 +14,9 @@ Hawaiian G2P.
 """
 import re
 
+from tools.corpus import specifics
+from tools.corpus.specifics import LETTER, spell  # noqa: F401  (LETTER is part of the API)
+
 _ONES = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine',
          'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen',
          'seventeen', 'eighteen', 'nineteen']
@@ -150,7 +153,7 @@ def _route(m):
     if letter in ('N', 'S', 'E', 'W') and not card:
         card = letter
     elif letter:
-        spoken += ' ' + letter
+        spoken += ' ' + spell(letter)
     if card:
         spoken += ' ' + DIRECTIONS[card.lower()]
     return spoken
@@ -257,16 +260,15 @@ def _date(m):
 
 _COMMON_PASSES = [
     (re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4}|\d{2})\b"), _date),
-    (re.compile(r"\b(\d{1,2}):(\d{2})\s*([AaPp]\.?[Mm](?:\.(?!\s*$))?)?(?!\d)"), _time),
+    (specifics.TIME_RE, specifics.time),
     (re.compile(r"(?<![\d.,])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?|\.\d+|\d/\d)\s*(miles?|mi|ft|feet|yds?|km|mph|mins?|hrs?|secs?|m)\b"), _distance),
     (re.compile(r"\b(\d+)(?:st|nd|rd|th)\b", re.I), lambda m: ordinal(int(m.group(1)))),
-    (re.compile(r"\$(\d+)(?:\.(\d\d))?"), lambda m: cardinal(int(m.group(1))) + (' dollar' if m.group(1) == '1' else ' dollars')
-     + (' and ' + cardinal(int(m.group(2))) + ' cents' if m.group(2) and m.group(2) != '00' else '')),
+    (specifics.MONEY_RE, specifics._money),
     (re.compile(r"(\d+(?:\.\d+)?)\s*%"), lambda m: (_decimal(m.group(1)) if '.' in m.group(1) else cardinal(int(m.group(1)))) + ' percent'),
 ]
 _NAV_PASSES = [
     (re.compile(r"\b([Ee]xits?)\s+(\d{1,4})\s*([A-Za-z])?\b"),
-     lambda m: m.group(1) + ' ' + paired(m.group(2)) + (' ' + m.group(3).upper() if m.group(3) else '')),
+     lambda m: m.group(1) + ' ' + paired(m.group(2)) + (' ' + spell(m.group(3)) if m.group(3) else '')),
     # state + ZIP: "Honolulu, HI 96813"
     (re.compile(r"\b(" + '|'.join(STATES) + r")\s+(\d{5})(?:-\d{4})?\b"),
      lambda m: STATES[m.group(1)] + ' ' + digits(m.group(2), zero='zero')),
@@ -285,6 +287,9 @@ _NAV_PASSES = [
 ]
 
 
+_GENERAL_PASSES = specifics.passes(STATES, _ROUTE_RE, _route)
+
+
 def normalize(text: str, nav: bool = False) -> str:
     # an em dash is a pause the StyleTTS2 teacher has a token for; the dp frontend
     # turns it back into a comma
@@ -294,11 +299,15 @@ def normalize(text: str, nav: bool = False) -> str:
     if nav:
         # "Kamehameha Hwy/HI-83", "HI 63/HI 83/Likelike Hwy"; never "1/4"
         text = re.sub(r'(?<=[A-Za-z])\s*/\s*(?=[A-Za-z0-9])|(?<=[0-9])\s*/\s*(?=[A-Za-z])', ', ', text)
-    passes = (_NAV_PASSES[:4] + _COMMON_PASSES + _NAV_PASSES[4:]) if nav else _COMMON_PASSES
+    if nav:
+        passes = _NAV_PASSES[:4] + _COMMON_PASSES + _NAV_PASSES[4:]
+    else:
+        # dates with a year and ordinals first, then the general specifics, then the rest
+        passes = _COMMON_PASSES[:1] + _COMMON_PASSES[3:4] + _GENERAL_PASSES + _COMMON_PASSES[1:3] + _COMMON_PASSES[4:]
     for regex, fn in passes:
         text = regex.sub(fn, text)
     text = re.sub(r'\b(\d+)\.(\d+)\b', lambda m: _decimal(m.group(0)), text)
-    text = re.sub(r'(?<![\d,])\b(1[1-9]\d\d|20\d\d)\b(?![\d,])', lambda m: paired(m.group(1)), text)   # years
+    text = specifics.YEAR_RE.sub(specifics.year, text)
     text = re.sub(r'\d{1,3}(?:,\d{3})+|\d+', lambda m: cardinal(int(m.group(0).replace(',', ''))), text)
     text = re.sub(r'\s+', ' ', text).strip()
     text = re.sub(r'\s+([,.;:!?])', r'\1', text)

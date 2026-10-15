@@ -158,7 +158,8 @@ def main(argv=None):
 
     p = sub.add_parser('prose-llm', help='generate original text with Claude (Claude Code or the API)')
     p.add_argument('--mode', default='glados',
-                   choices=['glados', 'home', 'agent', 'internet', 'nav-asides', 'nav-rewrite'],
+                   choices=['glados', 'home', 'agent', 'internet', 'nav-asides', 'nav-rewrite',
+                            'hard-text', 'simple', 'vocoder-stress'],
                    help='what to write (see tools/corpus/prose_llm.py)')
     p.add_argument('--backend', choices=['claude-code', 'api'], default='claude-code')
     p.add_argument('--model', help='default: claude-sonnet-5-5 (claude-code), claude-opus-5-5 (api)')
