@@ -161,7 +161,7 @@ def main(argv=None):
     p.add_argument('--backend', choices=['claude-code', 'api'], default='claude-code')
     p.add_argument('--model', help='default: claude-sonnet-5-5 (claude-code), claude-opus-5-5 (api)')
     p.add_argument('--batches', type=int, default=20)
-    p.add_argument('--per-batch', type=int, default=40)
+    p.add_argument('--per-batch', type=int, default=80, help='more lines per call amortizes the fixed prompt')
     p.add_argument('--jobs', type=int, default=2, help='batches in flight at once')
     p.set_defaults(fn=cmd_prose_llm)
 

@@ -31,7 +31,9 @@ Two backends:
                `pip install anthropic` and ANTHROPIC_API_KEY or `ant auth login`.
 """
 import json
+import os
 import random
+import threading
 import re
 import shutil
 import subprocess
@@ -158,7 +160,20 @@ Requirements:
 - Output exactly {n} lines, in the same order."""
 
 
-def _ask_claude_code(prompt: str, model: str, timeout: int = 600) -> Optional[str]:
+USAGE = {'calls': 0, 'input': 0, 'cache_read': 0, 'cache_write': 0, 'output': 0}
+_usage_lock = threading.Lock()
+
+
+def _count(usage: Dict) -> None:
+    with _usage_lock:
+        USAGE['calls'] += 1
+        USAGE['input'] += usage.get('input_tokens', 0)
+        USAGE['cache_read'] += usage.get('cache_read_input_tokens', 0)
+        USAGE['cache_write'] += usage.get('cache_creation_input_tokens', 0)
+        USAGE['output'] += usage.get('output_tokens', 0)
+
+
+def _ask_claude_code(prompt: str, model: str, timeout: int = 900) -> Optional[str]:
     exe = shutil.which('claude')
     if not exe:
         raise SystemExit('claude CLI not found; install Claude Code or use --backend api')
@@ -166,12 +181,14 @@ def _ask_claude_code(prompt: str, model: str, timeout: int = 600) -> Optional[st
         [exe, '-p', prompt, '--model', model, '--output-format', 'json',
          '--system-prompt', SYSTEM, '--tools', '', '--strict-mcp-config',
          '--setting-sources', '', '--no-session-persistence'],
-        capture_output=True, text=True, timeout=timeout)
+        capture_output=True, text=True, timeout=timeout,
+        env={**os.environ, 'MAX_THINKING_TOKENS': '0'})   # plain writing: no thinking tokens
     try:
         out = json.loads(proc.stdout)
     except json.JSONDecodeError:
         print(f'claude -p failed (exit {proc.returncode}): {proc.stderr.strip()[:300]}')
         return None
+    _count(out.get('usage') or {})
     if out.get('is_error'):
         print(f"claude -p error: {str(out.get('result'))[:300]}")
         return None
@@ -199,6 +216,7 @@ def _ask_api(prompt: str, model: str, effort: str = 'medium') -> Optional[str]:
     except anthropic.APIStatusError as e:
         print(f'API error {e.status_code}: {e.message}')
         return None
+    _count(response.usage.model_dump())
     if response.stop_reason == 'refusal':
         return None
     return ''.join(block.text for block in response.content if block.type == 'text')
@@ -267,7 +285,7 @@ MODES = {  # mode -> (file stem, category, tags)
 }
 
 
-def generate(out_dir: Path, batches: int = 20, per_batch: int = 40, seed: int = 0,
+def generate(out_dir: Path, batches: int = 20, per_batch: int = 80, seed: int = 0,
              backend: str = 'claude-code', model: Optional[str] = None, jobs: int = 2,
              mode: str = 'glados', work: Path = Path('corpus_work')) -> Path:
     model = model or DEFAULT_MODEL[backend]
@@ -303,6 +321,10 @@ def generate(out_dir: Path, batches: int = 20, per_batch: int = 40, seed: int = 
                     new += 1
             f.flush()
             print(f'batch {b + 1}/{len(specs)}: {spec["label"]}: +{new}')
+    u = USAGE
+    total = u['input'] + u['cache_read'] + u['cache_write'] + u['output']
+    print(f"tokens: {u['output']} output, {u['input'] + u['cache_read'] + u['cache_write']} input "
+          f"({u['cache_read']} cache reads) over {u['calls']} calls; output is {100 * u['output'] / max(1, total):.0f}%")
     return path
 
 

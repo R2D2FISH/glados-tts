@@ -17,7 +17,7 @@ dp      the repo's DeepPhonemizer (CMUdict IPA, no stress marks), the alphabet o
 import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Sequence
+from typing import Dict, List, Optional, Sequence
 
 from unidecode import unidecode
 
@@ -67,6 +67,17 @@ def load_overrides(path: Path) -> Dict[str, str]:
                 word, ipa = line.split('\t', 1)
                 out[word.strip().lower()] = ipa.strip()
     return out
+
+
+# A made-up word espeak reads the same way everywhere (zˈɑːɹvɑːks), standing in for
+# Hawaiian names and overrides so the rest of the sentence is phonemized in context.
+STAND_IN = 'Zarvox'
+STAND_IN_IPA = re.compile(r'z[ˈˌ]?ɑːɹv[ˈˌ]?ɑːks')
+
+
+def _ascii(text: str) -> str:
+    """unidecode, except em dashes (it would make them --, which espeak drops)."""
+    return '—'.join(unidecode(p) for p in text.split('—'))
 
 
 def count_phones(ipa: str) -> int:
@@ -127,6 +138,23 @@ class Frontend:
             out[i] = p
         return out
 
+    def _whole_sentences(self, segs) -> List[Optional[str]]:
+        """espeak each sentence whole, with STAND_IN where the Hawaiian/override IPA
+        goes, then swap the IPA in. Phonemizing the English between those words as
+        separate chunks makes espeak treat each chunk end as a sentence end: "turn
+        left onto | Kalanianaʻole" got a fully stressed ˈɑːntʊ (heard as a hesitation
+        in "on-to") and "to" became tuː. None where the stand-ins don't come back
+        one for one; those sentences use the chunked path."""
+        texts = [''.join(STAND_IN if is_ipa else c for is_ipa, c in s) for s in segs]
+        idx = [i for i, t in enumerate(texts) if re.search(r'[A-Za-z]', t)]
+        out: List[Optional[str]] = [None] * len(segs)
+        for i, ps in zip(idx, self.espeak.phonemize([_ascii(texts[i]) for i in idx])):
+            ipas = [c for is_ipa, c in segs[i] if is_ipa]
+            if len(STAND_IN_IPA.findall(ps)) == len(ipas):
+                it = iter(ipas)
+                out[i] = STAND_IN_IPA.sub(lambda m: next(it), ps)
+        return out
+
     def __call__(self, text: str, nav: bool = False) -> str:
         return self.batch([text], nav=nav)[0]
 
@@ -135,12 +163,15 @@ class Frontend:
         if self.alphabet == 'dp':
             spoken = [t.replace(' — ', ', ') for t in spoken]
         segs = [self.segments(t) for t in spoken]
+        whole = self._whole_sentences(segs) if self.espeak is not None else [None] * len(segs)
         # unidecode would turn — into --, which espeak reads as nothing
-        english = ['—'.join(unidecode(p) for p in c.split('—')).strip() for s in segs for h, c in s if not h]
+        english = [_ascii(c).strip() for s, w in zip(segs, whole) if w is None for h, c in s if not h]
         phon = iter(self._english(english))
         out = []
-        for s in segs:
-            parts = []
+        for s, w in zip(segs, whole):
+            parts = [w] if w is not None else []
+            if w is not None:
+                s = []
             for is_ipa, chunk in s:
                 if is_ipa:
                     parts.append(chunk)
