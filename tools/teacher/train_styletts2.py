@@ -41,6 +41,20 @@ def main():
         hifigan.AdaINResBlock1.forward = checkpointed
 
     import train_finetune
+
+    # Resuming (load_only_params: false): the checkpoint stores the index of the epoch it
+    # finished, and upstream restarts the loop at that index, redoing that epoch and
+    # overwriting its checkpoint. Start at the next one instead.
+    load = train_finetune.load_checkpoint
+
+    def load_resume(model, optimizer, path, load_only_params=True, **kw):
+        model, optimizer, epoch, iters = load(model, optimizer, path, load_only_params=load_only_params, **kw)
+        if not load_only_params:
+            epoch += 1
+            print(f'Resuming at epoch {epoch + 1}')
+        return model, optimizer, epoch, iters
+    train_finetune.load_checkpoint = load_resume
+
     train_finetune.main(['--config_path', config])
 
 

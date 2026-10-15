@@ -45,6 +45,9 @@ class StyleTTS2Teacher:
         repo = os.path.abspath(repo)
         sys.path.insert(0, repo)
         before = dict(sys.modules)
+        # ...and ours, if already imported, would shadow its own while it loads
+        for name in [n for n in sys.modules if n.split('.')[0] in ('utils', 'models', 'text_utils')]:
+            del sys.modules[name]
         cwd = os.getcwd()
         os.chdir(repo)  # the config's ASR/F0/PLBERT paths are relative to the repo
         load = torch.load  # its own checkpoints are full pickles, which torch>=2.6 refuses by default

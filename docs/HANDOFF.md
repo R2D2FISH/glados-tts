@@ -115,3 +115,13 @@ and after any crash. If you find it unset, set it before continuing. Remove it w
   The peak with everything on is ~21.6 GB.
 - Running: `corpus/styletts2_ft/config.yml`, 40 epochs (diff 10, joint 20), log
   `../StyleTTS2/Models/GLaDOS/train.log`, checkpoints every 5 epochs (2.25 GB each), ~23 min/epoch.
+- 2026-10-13: the 40-epoch run finished; by ear it keeps improving with more epochs (val loss is flat
+  and not informative for this model). Resumed to 80 epochs with `corpus/styletts2_ft/config_resume.yml`
+  (`load_only_params: false`; `train_styletts2.py` fixes upstream's off-by-one resume epoch).
+  **Checkpoints now live on the HDD**: `~/hdd/machine-learning/tts/styletts2_models/GLaDOS`
+  (`../StyleTTS2/Models/GLaDOS` is a symlink to it); the SSD is ~90% full. stdout:
+  `corpus/styletts2_ft/train_resume.out`. Listening page per checkpoint: `corpus/finetune_eval/`.
+- Checkpoint listening: `python -m tools.teacher.eval_checkpoints 44 49 ...` (styletts2 env, CPU so it can
+  run beside training, ~real time) renders `corpus/holdout.tsv` -> `corpus/finetune_eval/` and the unseen
+  `corpus/novel_eval.tsv` (general / directions / numbers) -> `corpus/novel_eval/`; then rebuild each page
+  with `python -m tools.corpus.listen <folder> --text <tsv>`.
