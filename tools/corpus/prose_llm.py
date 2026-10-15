@@ -193,6 +193,10 @@ Requirements:
 - Output exactly {n} lines, in the same order."""
 
 
+class LimitReached(Exception):
+    """The account's usage limit; every further call would fail the same way."""
+
+
 USAGE = {'calls': 0, 'input': 0, 'cache_read': 0, 'cache_write': 0, 'output': 0}
 _usage_lock = threading.Lock()
 
@@ -223,7 +227,10 @@ def _ask_claude_code(prompt: str, model: str, timeout: int = 900) -> Optional[st
         return None
     _count(out.get('usage') or {})
     if out.get('is_error'):
-        print(f"claude -p error: {str(out.get('result'))[:300]}")
+        msg = str(out.get('result'))
+        if re.search(r'(session|usage|weekly) limit', msg, re.I):
+            raise LimitReached(msg)
+        print(f"claude -p error: {msg[:300]}")
         return None
     return out.get('result', '')
 
@@ -243,9 +250,8 @@ def _ask_api(prompt: str, model: str, effort: str = 'medium') -> Optional[str]:
             fallbacks='default',
             messages=[{'role': 'user', 'content': prompt}],
         )
-    except anthropic.RateLimitError:
-        print('rate limited; skipping batch (re-run to continue)')
-        return None
+    except anthropic.RateLimitError as e:
+        raise LimitReached(str(e))
     except anthropic.APIStatusError as e:
         print(f'API error {e.status_code}: {e.message}')
         return None
@@ -340,8 +346,18 @@ def generate(out_dir: Path, batches: int = 20, per_batch: int = 80, seed: int = 
                 if l.strip() and not l.startswith('#')}
     specs = _jobs(mode, rng, batches, per_batch, work)
 
+    stop = threading.Event()
+
     def run(spec):
-        return spec, ask(spec['prompt'], model)
+        if stop.is_set():
+            return spec, None
+        try:
+            return spec, ask(spec['prompt'], model)
+        except LimitReached as e:
+            if not stop.is_set():
+                print(f'stopping: {e}')
+            stop.set()
+            return spec, None
 
     with open(path, 'a', encoding='utf-8') as f, ThreadPoolExecutor(max_workers=jobs) as pool:
         if not seen:
@@ -351,7 +367,8 @@ def generate(out_dir: Path, batches: int = 20, per_batch: int = 80, seed: int = 
                 f.write('# context<TAB>line, written by `prose-llm --mode nav-asides`\n')
         for b, (spec, text) in enumerate(pool.map(run, specs)):
             if text is None:
-                print(f'batch {b + 1}/{len(specs)}: no output ({spec["label"]})')
+                if not stop.is_set():
+                    print(f'batch {b + 1}/{len(specs)}: no output ({spec["label"]})')
                 continue
             new = 0
             for line in _clean(text):
@@ -361,6 +378,9 @@ def generate(out_dir: Path, batches: int = 20, per_batch: int = 80, seed: int = 
                     new += 1
             f.flush()
             print(f'batch {b + 1}/{len(specs)}: {spec["label"]}: +{new}')
+    if stop.is_set():
+        print('usage limit reached; re-run the same command after it resets (finished lines are kept '
+              'and exact duplicates are dropped)')
     u = USAGE
     total = u['input'] + u['cache_read'] + u['cache_write'] + u['output']
     print(f"tokens: {u['output']} output, {u['input'] + u['cache_read'] + u['cache_write']} input "

@@ -88,7 +88,8 @@ PHONES_ESPEAK = {
         'long': {'a': 'ɑː', 'e': 'ɛ', 'i': 'iː', 'o': 'oʊ', 'u': 'uː'},
         'diphthong': {'ai': 'aɪ', 'ae': 'aɪ', 'ao': 'aʊ', 'au': 'aʊ', 'ei': 'eɪ',
                       'eu': 'ɛuː', 'oi': 'ɔɪ', 'ou': 'oʊ', 'iu': 'juː'},
-        'okina': '',
+        # the marked form's ʻokina, read the same way: without it Kalanianaole is plain wrong
+        'okina': ' ',
         'hiatus': '',
     },
 }
@@ -196,7 +197,8 @@ def to_ipa(word: str, register: Optional[str] = None, show_stress: bool = False,
     for n, s in enumerate(sylls):
         if s.onset == OKINA:
             if n:                          # word-initial ʻokina needs no break
-                out.append(ph['okina'])
+                same = sylls[n - 1].nucleus[-1] == s.nucleus[0]     # Nuʻuanu, Keʻe, Kaʻa
+                out.append(ph.get('okina_same', ph['okina']) if same else ph['okina'])
         elif not s.onset and n:
             out.append(ph.get('hiatus', ''))
         elif s.onset == 'w':
