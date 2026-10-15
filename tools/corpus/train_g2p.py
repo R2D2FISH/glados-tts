@@ -41,9 +41,13 @@ def main():
     ap.add_argument('--resume')
     args = ap.parse_args()
 
+    import torch
     import dp.configs
+    import dp.preprocessing.text as dpt
     from dp.preprocess import preprocess
     from dp.train import train
+    # torch>=2.6 loads weights_only by default; allowlist the classes dp pickles (for --resume)
+    torch.serialization.add_safe_globals([dpt.Preprocessor, dpt.LanguageTokenizer, dpt.SequenceTokenizer])
 
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
