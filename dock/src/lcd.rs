@@ -78,6 +78,9 @@ fn data(bytes: &[u8]) {
     }
 }
 
+/// Landscape, upright on the Maix Dock (user-checked 2026-10-16: 0x60 is rotated 180 degrees).
+pub const MADCTL_DOCK: u8 = 0xA0;
+
 pub struct Lcd {
     pub madctl: u8,
 }

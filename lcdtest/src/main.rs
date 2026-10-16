@@ -15,7 +15,7 @@ use embedded_graphics::{
 use k210::{println, sysctl, uarths};
 use k210_rt as _;
 
-const CANDIDATES: [u8; 4] = [0x60, 0xA0, 0x20, 0xE0];
+const CANDIDATES: [u8; 4] = [0xA0, 0x60, 0x20, 0xE0];
 
 struct Buf<const N: usize>([u8; N], usize);
 impl<const N: usize> Write for Buf<N> {
@@ -59,7 +59,7 @@ fn draw(f: &mut Frame, madctl: u8, flush_ms: f32) {
 fn main() -> ! {
     dock::console(115_200);
     let mut idx = 0;
-    let lcd = Lcd::new(CANDIDATES[idx]);
+    let lcd = Lcd::new(dock::lcd::MADCTL_DOCK);
     let mut f = Frame;
     draw(&mut f, CANDIDATES[idx], 0.0);
     let c0 = k210::cycles();
