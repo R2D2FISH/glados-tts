@@ -174,10 +174,8 @@ def main():
         print(f'{name}: conversion err {conv_err:.1e}, blob {len(chain.blob)} B, {len(chain.layers)} layers, H {H}; '
               f'int8 vs float on {len(res)} held-out: F0 {c:.1f} cents RMSE ({med:.1f} median), voicing agree {v:.4f}, energy MAE {e:.4f}')
         if args.bundle and name == args.bundle_preset:
-            cases = []
-            for i, m in enumerate(maps[args.calib:args.calib + 2]):
-                mq = np.zeros((m.shape[0], H, m.shape[2])); mq[:, :m.shape[1]] = m * in_scale[:, None, None]
-                cases.append((f'f0net {name} utt {i}', chain.iq.q(mq)))
+            cases = [(f'f0net {name} utt {i} H{m.shape[1]}', chain.iq.q(m * in_scale[:, None, None]))
+                     for i, m in enumerate(maps[args.calib:args.calib + 3])]
             n = kpu.write_chain_bundle(args.bundle, chain, cases)
             print(f'  wrote {args.bundle}: {n} bytes')
 

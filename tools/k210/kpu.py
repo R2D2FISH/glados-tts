@@ -468,24 +468,21 @@ def compile_chain(fls: List[FloatLayer], calib: List[np.ndarray], h: int, w: int
 
 
 def write_chain_bundle(path: str, chain: Chain, cases: List[Tuple[str, np.ndarray]]):
-    """Board test bundle (glados-k210/kpunet): 'KPN1', n_layers, n_cases, blob length, src/dst lines,
-    in/out map lines, out bytes (C*H*W), pad to 8; layer words; blob (padded to 8); per case: name[48],
-    input map image, golden output map image, golden output as the compact C*H*W stream the last
-    layer's DMA delivers (padded to 8); then the output map's valid-byte mask."""
+    """Board test bundle (glados-k210/kpunet): 'KPN2', n_layers, n_cases, blob length, src/dst lines,
+    c_in, c_out, compiled height, width; layer words; blob (padded to 8); per case (any height up to
+    the compiled one, the runtime patches it in): name[44], height, input map image, golden output as
+    the compact C*H*W stream the last layer's DMA delivers (padded to 8)."""
     L0, Ln = chain.layers[0], chain.layers[-1]
-    in_lines, out_lines = map_lines(L0.c_in, chain.h, chain.w), map_lines(Ln.c_out, chain.h, chain.w)
-    out_bytes = Ln.c_out * chain.h * chain.w
     pad8 = lambda b: b + bytes(-len(b) % 8)
-    out = bytearray(b'KPN1' + struct.pack('<8I', len(chain.layers), len(cases), len(chain.blob), chain.src, chain.dst,
-                                          in_lines, out_lines, out_bytes) + bytes(4))
+    out = bytearray(b'KPN2' + struct.pack('<9I', len(chain.layers), len(cases), len(chain.blob), chain.src, chain.dst,
+                                          L0.c_in, Ln.c_out, chain.h, chain.w))
     for wd in chain.words:
         out += struct.pack('<12Q', *wd)
     out += pad8(chain.blob)
     for name, xq in cases:
-        nm = name.encode()[:47]
-        y = chain.run(xq)
-        out += nm + bytes(48 - len(nm)) + pack(xq) + pack(y) + pad8(y.tobytes())
-    out += valid_mask(Ln.c_out, chain.h, chain.w)
+        assert xq.shape[1] <= chain.h and xq.shape[2] == chain.w
+        nm = name.encode()[:43]
+        out += nm + bytes(44 - len(nm)) + struct.pack('<I', xq.shape[1]) + pack(xq) + pad8(chain.run(xq).tobytes())
     with open(path, 'wb') as f:
         f.write(out)
     return len(out)
