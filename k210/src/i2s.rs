@@ -118,3 +118,12 @@ pub fn tx_dma(d: Dev, dma_ch: u8, buf: *const u32, words: usize) {
     let req = match d { Dev::I2s0 => Request::I2s0Tx, Dev::I2s1 => Request::I2s1Tx };
     dmac::start(dma_ch, Dir::MemToPeriph(req), buf as usize, base(d) + 0x1c8, true, false, Width::B32, Burst::M1, words);
 }
+
+/// Read and clear the receive-overrun flag of channel `ch` (true = samples were lost).
+pub fn rx_overrun(d: Dev, ch: usize) -> bool {
+    unsafe {
+        let isr = read_volatile(chreg(d, ch, 0x18));
+        let _ = read_volatile(chreg(d, ch, 0x20)); // ror: reading clears
+        isr & 0x2 != 0
+    }
+}

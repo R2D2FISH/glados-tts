@@ -144,3 +144,17 @@ pub fn memcpy(n: u8, dst: *mut u8, src: *const u8, len: usize) {
     start(n, Dir::MemToMem, uncached(src as *mut u8) as usize, uncached(dst) as usize, true, true, Width::B64, Burst::M4, len / 8);
     wait(n);
 }
+
+/// Raise the channel's interrupt (PLIC source irq::source::DMA0 + n) at the end of each block.
+pub fn enable_block_irq(n: u8) {
+    unsafe {
+        write_volatile(ch(n, 0x98), 0xffff_ffff);
+        write_volatile(ch(n, 0x80), 0x2); // intstatus_en: block transfer done
+        write_volatile(ch(n, 0x90), 0x2); // intsignal_en
+    }
+}
+
+/// Acknowledge the channel's interrupt (call from its handler).
+pub fn clear_irq(n: u8) {
+    unsafe { write_volatile(ch(n, 0x98), 0xffff_ffff) };
+}
