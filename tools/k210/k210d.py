@@ -100,6 +100,47 @@ class Board:
         self.s.dtr = False          # release IO16 (BOOT) at once, or MaixPy sees it low and enters test mode
         print(f'booted {n} bytes from {addr:#x} in {time.time() - t0:.0f} s', flush=True)
 
+    # --- k210-link (boot2 / firmware), see glados-k210/k210-link -----------------------------------
+    def link(self, cmd, addr=0, payload=b'', length=None, timeout=2.0):
+        n = len(payload) if length is None else length
+        crc = binascii.crc32(payload) & 0xFFFFFFFF
+        self.s.write(b'\x5a\xa5' + struct.pack('<BBIII', cmd, 0, addr, n, crc) + payload)
+        end, buf = time.time() + timeout, b''
+        while time.time() < end:
+            buf += self.s.read(max(1, self.s.in_waiting))
+            i = buf.find(b'\xa5\x5a')
+            if i >= 0 and len(buf) >= i + 16:
+                status, rcmd, value, ln, rcrc = struct.unpack('<BBIII', buf[i + 2:i + 16])
+                while len(buf) < i + 16 + ln and time.time() < end:
+                    buf += self.s.read(max(1, self.s.in_waiting))
+                data = buf[i + 16:i + 16 + ln]
+                if status != 0 or len(data) != ln or binascii.crc32(data) & 0xFFFFFFFF != rcrc:
+                    raise RuntimeError(f'link cmd {cmd}: status {status}, value {value:#x}, {len(data)}/{ln} bytes')
+                return value, data
+        raise TimeoutError(f'link cmd {cmd}: no reply')
+
+    def fast_boot(self, boot2, image, baud=2_000_000, addr=0x80000000, chunk=16384):
+        """ROM-load boot2 (slow, ~4 KB), switch to `baud`, write + verify `image`, jump."""
+        self.sram_boot(boot2, addr=0x805F0000)
+        if b'boot2 ready' not in self.until(b'boot2 ready', 3):
+            raise RuntimeError('boot2 did not start')
+        assert self.link(0)[0] == 0x4C4B0001
+        self.link(4, baud); time.sleep(0.01)
+        self.s.baudrate = baud; self.s.reset_input_buffer()
+        self.link(0)
+        t0, n = time.time(), len(image)
+        for off in range(0, n, chunk):
+            self.link(1, addr + off, image[off:off + chunk])
+        dt = time.time() - t0
+        crc = self.link(5, addr, length=n, timeout=5)[0]
+        if crc != binascii.crc32(image) & 0xFFFFFFFF:
+            raise RuntimeError('image CRC mismatch after load')
+        print(f'boot2: {n} bytes at {baud} baud in {dt:.1f} s ({n / dt / 1024:.0f} KiB/s), CRC ok', flush=True)
+        self.link(3, addr)
+        time.sleep(0.01)
+        self.s.baudrate = 115200
+        self.s.dtr = False
+
     # --- console -------------------------------------------------------------------------------------
     def pump(self, seconds):
         end = time.time() + seconds
@@ -157,7 +198,11 @@ def serve(board):
                 elif req['cmd'] == 'send':
                     board.s.write(req['data'].encode('latin-1')); board.pump(req.get('wait', 0.3)); resp = {'ok': True}
                 elif req['cmd'] == 'sram':
-                    board.sram_boot(open(req['path'], 'rb').read()); board.pump(2); resp = {'ok': True}
+                    if req.get('boot2'):
+                        board.fast_boot(open(req['boot2'], 'rb').read(), open(req['path'], 'rb').read(), req.get('baud', 2_000_000))
+                    else:
+                        board.sram_boot(open(req['path'], 'rb').read())
+                    board.pump(1); resp = {'ok': True}
                 else:
                     resp = {'error': 'unknown cmd'}
                 if req['cmd'] == 'exec':
@@ -169,9 +214,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--port', default='/dev/ttyUSB0')
     ap.add_argument('--sram', help='firmware image to load into SRAM and boot (no flash write)')
+    ap.add_argument('--boot2', help='with --sram: ROM-load this stage-2 loader first, then send the image fast')
+    ap.add_argument('--baud', type=int, default=2_000_000, help='boot2 link rate')
     args = ap.parse_args()
     board = Board(args.port)
-    if args.sram:
+    if args.sram and args.boot2:
+        board.fast_boot(open(args.boot2, 'rb').read(), open(args.sram, 'rb').read(), args.baud)
+        board.pump(1)
+    elif args.sram:
         board.sram_boot(open(args.sram, 'rb').read())
         board.pump(3)
     serve(board)

@@ -18,7 +18,12 @@ if __name__ == '__main__':
     if cmd == 'exec':
         r = call({'cmd': 'exec', 'code': open(sys.argv[2]).read(), 'timeout': float(sys.argv[3]) if len(sys.argv) > 3 else 30})
     elif cmd == 'sram':
-        r = call({'cmd': 'sram', 'path': os.path.abspath(sys.argv[2])})
+        req = {'cmd': 'sram', 'path': os.path.abspath(sys.argv[2])}
+        if len(sys.argv) > 3:           # client.py sram image.bin boot2.bin [baud]
+            req['boot2'] = os.path.abspath(sys.argv[3])
+            if len(sys.argv) > 4:
+                req['baud'] = int(sys.argv[4])
+        r = call(req)
     elif cmd == 'send':
         r = call({'cmd': 'send', 'data': sys.argv[2].encode().decode('unicode_escape')})
     else:
