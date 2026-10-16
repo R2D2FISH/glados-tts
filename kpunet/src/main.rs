@@ -11,12 +11,12 @@ use k210_rt as _;
 
 static NET: &[u8] = include_bytes!("../net.bin");
 
-const BLOB_MAX: usize = 512 * 1024;
+const BLOB_MAX: usize = 1536 * 1024;
 #[repr(C, align(256))]
 struct Blob([u8; BLOB_MAX]);
 static mut BLOB: Blob = Blob([0; BLOB_MAX]);
 const MAX_LAYERS: usize = 64;
-const OUT_MAX: usize = 256 * 1024;
+const OUT_MAX: usize = 1024 * 1024;
 #[repr(C, align(64))]
 struct Out([u8; OUT_MAX]);
 static mut OUT: Out = Out([0; OUT_MAX]);
@@ -97,6 +97,14 @@ fn main() -> ! {
         }
         println!("{name}: bursts, DMA out (us, mismatches) {res:?}");
         ok &= res.iter().all(|r| r.1 == 0);
+        let mut shown = 0;
+        for i in 0..out_bytes {
+            let got = unsafe { ob.add(i).read_volatile() };
+            if got != gold[i] && shown < 8 {
+                println!("  MISMATCH {i} got {got} expected {}", gold[i]);
+                shown += 1;
+            }
+        }
         passed += ok as usize;
     }
     println!("kpunet {passed}/{n_cases} bit-exact");
