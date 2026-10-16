@@ -38,6 +38,17 @@ def student_frames(dur: np.ndarray, sr: int, hop: int) -> np.ndarray:
     return np.diff(edges, prepend=0)
 
 
+# preset conditioning: the style input is the preset's cluster centre (a few fixed
+# vectors, as at runtime), not the clip's own style vector, which is unique per clip and
+# lets the model recognize training lines instead of learning (docs/SPEC.md, Style presets)
+CENTROIDS: Optional[np.ndarray] = None
+
+
+def use_preset_centroids(path) -> None:
+    global CENTROIDS
+    CENTROIDS = np.load(Path(path).expanduser())['centroids_full'].astype(np.float32)
+
+
 def load_item(path: Path, sr: int, hop: int) -> Optional[Item]:
     z = np.load(path)
     tokens, dur = z['tokens'].astype(np.int64), z['dur'].astype(np.int64)
@@ -53,7 +64,12 @@ def load_item(path: Path, sr: int, hop: int) -> Optional[Item]:
     log_f0 = np.where(voiced > 0, np.log(np.maximum(f0s, VOICED_HZ)), 0.0).astype(np.float32)
     m = re.search(r'_a(\d{3})$', path.stem)
     alpha = int(m.group(1)) / 100 if m else 1.0
-    style = np.concatenate([z['style_ref'], z['style_s']]).astype(np.float32) if 'style_s' in z else np.zeros(256, np.float32)
+    if CENTROIDS is not None and 'style_cluster' in z:
+        style = CENTROIDS[int(z['style_cluster'])]
+    elif 'style_s' in z:
+        style = np.concatenate([z['style_ref'], z['style_s']]).astype(np.float32)
+    else:
+        style = np.zeros(256, np.float32)
     return Item(path.stem, alpha, tokens, dur.astype(np.float32), frames, log_f0, voiced, ens.astype(np.float32), style)
 
 

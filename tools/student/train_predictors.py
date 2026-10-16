@@ -18,7 +18,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from tools.student.data import Stats, batches, collate, load_split
+from tools.student.data import Stats, batches, collate, load_split, use_preset_centroids
 from tools.student.model import STYLE_CH, F0Net, PhonemeNet, StyleProj, style_channels
 
 
@@ -95,18 +95,22 @@ def main():
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--style', action='store_true', help='condition on the teacher style vectors (docs/SPEC.md, Style presets)')
     ap.add_argument('--keep', action='append', default=[], help='extra keep lists (e.g. the style slice)')
+    ap.add_argument('--val', default='eval', help='validation manifest name')
+    ap.add_argument('--preset-centroids', help='clustering.npz: condition on the preset centre, not the clip style')
     args = ap.parse_args()
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     work = Path(args.work)
     render, keep = work / 'render', work / 'render' / 'keep.txt'
 
+    if args.preset_centroids:
+        use_preset_centroids(args.preset_centroids)
     t0 = time.time()
     keeps = [keep] + [Path(k) for k in args.keep]
     kept = Path(out / 'keep_all.txt')
     kept.write_text(''.join(open(k).read() for k in keeps if Path(k).exists()))
     train = load_split(render, [work / 'manifests' / f'{m}.jsonl' for m in args.train.split(',')], kept, args.sr, args.hop)
-    val = load_split(render, [work / 'manifests' / 'eval.jsonl'], keep, args.sr, args.hop)
+    val = load_split(render, [work / 'manifests' / f'{args.val}.jsonl'], kept, args.sr, args.hop)
     train_utts = {it.utt for it in train}
     val = [it for it in val if it.utt not in train_utts]
     stats = Stats(train)
