@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["k210-pac", "k210-rt", "k210", "hello"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
+panic = "abort"

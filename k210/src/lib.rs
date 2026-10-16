@@ -1,0 +1,25 @@
+//! Thin, blocking drivers for the K210 on the Maix Dock.
+#![no_std]
+
+pub use k210_pac as pac;
+
+pub mod fpioa;
+mod fpioa_table;
+pub mod gpiohs;
+pub mod sysctl;
+pub mod uarths;
+
+pub use fpioa_table::Function;
+
+/// Cycle counter (CPU clock).
+#[inline(always)]
+pub fn cycles() -> u64 {
+    let c: u64;
+    unsafe { core::arch::asm!("csrr {0}, mcycle", out(reg) c) };
+    c
+}
+
+pub fn delay_us(us: u64) {
+    let end = cycles() + us * (sysctl::cpu_hz() as u64 / 1_000_000);
+    while cycles() < end {}
+}
