@@ -155,3 +155,26 @@ That's later; the TTS student comes first.
 - **Adversarial run** (`student/stage1_presets_adv`: FiLM warm start, `--noise 8 --adv 1 --fm 2 --lr 3e-4`):
   F0 spread oscillates 0.72-1.04, dur MAE worsens 0.122 -> 0.178, sample diversity small (~18c). Every epoch
   saved (`epoch_NN.pt`); previews of epochs 4/8/12 in `samples_epNN/`. Judge by ear.
+
+## Update 2026-10-16 early (session 2, cont.)
+- **User: DMA wherever possible** (memory saved). Done by DMA: SD (SPI1, ch0: RX-only / TX-only modes,
+  bounce buffer via the uncached 0x4000_0000 alias), LCD (SPI0 octal, ch2, 320x240 frame in 10.25 ms), I2S
+  mic (ch1) and speaker (ch3). Still polled (TODO): SHA-256 feed (`k210/src/sha256.rs`), UART link.
+- **M3 status:** SD ok (SDHC; ~1 MB/s read, ~0.23 MB/s write: per-block CMD17/CMD24 overhead in
+  embedded-sdmmc; for model loads read contiguous clusters with multi-block CMD18 in M6). LCD ok;
+  **orientation (MADCTL) pending the user's eyes** (`lcdtest` shows 0x60, a key on the console steps
+  0x60/0xA0/0x20/0xE0). Audio: PLL2 = 26 MHz*17/9 = 49.111 MHz; mic 15 986 Hz, speaker 23 980 Hz, both
+  DMA-timed exactly; mic left channel, top 16 bits of the sign-extended 32-bit word, noise floor ~360 rms,
+  wake-up transient in the first ~0.25 s (`~/hdd/machine-learning/tts/k210/mic_test_dma.wav`). No speaker
+  attached yet. Streaming audio (circular DMA) needs PLIC interrupts or linked-list DMA: do it in M6.
+- **M4 done:** `fsd` firmware + `tools/k210/sdsync.py` (ls/push/pull/hash/rm/mkdir/info, SHA-256 skip of
+  unchanged files, 8.3 names only). Push ~77 KB/s (SD write bound), pull ~125 KB/s.
+  **CH340 drops board->host bytes at 2 Mbaud** (60 % of 4 KB replies); 1.5 Mbaud is clean, so sdsync uses
+  1.5M; boot2 loads (host->board) stay at 2M.
+- Daemon: `nohup python -u -m tools.k210.k210d --boot2 <fw>/target/boot2.bin --sram <fw>/target/fsd.bin`
+  (log in ~/.cache/k210d.log); `client.py sram x.bin boot2.bin` swaps firmware without restarting.
+- GAN stage 1 final: F0 spread ~1.0 (teacher-like) from epoch 8 on, dur MAE 0.167 (worse than 0.118).
+  Previews `samples_ep04/08/12` await the user's ears.
+- Future (user idea, not now): internet for the board without WiFi via SLIP/PPP over the USB serial link
+  (K210 has no USB device controller, so no USB-Ethernet gadget); smoltcp on the board, NAT on the host.
+- WiFi antenna: not available yet; nothing needs it before M7.
