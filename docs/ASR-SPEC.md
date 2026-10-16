@@ -55,18 +55,37 @@ per 3-tap layer. For ASR the halo is 24 frames (0.48 s) each side, so:
 - KPU cost at 256 ch x 24 blocks: estimated well under 50 ms per second of audio (the 25-layer 256-ch
   TTS-sized chain ran 730 frames in 44 ms), so it can run continuously while listening.
 
-## Wake and turn-taking
+## Wake, always listening, and turn-taking
 
-- Always-on part: a tiny keyword spotter (~50-100 KB, separate model, resident) for the wake word; the
-  BOOT key as a push-to-talk fallback.
-- On wake: load or stream the ASR weights (see Memory), transcribe until ~0.8 s of silence (energy VAD on
-  the CPU), then hand the text to the Claude client.
+Two modes, switchable by voice ("GLaDOS, always listen" / "GLaDOS, stop listening") and by a long press of
+the BOOT key:
+
+- **Wake-word mode (default):** a tiny keyword spotter for **"GLaDOS"** (~50-100 KB, resident, KPU or CPU)
+  runs on 1 s windows; on a hit, the ASR transcribes from the start of that utterance (a ~1.5 s rolling
+  audio buffer is kept so the words right after the name are not lost) until ~0.8 s of silence (energy VAD).
+  The BOOT key is push-to-talk.
+- **Always listening:** the ASR itself runs continuously (its KPU cost, well under 50 ms per second of
+  audio, allows it). Everything stays on the device until it is meant for the agent:
+  - transcripts go into a local rolling buffer (the last ~2 minutes of text, RAM only, never written to SD);
+  - an utterance is sent to Claude when it contains "GLaDOS" anywhere (not only at the start), or follows
+    within ~10 s of GLaDOS speaking (a reply to her), or matches a short list of direct-address patterns;
+    the send includes the recent buffer as context, marked as overheard;
+  - nothing else leaves the board, so token use stays tied to real exchanges.
+  - Later option: a small on-device "is this addressed to me?" classifier on the transcript, if the
+    rules miss too much.
+- **Hearing herself:** while the TTS plays, the recognizer pauses (or drops what it hears), and resumes
+  ~0.3 s after playback ends. Barge-in (interrupting her mid-sentence) needs echo cancellation against
+  the known playback signal plus both models resident; left for later.
+- **Indicator:** the RGB LED shows the mode (e.g. dim blue in always-listening, bright while sending to
+  Claude) so it is never ambiguous whether speech is leaving the device.
 
 ## Memory and loading
 
-The ASR and the TTS decoder never run at the same moment. Main SRAM keeps the resident set (firmware,
-Claude client, F0Net preset, PhonemeNet int8, KWS, buffers: ~2.5 MB) plus one ~2.5 MB slot that holds
-either the TTS decoder or the ASR model. Options for filling the slot, cheapest first:
+The ASR and the TTS decoder never run at the same moment (the recognizer pauses while she speaks, also in
+always-listening mode). Main SRAM keeps the resident set (firmware, Claude client, F0Net preset,
+PhonemeNet int8, KWS, buffers: ~2.5 MB) plus one ~2.5 MB slot that holds either the TTS decoder or the
+ASR model; in always-listening mode the ASR is the default occupant and the decoder swaps in to speak, so
+the swap time adds to her response latency. Options for filling the slot, cheapest first:
 
 1. SD card with multi-block reads (CMD18 + DMA): ~2.5-3 MB/s at 24 MHz, so ~0.6 s for 1.6 MB.
 2. Quad-SPI flash (SPI3): ~12 MB/s at the clock MaixPy uses, more if it goes faster: ~0.1 s.
@@ -117,10 +136,15 @@ Report float, int8 accelerator + float CPU, as for the TTS.
 2. Train the float model on the 3090 (after the TTS stage 2 run, or interleaved; one GPU).
 3. CPU decoder: prefix beam search, biasing trie, alternatives; tune the threshold on held-out data.
 4. int8 + board: compile, bit-exact check, timing.
-5. Domain fine-tune on Dock recordings; KWS model; integrate with the Claude client (M7).
+5. Domain fine-tune on Dock recordings; "GLaDOS" keyword spotter (positives from the user's recordings
+   plus TTS renders of the name in many voices, negatives from LibriSpeech); integrate with the Claude
+   client (M7), both listening modes.
 
 ## Open questions for the user
 
-- Wake word: "GLaDOS", something else, or push-to-talk only at first?
-- Record a domain test set on the Dock mic (~100-300 lines read aloud)? It is also the best fine-tune data.
-- Ok to download LibriSpeech (60 GB) and Common Voice English (~80 GB) to the HDD?
+Answered (2026-10-16): wake word "GLaDOS"; an always-listening mode too; the user will record a domain
+set on the Dock mic later; LibriSpeech downloading to `~/hdd/machine-learning/datasets/librispeech/`;
+Common Voice is gated behind accepting Mozilla's terms with an account (user action needed).
+
+- For always listening: which address rules beyond the name and replies-to-her? Is the 2-minute RAM-only
+  context buffer acceptable?
