@@ -12,7 +12,7 @@ audio, SD, and later a compact Claude client. No MicroPython.
 - `hello`: M1 smoke test.
 - `dock`: Maix Dock board support (pin map, console, SD mount).
 - `fsd`: M4 SD file service over k210-link (host: `glados-tts/tools/k210/sdsync.py`).
-- `sdtest`: M3 SD card (SPI1 + embedded-sdmmc FAT32): ~1 MB/s read, ~0.2 MB/s write so far.
+- `sdtest`, `lcdtest`, `audiotest`: M3 bring-up (SD over SPI1 DMA; ST7789 LCD over SPI0 octal DMA, 10 ms/frame; I2S mic/speaker DMA with PLL2 at 49.111 MHz).
 
 Development never writes the SPI flash: images are ISP-loaded into SRAM by the host daemon in the
 glados-tts repo (`python -m tools.k210.k210d --boot2 target/boot2.bin --sram target/<name>.bin`).

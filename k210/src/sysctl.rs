@@ -26,3 +26,34 @@ pub fn cpu_hz() -> u32 {
         pll0_hz() / (2 << s.aclk_divider_sel().bits())
     }
 }
+
+/// PLL2 output (audio clock source).
+pub fn pll2_hz() -> u32 {
+    let p = sysctl().pll2().read();
+    if p.bypass().bit() || !p.out_en().bit() {
+        return if p.bypass().bit() { IN0_HZ } else { 0 };
+    }
+    let (r, f, od) = (p.clkr().bits() as u64 + 1, p.clkf().bits() as u64 + 1, p.clkod().bits() as u64 + 1);
+    (IN0_HZ as u64 * f / (r * od)) as u32
+}
+
+/// PLL2 = IN0 26 MHz * 17 / 9 = 49.111 MHz (VCO 442 MHz): 0.08 % under 1024 * 48 kHz, so I2S rates
+/// 16 / 24 / 48 kHz divide evenly (sclk = PLL2 / ((th + 1) * 2), 64 sclk per stereo frame).
+pub fn pll2_audio() -> u32 {
+    let s = sysctl();
+    s.pll2().modify(|_, w| w.out_en().clear_bit().pwrd().clear_bit());
+    s.pll2().modify(|_, w| unsafe {
+        w.ckin_sel().bits(0).clkr().bits(0).clkf().bits(16).clkod().bits(8).bwadj().bits(16).bypass().clear_bit()
+    });
+    s.pll2().modify(|_, w| w.pwrd().set_bit());
+    crate::delay_us(1);
+    s.pll2().modify(|_, w| w.reset().clear_bit());
+    s.pll2().modify(|_, w| w.reset().set_bit());
+    crate::delay_us(1);
+    s.pll2().modify(|_, w| w.reset().clear_bit());
+    while s.pll_lock().read().pll_lock2().bits() & 1 == 0 {
+        s.pll_lock().modify(|_, w| w.pll_slip_clear2().set_bit());
+    }
+    s.pll2().modify(|_, w| w.out_en().set_bit());
+    pll2_hz()
+}

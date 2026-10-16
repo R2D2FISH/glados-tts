@@ -3,9 +3,11 @@
 
 pub use k210_pac as pac;
 
+pub mod dmac;
 pub mod fpioa;
 mod fpioa_table;
 pub mod gpiohs;
+pub mod i2s;
 pub mod sysctl;
 pub mod sha256;
 pub mod spi;

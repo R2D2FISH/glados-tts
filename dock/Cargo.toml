@@ -7,3 +7,4 @@ description = "Maix Dock board support: pin map, console, SD card"
 [dependencies]
 k210 = { path = "../k210" }
 embedded-sdmmc = { version = "0.10", default-features = false }
+embedded-graphics-core = "0.4"

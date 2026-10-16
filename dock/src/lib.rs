@@ -4,6 +4,8 @@
 use embedded_sdmmc::{SdCard, TimeSource, Timestamp, VolumeManager};
 use k210::{fpioa, gpiohs, spi, uarths, Function};
 
+pub mod lcd;
+
 pub mod pins {
     pub const UART_RX: usize = 4;
     pub const UART_TX: usize = 5;
@@ -31,6 +33,7 @@ pub mod gpiohs_ch {
 
 pub fn console(baud: u32) {
     fpioa::init();
+    k210::dmac::init();
     fpioa::set_function(pins::UART_RX, Function::UARTHS_RX);
     fpioa::set_function(pins::UART_TX, Function::UARTHS_TX);
     uarths::init(baud);

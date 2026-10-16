@@ -1,9 +1,62 @@
 //! SPI1 master (DesignWare SSI), standard mode, 8-bit frames, full duplex through the 32-deep FIFOs.
 //! Chip select is a GPIOHS line driven by software (`Spi1Device`), so the SSI's own SS stays unrouted.
+//! Transfers of DMA_MIN bytes or more go through the DMAC (channel DMA_CH): receive-only mode for reads
+//! (clocking out 0xFF), transmit-only mode for writes; the FIFO loop only handles short command bytes.
+use crate::dmac::{self, Burst, Dir, Request, Width};
 use crate::{gpiohs, pac, sysctl};
 use embedded_hal::spi::{ErrorType, Operation, SpiDevice};
 
 const FIFO: usize = 32;
+const DMA_MIN: usize = 64;
+const DMA_CH: u8 = 0;
+const DR: usize = 0x5300_0060; // SPI1 dr[0]
+/// One u32 per 8-bit frame (the FIFO takes one register write per frame).
+static mut BOUNCE: [u32; 512] = [0; 512];
+
+fn bounce() -> *mut u32 {
+    dmac::uncached(core::ptr::addr_of_mut!(BOUNCE) as *mut u32)
+}
+
+fn set_mode(tmod: u32, dmacr: u32, frames: usize) {
+    let r = regs();
+    r.ssienr().write(|w| unsafe { w.bits(0) });
+    r.ctrlr0().write(|w| unsafe { w.bits((7 << 16) | (tmod << 8)) });
+    r.ctrlr1().write(|w| unsafe { w.bits(frames.saturating_sub(1) as u32) });
+    r.dmacr().write(|w| unsafe { w.bits(dmacr) });
+    r.ssienr().write(|w| unsafe { w.bits(1) });
+}
+
+/// Receive `buf.len()` bytes while sending 0xFF (receive-only mode clocks MOSI idle-high).
+fn rx_dma(buf: &mut [u8]) {
+    for chunk in buf.chunks_mut(512) {
+        let n = chunk.len();
+        set_mode(2, 1, n);
+        dmac::start(DMA_CH, Dir::PeriphToMem(Request::Ssi1Rx), DR, bounce() as usize, false, true, Width::B32, Burst::M1, n);
+        regs().dr(0).write(|w| unsafe { w.bits(0xffff_ffff) }); // starts the clock
+        dmac::wait(DMA_CH);
+        let b = bounce();
+        for (i, d) in chunk.iter_mut().enumerate() {
+            *d = unsafe { b.add(i).read_volatile() } as u8;
+        }
+    }
+    set_mode(0, 0, 0);
+}
+
+/// Transmit `buf`, discarding the input.
+fn tx_dma(buf: &[u8]) {
+    let r = regs();
+    for chunk in buf.chunks(512) {
+        let b = bounce();
+        for (i, &d) in chunk.iter().enumerate() {
+            unsafe { b.add(i).write_volatile(d as u32) };
+        }
+        set_mode(1, 2, chunk.len());
+        dmac::start(DMA_CH, Dir::MemToPeriph(Request::Ssi1Tx), b as usize, DR, true, false, Width::B32, Burst::M4, chunk.len());
+        dmac::wait(DMA_CH);
+        while r.sr().read().bits() & 0x5 != 0x4 {} // TX FIFO empty, not busy
+    }
+    set_mode(0, 0, 0);
+}
 
 fn regs() -> &'static pac::spi0::RegisterBlock {
     unsafe { &*pac::Spi1::ptr() }
@@ -36,6 +89,8 @@ pub fn init(hz: u32) {
     r.ctrlr0().write(|w| unsafe { w.bits(7 << 16) });
     r.spi_ctrlr0().write(|w| unsafe { w.bits(0) });
     r.endian().write(|w| unsafe { w.bits(0) });
+    r.dmatdlr().write(|w| unsafe { w.bits(0x10) });
+    r.dmardlr().write(|w| unsafe { w.bits(0) });
     set_hz(hz);
     r.ser().write(|w| unsafe { w.bits(1) });
     r.ssienr().write(|w| unsafe { w.bits(1) });
@@ -98,8 +153,11 @@ impl SpiDevice for Spi1Device {
         gpiohs::write(self.cs, false);
         for op in ops {
             match op {
+                Operation::Read(buf) if buf.len() >= DMA_MIN => rx_dma(buf),
                 Operation::Read(buf) => xfer(buf.len(), None, Some(buf)),
+                Operation::Write(buf) if buf.len() >= DMA_MIN => tx_dma(buf),
                 Operation::Write(buf) => xfer(buf.len(), Some(buf), None),
+                Operation::TransferInPlace(buf) if buf.len() >= DMA_MIN && buf.iter().all(|&b| b == 0xFF) => rx_dma(buf),
                 Operation::Transfer(rd, wr) => {
                     let n = rd.len().max(wr.len());
                     let common = rd.len().min(wr.len());
