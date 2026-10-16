@@ -68,7 +68,7 @@ the BOOT key:
   audio, allows it). Everything stays on the device until it is meant for the agent:
   - transcripts go into a local rolling buffer (the last ~2 minutes of text, RAM only, never written to SD);
   - an utterance is sent to Claude when it contains "GLaDOS" anywhere (not only at the start), or follows
-    within ~10 s of GLaDOS speaking (a reply to her), or matches a short list of direct-address patterns;
+    within ~10 s of GLaDOS speaking (a reply to her);
     the send includes the recent buffer as context, marked as overheard;
   - nothing else leaves the board, so token use stays tied to real exchanges.
   - Later option: a small on-device "is this addressed to me?" classifier on the transcript, if the
@@ -146,5 +146,6 @@ Answered (2026-10-16): wake word "GLaDOS"; an always-listening mode too; the use
 set on the Dock mic later; LibriSpeech downloading to `~/hdd/machine-learning/datasets/librispeech/`;
 Common Voice is gated behind accepting Mozilla's terms with an account (user action needed).
 
-- For always listening: which address rules beyond the name and replies-to-her? Is the 2-minute RAM-only
-  context buffer acceptable?
+- Always listening (user, 2026-10-16): "GLaDOS" anywhere in the utterance is the address rule (so "hey
+  GLaDOS" works), plus replies within ~10 s of her speaking; no other patterns. The 2-minute RAM-only
+  context buffer is fine.
