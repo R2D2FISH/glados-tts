@@ -201,3 +201,25 @@ That's later; the TTS student comes first.
   PyTorch; the time-folding layout (rows with halos) for long utterances (H 4..256, W 4..512).
 - User ideas (future): Super Mario 64 on the K210 (core split logic/render, KPU for upscale/AA), a light
   scheduler/concurrency layer (also for the TTS + Claude client).
+
+## Update 2026-10-16 (session 3, M5 core done)
+- **Compiler** (`tools/k210/kpu.py`): FloatLayer chains -> one blob + 12-word layers, ping-pong AI SRAM.
+  1-D nets fold time into rows of W frames, halo = number of 3-tap layers (`fold_time`/`unfold_time`, exact
+  vs PyTorch on the end-padded input, i.e. what batch padding in training already looks like). Quantization:
+  per-channel symmetric weights, **cross-layer equalization** (`equalize_chain`, alpha 1.0) and **per-layer
+  empirical bias correction** (`compile_chain(bias_correct=True)`); without these the int8 F0 was 100-650
+  cents off, with them 14-21 cents RMSE (~10 median) vs float.
+- **F0Net export** (`tools/student/k210_f0net.py ckpt [--bundle ...]`): per preset, RepDW + FiLM + constant
+  style channels folded; CPU-side input scales and per-channel output affines (log-F0, voicing logit,
+  energy each get their own int8 range). On `stage1_presets_pos/best.pt`, presets_eval: voicing agreement
+  >= 99.5 %, energy MAE ~0.02 std. Calibrates on presets_train (rant has only 19 eval lines).
+- **Board** (`glados-k210/kpunet`, bundle `net.bin` git-ignored, regenerate with the command above):
+  F0Net bit-exact, 1.7 ms (H 4) .. 3.8 ms (H 13 = 728 frames); compile once at a max height, the runtime
+  patches H per utterance (`kpu::with_height`). Random DecoderNet-shaped chain (195 -> 256, 12 blocks,
+  0.9 MB weights): bit-exact, 44 ms per 730 frames (~175x real time). W 64 vs 128 about the same speed.
+- **Hardware vs nncase** (also in `~/hdd/.../k210/ref/KPU_RECIPE.md` section 8): activation segment is
+  `v >= start_x`; weight loads must be multiples of 8 bytes; calc_done latches after every layer whatever
+  int_en says, so bursts end by streaming the last map out by DMA (`kpu::run_chain_dma`, AI_RX = 22,
+  stream is compact C*H*W, FIFO refilled on almost_empty).
+- Next: a compiled-net file on the SD card (words + blob + CPU-side scales/affines + max H), loaded by the
+  runtime (M6 start). Real DecoderNet needs stage 2 first. Maybe QAT later if 15-20 cents is audible.
