@@ -222,13 +222,19 @@ def frames_from_teacher(dur, src_frame_sec=600 / 24000, dst_frame_sec=256 / 2400
     return torch.diff(edges, prepend=torch.zeros_like(edges[..., :1]))
 
 
-def smooth_f0(f0e, taps=5):
-    """Light low-pass on log-F0 (channel 0) in float: a Hann FIR. int8 log-F0 steps are
-    ~16 cents, near audible in glides; this hides them. Voicing and energy pass through."""
+def smooth_f0(f0e, taps=7, voicing_taps=5):
+    """CPU float stage between F0Net and DecoderNet (docs/SPEC.md, int8 output strategy).
+    log-F0 (channel 0): a Hann FIR low-pass; int8 log-F0 steps are ~16 cents, and the
+    raw prediction jitters frame to frame (audible as a wavery twang; 7 taps fixed it
+    by ear). Voicing (channel 1, a logit): a short moving average of the probability,
+    so single-frame flips don't toggle the source. Energy passes through."""
     w = torch.hann_window(taps + 2, periodic=False, dtype=f0e.dtype, device=f0e.device)[1:-1]
     w = (w / w.sum()).view(1, 1, -1)
     lf0 = F.conv1d(F.pad(f0e[:, :1], (taps // 2, taps // 2), mode='replicate'), w)
-    return torch.cat([lf0, f0e[:, 1:]], 1)
+    v = torch.sigmoid(f0e[:, 1:2])
+    v = F.avg_pool1d(F.pad(v, (voicing_taps // 2, voicing_taps // 2), mode='replicate'), voicing_taps, 1)
+    v = torch.logit(v.clamp(1e-4, 1 - 1e-4))
+    return torch.cat([lf0, v, f0e[:, 2:]], 1)
 
 
 def istft_glue(head, hop, bins=N_BINS):
