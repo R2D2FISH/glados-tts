@@ -28,6 +28,8 @@ import torch.nn.functional as F
 N_TOKENS = 178        # StyleTTS2's symbol table (text_utils.py)
 N_FFT, N_BINS = 512, 257
 F0_OUT = 3            # log-F0, voicing logit, energy
+STYLE_DIM = 256       # teacher style: 128 acoustic + 128 prosodic
+STYLE_CH = 16         # constant style channels fed to the frame-rate networks
 
 
 # ---------------------------------------------------------------------------
@@ -104,6 +106,26 @@ def make_block(ch, kind, act='leaky'):
 # ---------------------------------------------------------------------------
 # networks
 
+class StyleProj(nn.Module):
+    """Style vector -> additive phoneme-rate offset and constant frame-rate channels.
+    Runs on the CPU once per utterance (docs/SPEC.md, Style presets)."""
+
+    def __init__(self, phon_dim=192, frame_ch=STYLE_CH):
+        super().__init__()
+        self.mlp = nn.Sequential(nn.Linear(STYLE_DIM, 256), nn.ReLU())
+        self.to_phon = nn.Linear(256, phon_dim)
+        self.to_frame = nn.Linear(256, frame_ch)
+
+    def forward(self, style):                       # [N, 256]
+        h = self.mlp(style)
+        return self.to_phon(h), self.to_frame(h)    # [N, phon_dim], [N, frame_ch]
+
+
+def style_channels(frame_style, T):
+    """[N, C] -> [N, C, T]: the constant input channels the accelerator sees."""
+    return frame_style[:, :, None].expand(-1, -1, T)
+
+
 class PhonemeNet(nn.Module):
     def __init__(self, dim=192, blocks=6, lstm=True, dur_dim=128, dur_blocks=3):
         super().__init__()
@@ -115,8 +137,11 @@ class PhonemeNet(nn.Module):
         self.dur = nn.Sequential(*[ConvBlock(dur_dim, 'relu') for _ in range(dur_blocks)])
         self.dur_out = nn.Conv1d(dur_dim, 1, 1)
 
-    def forward(self, tokens, lengths=None):        # [N, L] int64
-        x = self.enc(self.emb(tokens).transpose(1, 2))
+    def forward(self, tokens, lengths=None, style_add=None):   # [N, L] int64, [N, dim]
+        e = self.emb(tokens)
+        if style_add is not None:
+            e = e + style_add[:, None, :]
+        x = self.enc(e.transpose(1, 2))
         if self.lstm is not None:
             h = x.transpose(1, 2)
             if lengths is not None:
@@ -132,9 +157,9 @@ class PhonemeNet(nn.Module):
 class F0Net(nn.Module):
     """Aligned features -> (log-F0, voicing logit, energy) per frame. Accelerator."""
 
-    def __init__(self, in_dim=192, ch=128, blocks=4, block='rep'):
+    def __init__(self, in_dim=192, ch=128, blocks=4, block='rep', style_ch=0):
         super().__init__()
-        self.inp = nn.Conv1d(in_dim, ch, 1)
+        self.inp = nn.Conv1d(in_dim + style_ch, ch, 1)
         self.blocks = nn.Sequential(*[make_block(ch, block) for _ in range(blocks)])
         self.out = nn.Conv1d(ch, F0_OUT, 1)
 

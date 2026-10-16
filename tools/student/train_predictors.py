@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 
 from tools.student.data import Stats, batches, collate, load_split
-from tools.student.model import F0Net, PhonemeNet
+from tools.student.model import STYLE_CH, F0Net, PhonemeNet, StyleProj, style_channels
 
 
 def regulate(feats, frames, frame_len):
@@ -39,11 +39,15 @@ def masks(b, device):
     return tm, fm
 
 
-def step(phon, f0net, b, device):
+def step(phon, f0net, b, device, sproj=None):
     b = {k: v.to(device) for k, v in b.items()}
     tm, fm = masks(b, device)
-    feats, log_dur = phon(b['tokens'], b['tok_len'])
-    out = f0net(regulate(feats, b['frames'], b['frame_len']))
+    s_phon, s_frame = sproj(b['style']) if sproj is not None else (None, None)
+    feats, log_dur = phon(b['tokens'], b['tok_len'], s_phon)
+    aligned = regulate(feats, b['frames'], b['frame_len'])
+    if s_frame is not None:
+        aligned = torch.cat([aligned, style_channels(s_frame, aligned.shape[-1])], 1)
+    out = f0net(aligned)
     lf0, vlogit, en = out[:, 0], out[:, 1], out[:, 2]
     vm = b['voiced'] * fm
     losses = {
@@ -63,12 +67,12 @@ def step(phon, f0net, b, device):
     return losses, metrics
 
 
-def evaluate(phon, f0net, items, stats, device, batch_frames):
+def evaluate(phon, f0net, items, stats, device, batch_frames, sproj=None):
     phon.eval(); f0net.eval()
     agg, n = {}, 0
     with torch.no_grad():
         for idx in batches(items, batch_frames, False, np.random.default_rng(0)):
-            losses, m = step(phon, f0net, collate([items[i] for i in idx], stats), device)
+            losses, m = step(phon, f0net, collate([items[i] for i in idx], stats), device, sproj)
             w = len(idx)
             for k, v in {**{f'loss_{k}': v.item() for k, v in losses.items()}, **m}.items():
                 agg[k] = agg.get(k, 0) + v * w
@@ -89,6 +93,8 @@ def main():
     ap.add_argument('--batch-frames', type=int, default=24000)
     ap.add_argument('--lr', type=float, default=1e-3)
     ap.add_argument('--device', default='cuda')
+    ap.add_argument('--style', action='store_true', help='condition on the teacher style vectors (docs/SPEC.md, Style presets)')
+    ap.add_argument('--keep', action='append', default=[], help='extra keep lists (e.g. the style slice)')
     args = ap.parse_args()
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
@@ -96,7 +102,10 @@ def main():
     render, keep = work / 'render', work / 'render' / 'keep.txt'
 
     t0 = time.time()
-    train = load_split(render, [work / 'manifests' / f'{m}.jsonl' for m in args.train.split(',')], keep, args.sr, args.hop)
+    keeps = [keep] + [Path(k) for k in args.keep]
+    kept = Path(out / 'keep_all.txt')
+    kept.write_text(''.join(open(k).read() for k in keeps if Path(k).exists()))
+    train = load_split(render, [work / 'manifests' / f'{m}.jsonl' for m in args.train.split(',')], kept, args.sr, args.hop)
     val = load_split(render, [work / 'manifests' / 'eval.jsonl'], keep, args.sr, args.hop)
     train_utts = {it.utt for it in train}
     val = [it for it in val if it.utt not in train_utts]
@@ -105,8 +114,10 @@ def main():
           f'{sum(int(it.frames.sum()) for it in train) * args.hop / args.sr / 3600:.1f} h; loaded in {time.time() - t0:.0f} s', flush=True)
 
     device = torch.device(args.device)
-    phon, f0net = PhonemeNet().to(device), F0Net(block=args.block).to(device)
-    params = list(phon.parameters()) + list(f0net.parameters())
+    phon = PhonemeNet().to(device)
+    f0net = F0Net(block=args.block, style_ch=STYLE_CH if args.style else 0).to(device)
+    sproj = StyleProj().to(device) if args.style else None
+    params = list(phon.parameters()) + list(f0net.parameters()) + (list(sproj.parameters()) if sproj else [])
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=1e-4)
     rng = np.random.default_rng(0)
     n_batches = len(batches(train, args.batch_frames, False, rng))
@@ -119,7 +130,7 @@ def main():
         te = time.time()
         tot = {}
         for idx in batches(train, args.batch_frames, True, rng):
-            losses, _ = step(phon, f0net, collate([train[i] for i in idx], stats), device)
+            losses, _ = step(phon, f0net, collate([train[i] for i in idx], stats), device, sproj)
             loss = losses['dur'] + losses['f0'] + losses['voicing'] + losses['energy']
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -127,14 +138,15 @@ def main():
             opt.step(); sched.step()
             for k, v in losses.items():
                 tot[k] = tot.get(k, 0) + v.item() / n_batches
-        v = evaluate(phon, f0net, val, stats, device, args.batch_frames)
+        v = evaluate(phon, f0net, val, stats, device, args.batch_frames, sproj)
         score = v['loss_dur'] + v['loss_f0'] + v['loss_voicing'] + v['loss_energy']
         rec = {'epoch': epoch, 'sec': round(time.time() - te, 1), 'train': {k: round(x, 4) for k, x in tot.items()},
                'val': {k: round(x, 4) for k, x in v.items()}}
         log.write(json.dumps(rec) + '\n'); log.flush()
         print(f"epoch {epoch}: train {rec['train']} | val dur {v['dur_mae_log']:.3f} f0 {v['f0_rmse_cents']:.0f}c "
               f"voicing {v['voicing_acc']:.3f} energy {v['energy_mae']:.3f} ({rec['sec']} s)", flush=True)
-        state = {'phoneme': phon.state_dict(), 'f0': f0net.state_dict(), 'config': cfg, 'epoch': epoch, 'val': v}
+        state = {'phoneme': phon.state_dict(), 'f0': f0net.state_dict(), 'config': cfg, 'epoch': epoch, 'val': v,
+                 'style_proj': sproj.state_dict() if sproj else None}
         torch.save(state, out / 'latest.pt')
         if score < best:
             best = score

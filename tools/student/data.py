@@ -29,6 +29,7 @@ class Item:
     log_f0: np.ndarray        # [T] (0 where unvoiced)
     voiced: np.ndarray        # [T] 0/1
     energy: np.ndarray        # [T]
+    style: np.ndarray         # [256] the style the teacher rendered with (acoustic + prosodic)
 
 
 def student_frames(dur: np.ndarray, sr: int, hop: int) -> np.ndarray:
@@ -52,7 +53,8 @@ def load_item(path: Path, sr: int, hop: int) -> Optional[Item]:
     log_f0 = np.where(voiced > 0, np.log(np.maximum(f0s, VOICED_HZ)), 0.0).astype(np.float32)
     m = re.search(r'_a(\d{3})$', path.stem)
     alpha = int(m.group(1)) / 100 if m else 1.0
-    return Item(path.stem, alpha, tokens, dur.astype(np.float32), frames, log_f0, voiced, ens.astype(np.float32))
+    style = np.concatenate([z['style_ref'], z['style_s']]).astype(np.float32) if 'style_s' in z else np.zeros(256, np.float32)
+    return Item(path.stem, alpha, tokens, dur.astype(np.float32), frames, log_f0, voiced, ens.astype(np.float32), style)
 
 
 def manifest_utts(manifests: List[Path]) -> List[str]:
@@ -94,7 +96,8 @@ def collate(items: List[Item], stats: Stats):
     b = {'tokens': torch.zeros(n, L, dtype=torch.long), 'tok_len': torch.zeros(n, dtype=torch.long),
          'log_dur': torch.zeros(n, L), 'frames': torch.zeros(n, L, dtype=torch.long),
          'log_f0': torch.zeros(n, T), 'voiced': torch.zeros(n, T), 'energy': torch.zeros(n, T),
-         'frame_len': torch.zeros(n, dtype=torch.long)}
+         'frame_len': torch.zeros(n, dtype=torch.long),
+         'style': torch.from_numpy(np.stack([it.style for it in items]))}
     for i, it in enumerate(items):
         l, t = len(it.tokens), int(it.frames.sum())
         b['tokens'][i, :l] = torch.from_numpy(it.tokens)
