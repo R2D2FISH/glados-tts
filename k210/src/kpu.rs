@@ -44,35 +44,99 @@ pub fn bus_addr<T>(p: *const T) -> u32 {
 #[derive(Debug)]
 pub struct Timeout;
 
-/// Run one layer: `words` from the compiler with blob-relative addresses, `blob` = KPU bus address of
-/// the layer's blob (256-aligned). Polls calc_done; returns the cycles it took.
-pub fn run_layer(words: &[u64; 12], blob: u32, timeout_us: u64) -> Result<u64, Timeout> {
+/// Layer FIFO burst: the SDK never queues more than 12 layers at once.
+pub const BURST: usize = 12;
+
+/// `words` with its blob-relative addresses made absolute; int_en only if `last` (the KPU raises
+/// calc_done when that layer finishes), result kept in AI SRAM (send_data_out = 0).
+fn patch(words: &[u64; 12], blob: u32, last: bool) -> [u64; 12] {
     let mut w = *words;
     let hi = |v: u64| ((((v >> 32) as u32).wrapping_add(blob)) as u64) << 32 | (v & 0xffff_ffff);
     w[4] = hi(w[4]); // bwsx_base_addr
     w[5] = hi(w[5]); // para_start_addr
     w[7] = hi(w[7]); // active_addr
-    w[0] |= 1; // int_en
-    w[11] &= !1; // send_data_out = 0: the result stays in AI SRAM
+    w[0] = (w[0] & !1) | last as u64;
+    w[11] &= !1;
+    w
+}
+
+/// Run one layer: `words` from the compiler with blob-relative addresses, `blob` = KPU bus address of
+/// the layer's blob (256-aligned). Polls calc_done; returns the cycles it took.
+pub fn run_layer(words: &[u64; 12], blob: u32, timeout_us: u64) -> Result<u64, Timeout> {
+    run_chain(core::slice::from_ref(words), blob, timeout_us)
+}
+
+/// Run a chain of layers that pass their maps through AI SRAM (dst of one = src of the next), all
+/// sharing one blob, one layer at a time: calc_done latches after EVERY layer whatever int_en says
+/// (checked on the board), so it cannot mark the end of a queued burst. The result stays in AI SRAM;
+/// for a burst use run_chain_dma.
+pub fn run_chain(layers: &[[u64; 12]], blob: u32, timeout_us: u64) -> Result<u64, Timeout> {
     let c0 = crate::cycles();
     let limit = timeout_us * (crate::sysctl::cpu_hz() as u64 / 1_000_000);
-    unsafe {
-        write_volatile(reg(0x20), 7);
-        write_volatile(reg(0x18), 0b110); // calc_done unmasked
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        for v in w {
-            write_volatile(reg(0x00), v);
-        }
-        // interrupt_status: calc_done latched under the mask, as nncase's IRQ path uses it
-        while read_volatile(reg(0x08)) & 1 == 0 {
-            if crate::cycles() - c0 > limit {
-                write_volatile(reg(0x18), 7);
-                return Err(Timeout);
+    for l in layers {
+        unsafe {
+            write_volatile(reg(0x20), 7);
+            write_volatile(reg(0x18), 0b110); // calc_done unmasked
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            for v in patch(l, blob, true) {
+                write_volatile(reg(0x00), v);
             }
+            // interrupt_status: calc_done latched under the mask, as nncase's IRQ path uses it
+            while read_volatile(reg(0x08)) & 1 == 0 {
+                if crate::cycles() - c0 > limit {
+                    write_volatile(reg(0x18), 7);
+                    return Err(Timeout);
+                }
+            }
+            write_volatile(reg(0x20), 7);
+            write_volatile(reg(0x18), 7);
         }
+    }
+    Ok(crate::cycles() - c0)
+}
+
+/// Run a chain whose last layer streams its output map to `out` by DMA channel `ch` (SDK burst mode):
+/// the DMA's end is the chain's end. `out_bytes` = C*H*W of the last map (the stream is compact,
+/// channel-major); `out` must be 8-aligned with room for `out_bytes` rounded up to 8, accessed by the
+/// CPU only uncached. Bursts of BURST layers, the next pushed once the FIFO reports almost empty.
+pub fn run_chain_dma(layers: &[[u64; 12]], blob: u32, ch: u8, out: *mut u8, out_bytes: usize, timeout_us: u64) -> Result<u64, Timeout> {
+    use crate::dmac;
+    let c0 = crate::cycles();
+    let limit = timeout_us * (crate::sysctl::cpu_hz() as u64 / 1_000_000);
+    let expired = || crate::cycles() - c0 > limit;
+    unsafe {
         write_volatile(reg(0x20), 7);
         write_volatile(reg(0x18), 7);
     }
+    dmac::start(ch, dmac::Dir::PeriphToMem(dmac::Request::AiRx), KPU + 0x30, dmac::uncached(out) as usize, false, true,
+                dmac::Width::B64, dmac::Burst::M8, out_bytes.div_ceil(8));
+    let n = layers.len();
+    for (b, burst) in layers.chunks(BURST).enumerate() {
+        if b > 0 {
+            // layer_cfg_almost_empty (raw: it is masked)
+            while unsafe { read_volatile(reg(0x10)) } & 2 == 0 {
+                if expired() {
+                    return Err(Timeout);
+                }
+            }
+            unsafe { write_volatile(reg(0x20), 2) };
+        }
+        for (i, l) in burst.iter().enumerate() {
+            let last = b * BURST + i + 1 == n;
+            let mut w = patch(l, blob, false);
+            w[11] |= last as u64; // send_data_out
+            for v in w {
+                unsafe { write_volatile(reg(0x00), v) };
+            }
+        }
+    }
+    while dmac::busy(ch) {
+        if expired() {
+            return Err(Timeout);
+        }
+    }
+    dmac::wait(ch);
+    unsafe { write_volatile(reg(0x20), 7) };
     Ok(crate::cycles() - c0)
 }
 

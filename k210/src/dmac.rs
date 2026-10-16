@@ -18,6 +18,7 @@ pub enum Request {
     Ssi1Rx = 2,
     Ssi1Tx = 3,
     ShaRx = 21,
+    AiRx = 22,
     I2s0Tx = 25,
     I2s0Rx = 26,
     I2s1Tx = 27,

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["k210-pac", "k210-rt", "k210", "k210-link", "dock", "hello", "boot2", "sdtest", "fsd", "lcdtest", "audiotest", "irqtest", "kputest"]
+members = ["k210-pac", "k210-rt", "k210", "k210-link", "dock", "hello", "boot2", "sdtest", "fsd", "lcdtest", "audiotest", "irqtest", "kputest", "kpunet"]
 
 [profile.release]
 opt-level = "s"
