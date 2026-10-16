@@ -66,7 +66,7 @@ render duration shaping: Hawaiian words x1.15, word before x0.9, gap after x0.6,
     **Duration overfits hard after epoch 6**: train dur fell 0.12 -> 0.057 while val rose 0.125 -> 0.244.
     F0 flat ~200-210c. (`--keep` adds to `render/keep.txt` internally; the presets' utts only appear in
     `render_presets/keep.txt`.)
-  - Samples of epoch 6 (user listening, verdict pending): `student/stage1_presets/samples/`, 15 eval lines,
+  - Samples of epoch 6 (user verdict: "they sound great!"): `student/stage1_presets/samples/`, 15 eval lines,
     3 per preset, `<preset>_<utt>_teacher.wav` (target) vs `_student.wav` (student prosody, teacher
     decoder), `index.tsv` has the text. Made by `python -m tools.student.preview <ckpt> --per-preset 3`
     (new: free-running student durations -> F0Net -> smooth_f0 -> teacher `override`). Ask the user
@@ -113,3 +113,25 @@ That's later; the TTS student comes first.
   then.
 - Pending ideas: more filter shards (CPU-bound), simple-category speaker check on short clips, deep-
   phonemizer 1-3M Pi version, P1 coverage is via the announcer preset (cluster 2 is the Portal 1 cluster).
+
+## Update 2026-10-15 late evening
+- **Stage 1 regularized** (`student/stage1_presets_reg`, `--dropout 0.2 --wd 1e-2 --epochs 12`): best = last
+  epoch, val dur **0.118**, F0 205c, voicing 97.5%; no overfit (still improving). User: "improved in its
+  expressiveness slightly, but you can definitely tell it's a smaller model" (note: preview = student prosody
+  only, teacher decoder). User's idea: style capacity is the bottleneck -> FiLM.
+- **FiLM** (`--film`): per-block gamma/beta from the style, before each activation in F0Net's RepDW blocks and
+  PhonemeNet's duration branch; zero-init. `F0Net.fold_film` bakes one preset into the deployed convs
+  (exact, 1e-5): one kmodel per preset, no runtime cost. Run: `student/stage1_presets_film` (same settings
+  + `--film`), samples in its `samples/`.
+- **K210 = Maix Dock (M1/M1W).** Old flash: user's childhood rasterizer (OK to erase). Board bring-up via
+  `tools/k210/k210d.py`: holds the serial port (reopen = reset, the Dock wires RTS/DTR to RESET/IO16),
+  ISP-loads an image into SRAM (no flash write) and serves raw-REPL exec over `~/.cache/k210d.sock`
+  (`python -m tools.k210.client exec file.py`). Boot ROM ISP is 115200 only (~10 KiB/s: 2 MB MaixPy = 196 s).
+  MaixPy v0.6.3 (`~/hdd/machine-learning/tts/k210/dl/`) as a throwaway RAM-loaded bench:
+  LCD ok, camera OV2640 ok (~23 fps), mic ok (WS 30, BCK 32, DATA 20, left channel; needs >= 32-bit slots,
+  MSM261 wants a >= 1 MHz bit clock), speaker amp out on I2S 33/34/35 (no speaker connected yet),
+  **SD: ENODEV** (open), WiFi ESP8285 (6/7/8): **antenna not fitted, do not transmit**.
+- **MaixPy only runs kmodel V3/V4** (nncase 0.2); our compile uses nncase 1.9 (V5).
+- **User: on-device code must be bare-metal Rust (C acceptable), no MicroPython.** MaixPy is bench only.
+- Faster link plan: a tiny Rust stage-2 loader (ROM-loaded at 115200 in < 1 s, then switches the UART to
+  ~2 Mbaud, receives the image, jumps): first bare-metal Rust program.
