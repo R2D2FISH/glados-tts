@@ -52,6 +52,30 @@ Goal: keep K210 int8 quantization from degrading audio. Principle: the accelerat
 6. **Fallback (not built yet).** If int8 still sounds rough after QAT, switch to a source-filter split: the CPU generates a float excitation (F0-driven harmonic oscillator bank + noise) and the network predicts only harmonic amplitudes and noise-band levels. A middle option is feeding an F0-driven harmonic source into the existing decoder (also under "Where reshaping is likely"). The module boundaries above make this swap local: the smoothed float F0 is already on the CPU, and the predictors don't change.
 7. **Evaluation.** Report every metric for three variants: fp32; int8 accelerator + float CPU stages; fully int8. That shows how much each CPU stage recovers.
 
+## Style presets (delivery control)
+
+The teacher's style vector (128 acoustic + 128 prosodic) carries the delivery. The student takes it as an input,
+so delivery can be chosen at runtime, and the teacher's per-utterance randomness becomes learnable (stage 1
+showed a deterministic student without it sits at the teacher's own render-to-render floor).
+
+- **Clusters.** k-means (k=6) on the prosodic half of the 962 real lines' style vectors
+  (`~/hdd/machine-learning/tts/style_clusters/`): 0 chatty sarcasm, 1 flat deadpan, 2 announcer (the Portal 1
+  cluster), 3 quick blurt (mostly co-op credits), 4 needling taunt, 5 rant / menace (boss fight). Weak
+  separation (silhouette ~0.10): presets are regions of a continuum, and blends are valid.
+- **Injection.** Additive: a CPU projection of the style vector is added to PhonemeNet features and fed to
+  F0Net/DecoderNet as extra constant input channels of their first 1x1 conv, so on the K210 a preset is a
+  runtime input (no recompile). If additive conditioning is not enough, FiLM scales/shifts per block, folded
+  into the conv weights for a chosen preset at export (one kmodel per baked preset).
+- **Choosing a preset.** The text's author tags it: an agent or chat LLM attaches a preset to each message;
+  navigation maps events to presets (route start and instructions: announcer/deadpan; missed turn, U-turn,
+  reroute: taunt, rant on repeats; arrival: sarcastic praise). Untagged text: a small local LLM as a
+  single-token classifier (options A-E, logits restricted to A-E, fallback deadpan), with cheap rules first
+  ("The Enrichment Center" -> announcer; a leading "Blue,"/"Orange," -> taunt). Text alone predicts the
+  cluster about 45% of the time (bag of words; chance 17-20%), so tags beat inference.
+- **Data.** A style slice of the corpus re-renders ~9k lines with cluster centres as the reference style
+  (nav asides by situation, the rest uniform), stored with `style_cluster`; every clip stores the style
+  vectors it was rendered with.
+
 ## Pipeline and modules
 
 The student keeps StyleTTS's explicit duration and F0/energy interfaces but replaces every frame-rate recurrent and attention block with convs.
@@ -87,7 +111,7 @@ The student is only as accurate as the filtered teacher output, so data generati
 
 - **Text:** phonetically diverse English well beyond the original game lines, plus GLaDOS-style lines. Normalize numbers, abbreviations and symbols before phonemizing.
 - **Phonemes:** StyleTTS2 phonemizes with espeak-ng; use exactly that phonemizer, language setting and phoneme set. Every student front end (espeak-ng on the Pi, the lexicon on the K210) must reproduce it.
-- **Teacher sampling:** the corpus run freezes the timbre half of the style (alpha 0, reference style from the real lines) and keeps the prosody half text-driven (beta 0.7), with fixed seeds.
+- **Teacher sampling:** the corpus run freezes the timbre half of the style (alpha 0, reference style from the real lines) and keeps the prosody half text-driven (beta 0.7). Diffusion noise is random per utterance, so the stored style vectors are what make the targets learnable (see Style presets); `render --fixed-noise SEED` gives a fully deterministic teacher instead.
 - **Store per utterance:** phoneme IDs, teacher durations, frame-level F0 and energy (resampled to the student frame rate at load time), waveform at the teacher's 24 kHz (resampled per target at load time), and the style vectors used. Teacher decoder features are optional and large; store them for a subset only if feature distillation is used.
 - **Size:** start with tens of hours and grow if the student underfits prosody. Generation speed, not student training, is the bottleneck.
 - **Filtering:** run Whisper on every sample and drop high character-error-rate outputs. Also drop duration outliers and F0 tracks with implausible voicing.
