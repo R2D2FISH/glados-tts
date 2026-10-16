@@ -30,6 +30,8 @@ N_FFT, N_BINS = 512, 257
 F0_OUT = 3            # log-F0, voicing logit, energy
 STYLE_DIM = 256       # teacher style: 128 acoustic + 128 prosodic
 STYLE_CH = 16         # constant style channels fed to the frame-rate networks
+POS_CH = 4            # frame position channels (position_channels)
+SPACE_TOKEN = 16      # ' ' in StyleTTS2's symbol table; 1..15 are punctuation (phrase breaks)
 
 
 # ---------------------------------------------------------------------------
@@ -161,6 +163,31 @@ class StyleProj(nn.Module):
         return self.to_phon(h), self.to_frame(h)    # [N, phon_dim], [N, frame_ch]
 
 
+def position_channels(tokens, frames, T):
+    """Where each frame sits: [N, L] tokens + [N, L] frame counts -> [N, POS_CH, T]:
+    position in its phoneme (0..1), log phoneme length / 3, position in its word and in its phrase (0..1).
+    Words split on spaces and punctuation, phrases on punctuation. Computed on the CPU at runtime
+    (from the predicted durations) and fed to F0Net as extra input channels."""
+    out = torch.zeros(tokens.shape[0], POS_CH, T, device=frames.device)
+    for i in range(tokens.shape[0]):
+        f, tok = frames[i], tokens[i]
+        n = int(f.sum())
+        if n == 0:
+            continue
+        ph = torch.repeat_interleave(torch.arange(len(f), device=f.device), f)
+        t = torch.arange(n, device=f.device, dtype=torch.float32)
+        start = (torch.cumsum(f, 0) - f).float()
+        out[i, 0, :n] = ((t - start[ph] + 0.5) / f[ph].float()).clamp(0, 1)
+        out[i, 1, :n] = torch.log(f[ph].float()) / 3
+        for c, sep in ((2, (tok >= 1) & (tok <= SPACE_TOKEN)), (3, (tok >= 1) & (tok < SPACE_TOKEN))):
+            seg = torch.cumsum(sep.long(), 0) - sep.long()           # segment id; a separator closes its segment
+            seg_f = seg[ph]                                          # per frame
+            first = torch.zeros(int(seg.max()) + 1, device=f.device).scatter_reduce(0, seg_f, t, 'amin', include_self=False)
+            last = torch.zeros(int(seg.max()) + 1, device=f.device).scatter_reduce(0, seg_f, t, 'amax', include_self=False)
+            out[i, c, :n] = ((t - first[seg_f] + 0.5) / (last[seg_f] - first[seg_f] + 1)).clamp(0, 1)
+    return out
+
+
 def style_channels(frame_style, T):
     """[N, C] -> [N, C, T]: the constant input channels the accelerator sees."""
     return frame_style[:, :, None].expand(-1, -1, T)
@@ -208,10 +235,10 @@ class PhonemeNet(nn.Module):
 class F0Net(nn.Module):
     """Aligned features -> (log-F0, voicing logit, energy) per frame. Accelerator."""
 
-    def __init__(self, in_dim=192, ch=128, blocks=4, block='rep', style_ch=0, dropout=0.0):
+    def __init__(self, in_dim=192, ch=128, blocks=4, block='rep', style_ch=0, dropout=0.0, pos_ch=0):
         super().__init__()
         self.p = dropout
-        self.inp = nn.Conv1d(in_dim + style_ch, ch, 1)
+        self.inp = nn.Conv1d(in_dim + style_ch + pos_ch, ch, 1)
         self.blocks = nn.Sequential(*[make_block(ch, block) for _ in range(blocks)])
         self.out = nn.Conv1d(ch, F0_OUT, 1)
 

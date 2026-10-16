@@ -16,7 +16,7 @@ import torch
 
 from tools.student.data import TEACHER_F0_HOP, TEACHER_SR, student_frames, use_preset_centroids
 from tools.student import data as sdata
-from tools.student.model import STYLE_CH, F0Net, PhonemeNet, StyleProj, smooth_f0, style_channels
+from tools.student.model import POS_CH, STYLE_CH, position_channels, F0Net, PhonemeNet, StyleProj, smooth_f0, style_channels
 
 PRESETS = {0: 'sarcasm', 2: 'announcer', 1: 'deadpan', 4: 'taunt', 5: 'rant'}   # cluster -> name
 
@@ -31,6 +31,8 @@ def student_prosody(phon, f0net, sproj, tokens, style, stats, sr, hop, device):
     frames = torch.as_tensor(student_frames(dur, sr, hop), device=device)
     aligned = torch.repeat_interleave(feats[0], frames, dim=-1)[None]
     aligned = torch.cat([aligned, style_channels(s_frame, aligned.shape[-1])], 1)
+    if f0net.inp.in_channels == aligned.shape[1] + POS_CH:
+        aligned = torch.cat([aligned, position_channels(tok, frames[None], aligned.shape[-1])], 1)
     out = smooth_f0(f0net(aligned, films.get('f0')))[0].cpu().numpy()
     # student frames -> teacher F0 frames (two per duration frame)
     T = 2 * int(dur.sum())
@@ -58,7 +60,8 @@ def main():
     use_preset_centroids(cfg['preset_centroids'])
     cents = sdata.CENTROIDS
     device = torch.device(args.device)
-    phon, f0net = PhonemeNet(noise_dim=cfg.get('noise', 0)).to(device), F0Net(block=cfg['block'], style_ch=STYLE_CH).to(device)
+    phon = PhonemeNet(noise_dim=cfg.get('noise', 0)).to(device)
+    f0net = F0Net(block=cfg['block'], style_ch=STYLE_CH, pos_ch=POS_CH if cfg.get('pos') else 0).to(device)
     film = dict(film_f0=(len(f0net.blocks), f0net.inp.out_channels), film_dur=(len(phon.dur), phon.dur_in.out_channels)) if cfg.get('film') else {}
     sproj = StyleProj(**film).to(device)
     phon.load_state_dict(ck['phoneme']); f0net.load_state_dict(ck['f0']); sproj.load_state_dict(ck['style_proj'])

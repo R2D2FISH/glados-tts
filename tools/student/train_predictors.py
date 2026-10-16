@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 
 from tools.student.data import Stats, batches, collate, load_split, use_preset_centroids
-from tools.student.model import STYLE_CH, F0Net, PhonemeNet, StyleProj, style_channels
+from tools.student.model import POS_CH, STYLE_CH, F0Net, PhonemeNet, StyleProj, position_channels, style_channels
 
 
 def regulate(feats, frames, frame_len):
@@ -39,6 +39,20 @@ def masks(b, device):
     return tm, fm
 
 
+SHAPE_LAGS = (1, 3, 9)
+
+
+def shape_loss(lf0, target, vm):
+    """L1 on log-F0 differences at several lags (frames voiced at both ends): rewards wavers where
+    the teacher has them and penalises both flat lines and misplaced wiggles."""
+    loss = 0
+    for k in SHAPE_LAGS:
+        m = vm[:, k:] * vm[:, :-k]
+        d = (lf0[:, k:] - lf0[:, :-k]) - (target[:, k:] - target[:, :-k])
+        loss = loss + (d.abs() * m).sum() / m.sum().clamp(min=1)
+    return loss / len(SHAPE_LAGS)
+
+
 def step(phon, f0net, b, device, sproj=None, noise=None):
     b = {k: v.to(device) for k, v in b.items()}
     tm, fm = masks(b, device)
@@ -48,6 +62,8 @@ def step(phon, f0net, b, device, sproj=None, noise=None):
     aligned = regulate(feats, b['frames'], b['frame_len'])
     if s_frame is not None:
         aligned = torch.cat([aligned, style_channels(s_frame, aligned.shape[-1])], 1)
+    if f0net.inp.in_channels == aligned.shape[1] + POS_CH:
+        aligned = torch.cat([aligned, position_channels(b['tokens'], b['frames'], aligned.shape[-1])], 1)
     out = f0net(aligned, films.get('f0'))
     lf0, vlogit, en = out[:, 0], out[:, 1], out[:, 2]
     vm = b['voiced'] * fm
@@ -56,6 +72,7 @@ def step(phon, f0net, b, device, sproj=None, noise=None):
         'f0': ((lf0 - b['log_f0']).abs() * vm).sum() / vm.sum().clamp(min=1),
         'voicing': (F.binary_cross_entropy_with_logits(vlogit, b['voiced'], reduction='none') * fm).sum() / fm.sum(),
         'energy': ((en - b['energy']).abs() * fm).sum() / fm.sum(),
+        'shape': shape_loss(lf0, b['log_f0'], vm),
     }
     metrics = {
         'dur_mae_log': losses['dur'].item(),
@@ -124,6 +141,8 @@ def main():
     ap.add_argument('--fm', type=float, default=2.0, help='feature-matching weight (with --adv)')
     ap.add_argument('--rec', type=float, default=1.0, help='weight of the L1 dur/F0/energy losses')
     ap.add_argument('--init', help='warm-start checkpoint (missing keys, e.g. the noise layer, stay fresh)')
+    ap.add_argument('--pos', action='store_true', help='frame position channels into F0Net (phoneme/word/phrase position)')
+    ap.add_argument('--shape', type=float, default=0.0, help='weight of the multi-lag log-F0 difference loss')
     ap.add_argument('--wd', type=float, default=1e-4, help='AdamW weight decay')
     ap.add_argument('--preset-centroids', help='clustering.npz: condition on the preset centre, not the clip style')
     args = ap.parse_args()
@@ -148,11 +167,14 @@ def main():
 
     device = torch.device(args.device)
     phon = PhonemeNet(dropout=args.dropout, noise_dim=args.noise).to(device)
-    f0net = F0Net(block=args.block, style_ch=STYLE_CH if args.style else 0, dropout=args.dropout).to(device)
+    f0net = F0Net(block=args.block, style_ch=STYLE_CH if args.style else 0, dropout=args.dropout, pos_ch=POS_CH if args.pos else 0).to(device)
     film = dict(film_f0=(len(f0net.blocks), f0net.inp.out_channels), film_dur=(len(phon.dur), phon.dur_in.out_channels)) if args.film else {}
     sproj = StyleProj(**film).to(device) if args.style else None
     if args.init:
         ck = torch.load(Path(args.init).expanduser(), map_location=device, weights_only=False)
+        w = ck['f0']['inp.weight']
+        if w.shape[1] < f0net.inp.in_channels:     # new input channels (e.g. --pos) start at zero weight
+            ck['f0']['inp.weight'] = torch.cat([w, w.new_zeros(w.shape[0], f0net.inp.in_channels - w.shape[1], w.shape[2])], 1)
         print('init', args.init, phon.load_state_dict(ck['phoneme'], strict=False), f0net.load_state_dict(ck['f0']),
               sproj.load_state_dict(ck['style_proj']) if sproj else '', flush=True)
     params = list(phon.parameters()) + list(f0net.parameters()) + (list(sproj.parameters()) if sproj else [])
@@ -176,7 +198,7 @@ def main():
         tot = {}
         for idx in batches(train, args.batch_frames, True, rng):
             losses, _, aux = step(phon, f0net, collate([train[i] for i in idx], stats), device, sproj)
-            loss = args.rec * (losses['dur'] + losses['f0'] + losses['energy']) + losses['voicing']
+            loss = args.rec * (losses['dur'] + losses['f0'] + losses['energy']) + losses['voicing'] + args.shape * losses['shape']
             if args.adv:
                 b, fm_, tm = aux['b'], aux['fm'], aux['tm']
                 cond_f, cond_d = aux['aligned'].detach(), aux['feats'].detach()
@@ -200,7 +222,7 @@ def main():
             for k, v in losses.items():
                 tot[k] = tot.get(k, 0) + v.item() / n_batches
         v = evaluate(phon, f0net, val, stats, device, args.batch_frames, sproj)
-        score = v['loss_dur'] + v['loss_f0'] + v['loss_voicing'] + v['loss_energy']
+        score = v['loss_dur'] + v['loss_f0'] + v['loss_voicing'] + v['loss_energy'] + v['loss_shape']
         rec = {'epoch': epoch, 'sec': round(time.time() - te, 1), 'train': {k: round(x, 4) for k, x in tot.items()},
                'val': {k: round(x, 4) for k, x in v.items()}}
         log.write(json.dumps(rec) + '\n'); log.flush()

@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 
 from tools.student.data import Stats, load_split, use_preset_centroids
-from tools.student.model import STYLE_CH, F0Net, PhonemeNet, StyleProj
+from tools.student.model import POS_CH, STYLE_CH, F0Net, PhonemeNet, StyleProj
 from tools.student.train_predictors import evaluate
 
 
@@ -19,7 +19,7 @@ def main():
     val = load_split(work / 'render', [work / 'manifests' / f"{cfg['val']}.jsonl"], kept, cfg['sr'], cfg['hop'])
     stats = Stats.__new__(Stats); stats.e_mean, stats.e_std = cfg['stats']['e_mean'], cfg['stats']['e_std']
     phon = PhonemeNet(noise_dim=cfg.get('noise', 0)).cuda()
-    f0net = F0Net(block=cfg['block'], style_ch=STYLE_CH if cfg['style'] else 0).cuda()
+    f0net = F0Net(block=cfg['block'], style_ch=STYLE_CH if cfg['style'] else 0, pos_ch=POS_CH if cfg.get('pos') else 0).cuda()
     film = dict(film_f0=(len(f0net.blocks), f0net.inp.out_channels), film_dur=(len(phon.dur), phon.dur_in.out_channels)) if cfg.get('film') else {}
     sproj = StyleProj(**film).cuda() if cfg['style'] else None
     phon.load_state_dict(ck['phoneme']); f0net.load_state_dict(ck['f0'])
