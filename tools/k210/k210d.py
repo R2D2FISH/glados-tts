@@ -146,8 +146,7 @@ class Board:
             raise RuntimeError('image CRC mismatch after load')
         print(f'boot2: {n} bytes at {baud} baud in {dt:.1f} s ({n / dt / 1024:.0f} KiB/s), CRC ok', flush=True)
         self.link(3, addr)
-        time.sleep(0.01)
-        self.s.baudrate = 115200
+        self.s.baudrate = 115200          # boot2 waits 50 ms before jumping, so nothing is lost
         self.s.dtr = False
 
     # --- console -------------------------------------------------------------------------------------
