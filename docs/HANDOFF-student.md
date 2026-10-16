@@ -103,11 +103,9 @@ card**; flash only firmware, and only a few exploratory flashes. Build a small f
   on firmware. Use kflash.py/kflash_gui only for the firmware flash.
 
 **User's fun idea:** the board "springs to life" when plugged into USB, ghost-in-the-machine: GLaDOS voice
-+ speech recognition + a tiny conversational model. Be honest about the limits: K210 = 8 MB SRAM (6 MB
-general + 2 MB KPU), 400 MHz dual RISC-V; a Claude-class model can't run on it. Options: keyword
-spotting / tiny ASR on the KPU (MaixPy has speech-recognition and KWS examples), canned or template GLaDOS
-lines plus our TTS student, and real Claude through a host relay over USB serial or WiFi (the ESP8285)
-when one is reachable. That's later; the TTS student comes first.
+(our TTS student on the KPU) + on-board speech recognition / keyword spotting, talking to Claude over
+**WiFi** through a compact interface (the board sends recognized text, gets a short reply back, speaks it).
+That's later; the TTS student comes first.
 
 ## Open items for the user
 - Push the branch. K210 is found (above); a Pi 5 would still help. Listen to the stage-1 samples.
