@@ -130,7 +130,7 @@ class StyleTTS2Teacher:
         return ' '.join(word_tokenize(ps))
 
     # --- synthesis
-    def synthesize(self, text, phonemes='', ref_s=None, features=False, token_scale=None):
+    def synthesize(self, text, phonemes='', ref_s=None, features=False, token_scale=None, override=None):
         """Audio at 24 kHz. features=True also returns a dict with the token ids, the
         predicted frames per token (`dur`, frames of 600 samples = 25 ms), and the
         predicted F0 and energy curves (`f0`, `energy`, one value per 300 samples, two
@@ -167,6 +167,9 @@ class StyleTTS2Teacher:
                 scale[1:1 + len(ts)] = ts[:len(scale) - 1]
                 dur = dur * scale
             dur = torch.round(dur).clamp(min=1).long()
+            if override is not None and override.get('dur') is not None:
+                # a student's durations (teacher frames per token), to hear its prosody in this voice
+                dur = torch.as_tensor(np.asarray(override['dur']), device=self.device).long().clamp(min=1)
             aln = torch.repeat_interleave(torch.eye(len(dur), device=self.device), dur, dim=1).unsqueeze(0)
 
             en = d.transpose(-1, -2) @ aln
@@ -175,6 +178,10 @@ class StyleTTS2Teacher:
                 en = torch.cat([en[:, :, :1], en[:, :, :-1]], 2)
                 asr = torch.cat([asr[:, :, :1], asr[:, :, :-1]], 2)
             f0, n = m.predictor.F0Ntrain(en, s)
+            if override is not None and override.get('f0') is not None:
+                L = f0.shape[-1]
+                f0 = torch.as_tensor(np.asarray(override['f0'], np.float32)[:L], device=self.device)[None]
+                n = torch.as_tensor(np.asarray(override['energy'], np.float32)[:L], device=self.device)[None]
             out = m.decoder(asr, f0, n, ref.squeeze().unsqueeze(0))
         audio = out.squeeze().float().cpu().numpy()[:-50]  # the model leaves a click in the last samples
         if not features:
