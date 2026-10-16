@@ -19,6 +19,7 @@ import json
 import sys
 from pathlib import Path
 
+import numpy as np
 import yaml
 
 from tools.corpus import build as build_mod
@@ -123,7 +124,8 @@ def cmd_render(args):
         lex = sorted(Path(args.work).glob('regions/*/hawaiian_lexicon.tsv'))
         n = render_styletts2(manifest, out, args.checkpoint, args.config, args.ref, repo=args.repo,
                              shard=args.shard, device=args.device, limit=args.limit, seed=args.seed,
-                             shape=shape, lexicons=lex, alpha=args.alpha, beta=args.beta, fixed_noise=args.fixed_noise)
+                             shape=shape, lexicons=lex, alpha=args.alpha, beta=args.beta, fixed_noise=args.fixed_noise,
+                             styles=np.load(args.styles)['centroids_full'] if args.styles else None)
     else:
         n = render(manifest, out, Path(args.model), Path(args.vocoder), Path(args.emb),
                    shard=args.shard, device=args.device, limit=args.limit)
@@ -194,6 +196,7 @@ def main(argv=None):
     p.add_argument('--alpha', type=float, default=0.0, help='styletts2: timbre mixing with the sampled style (0 = frozen to the reference)')
     p.add_argument('--beta', type=float, default=0.7, help='styletts2: prosody mixing with the sampled style')
     p.add_argument('--fixed-noise', type=int, help='styletts2: reset the diffusion noise to this seed for every utterance')
+    p.add_argument('--styles', help="styletts2: npz with 'centroids_full' [k, 256]; rows with a 'style' index use it")
     p.add_argument('--haw-scale', type=float, default=1.15, help='styletts2: Hawaiian word durations')
     p.add_argument('--prev-scale', type=float, default=0.9, help='styletts2: the word before a Hawaiian name')
     p.add_argument('--after-gap', type=float, default=0.6, help='styletts2: word boundary after one (smaller = shorter)')

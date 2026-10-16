@@ -34,9 +34,11 @@ if str(REPO) not in sys.path:
 def render_styletts2(manifest: Path, out: Path, checkpoint: str, config: str, ref: str,
                      repo: str = '../StyleTTS2', shard: str = '0/1', device: str = 'auto', limit: int = 0,
                      alpha: float = 0.3, beta: float = 0.7, seed: int = 0, shape=None,
-                     lexicons=(), fixed_noise=None) -> int:
+                     lexicons=(), fixed_noise=None, styles=None) -> int:
     """shape: tools.corpus.prosody.Shape for the duration shaping around Hawaiian
-    names (None: its defaults); lexicons: Hawaiian word lists for finding them."""
+    names (None: its defaults); lexicons: Hawaiian word lists for finding them;
+    styles: [k, 256] style vectors (cluster centres) for rows that name one with
+    an integer 'style' field; other rows use the reference style."""
     import torch
     from tools.corpus.frontend import Frontend
     from tools.corpus.prosody import Shape, hawaiian_spans, token_scale
@@ -76,7 +78,12 @@ def render_styletts2(manifest: Path, out: Path, checkpoint: str, config: str, re
                 # the same diffusion noise for every utterance: prosody stays text-driven
                 # (beta) but becomes a consistent, learnable function of the text
                 teacher.rng.manual_seed(int(fixed_noise))
-            audio, feat = teacher.synthesize(row['text'], row['phonemes'], features=True, token_scale=scale)
+            ref_s = None
+            if styles is not None and row.get('style') is not None:
+                ref_s = torch.as_tensor(styles[int(row['style'])], dtype=torch.float32, device=device)[None]
+            audio, feat = teacher.synthesize(row['text'], row['phonemes'], features=True, token_scale=scale, ref_s=ref_s)
+            if row.get('style') is not None:
+                feat['style_cluster'] = np.int16(row['style'])
             write_wav(out / 'wav' / f'{utt}.wav', teacher.sample_rate,
                       (np.clip(audio, -1, 1) * 32767).astype(np.int16))
             np.savez_compressed(out / 'feat' / f'{utt}.npz', **feat)
