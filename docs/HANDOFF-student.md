@@ -244,3 +244,9 @@ That's later; the TTS student comes first.
   730 frames); Pi-only 512+ later if its RTF allows. 512 is too tight on the K210 once PhonemeNet (~4 MB as
   f32, needs int8/fp16 on the CPU) shares the 6 MB SRAM. `~/hdd/.../student/switch_to_384x16.sh` stops the
   256x12 baseline at step 100k (resumable) and starts `stage2_384x16`; compare at matched steps.
+- Baseline 256x12 stopped at step 100k (resumable, `stage2/latest.pt`). **Running: `stage2_384x16`**, started
+  by `~/hdd/.../student/run_384x16.sh` (--expand from the baseline, GAN from step 1000): mel 1.77 at step 200
+  -> 1.55 by 1000. Note: pkill -f with a pattern in your own command line kills your own shell; launch and
+  stop runs through script files.
+- **ASR design draft: `docs/ASR-SPEC.md`** (QuartzNet-style CTC, 256 x 24 RepDW, 50 frames/s, (a? b?)
+  alternatives from the beam N-best, word-list biasing, KWS for wake). Open questions there for the user.
