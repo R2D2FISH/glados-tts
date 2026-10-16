@@ -6,3 +6,4 @@ description = "Thin drivers for the K210 (Maix Dock): clocks, FPIOA, UARTHS, GPI
 
 [dependencies]
 k210-pac = { path = "../k210-pac" }
+embedded-hal = "1"

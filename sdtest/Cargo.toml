@@ -1,0 +1,9 @@
+[package]
+name = "sdtest"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+k210 = { path = "../k210" }
+k210-rt = { path = "../k210-rt" }
+embedded-sdmmc = { version = "0.10", default-features = false }

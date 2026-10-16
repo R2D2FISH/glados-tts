@@ -10,6 +10,7 @@ audio, SD, and later a compact Claude client. No MicroPython.
 - `k210-link`: framed, CRC-checked host link (PING, BAUD, WRITE, READ, CRC, JUMP + custom commands).
 - `boot2`: 4 KB stage-2 loader at 0x805F0000: ROM-loaded at 115200, then 2 Mbaud (2 MB in 14 s).
 - `hello`: M1 smoke test.
+- `sdtest`: M3 SD card (SPI1 + embedded-sdmmc FAT32): ~1 MB/s read, ~0.2 MB/s write so far.
 
 Development never writes the SPI flash: images are ISP-loaded into SRAM by the host daemon in the
 glados-tts repo (`python -m tools.k210.k210d --boot2 target/boot2.bin --sram target/<name>.bin`).

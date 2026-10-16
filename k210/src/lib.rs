@@ -7,6 +7,7 @@ pub mod fpioa;
 mod fpioa_table;
 pub mod gpiohs;
 pub mod sysctl;
+pub mod spi;
 pub mod uarths;
 
 pub use fpioa_table::Function;
