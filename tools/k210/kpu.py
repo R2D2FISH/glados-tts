@@ -6,6 +6,7 @@ Address fields in encoded layers (BN table, activation table, weights) hold offs
 blob; the runtime adds the blob's KPU address (uncached alias, = cached address - 0x4000_0000).
 
     python -m tools.k210.kpu selftest OUT.bin     # random layers + golden outputs for the board test
+    python -m tools.k210.kpu chaintest OUT.bin    # a random F0Net-shaped chain, time-folded
 """
 import math
 import struct
@@ -127,6 +128,7 @@ class Layer:
     bn_shift: np.ndarray
     bn_add: np.ndarray
     act: List[Tuple[int, int, int, int]]   # 16 x (start_x, mul, shift, bias)
+    act_in_scale: float = 1.0   # BN output = float pre-activation * act_in_scale
     src: int = 0                # input map, in 64-byte lines
     dst: int = 0
     shr_x: int = 0
@@ -149,39 +151,37 @@ def _banker_shift(v: np.ndarray, shift: np.ndarray) -> np.ndarray:
     return out
 
 
-def simulate(L: Layer, x: np.ndarray) -> np.ndarray:
-    """u8 [C_in, H, W] -> u8 [C_out, H, W], following nncase's k210 kernels (no pooling)."""
+def _windows(xp: np.ndarray, k: int, H: int, W: int):
+    for ky in range(k):
+        for kx in range(k):
+            yield ky, kx, xp[:, ky:ky + H, kx:kx + W]
+
+
+def simulate(L: Layer, x: np.ndarray, bn_out: bool = False) -> np.ndarray:
+    """u8 [C_in, H, W] -> u8 [C_out, H, W], following nncase's k210 kernels (no pooling).
+    bn_out: return the int64 BN stage output (pre-activation * L.act_in_scale) instead."""
     k, p = L.kernel, L.kernel // 2
     xp = np.pad(x.astype(np.int64), ((0, 0), (p, p), (p, p)), constant_values=L.pad_value)
     wt = L.weights.astype(np.int64)
-    H, W = L.h, L.w
-    acc = np.zeros((L.c_out, H, W), np.int64)
-    for oc in range(L.c_out):
-        ics = [oc] if L.depthwise else range(L.c_in)
-        value = np.zeros((H, W), np.int64)
-        sum_x = np.zeros((H, W), np.int64)
-        sum_w = 0
-        for j, ic in enumerate(ics):
-            wk = wt[oc, 0 if L.depthwise else ic]
-            for ky in range(k):
-                for kx in range(k):
-                    win = xp[ic, ky:ky + H, kx:kx + W]
-                    value += win * wk[ky, kx]
-                    sum_x += win
-                    sum_w += wk[ky, kx]
-        g_ic = 1 if L.depthwise else L.c_in
-        acc[oc] = value + ((L.arg_x * sum_x) >> L.shr_x) + ((L.arg_w * sum_w) >> L.shr_w) + L.arg_add * g_ic
-    out = np.zeros_like(acc)
-    starts = np.array([a[0] for a in L.act], np.int64)
-    for oc in range(L.c_out):
-        v = ((acc[oc] * L.bn_mul[oc]) >> L.bn_shift[oc]) + L.bn_add[oc]
-        seg = np.searchsorted(starts, v, side='left') - 1       # highest i with v > start_x[i]
-        seg = np.clip(seg, 0, 15)
-        st = starts[seg]
-        mul = np.array([a[1] for a in L.act], np.int64)[seg]
-        sh = np.array([a[2] for a in L.act], np.int64)[seg]
-        bias = np.array([a[3] for a in L.act], np.int64)[seg]
-        out[oc] = _banker_shift((v - st) * mul, sh) + bias
+    H, W = x.shape[1:]
+    value = np.zeros((L.c_out, H, W), np.int64)
+    sum_x = np.zeros((L.c_out if L.depthwise else 1, H, W), np.int64)
+    for ky, kx, win in _windows(xp, k, H, W):
+        if L.depthwise:
+            value += wt[:, 0, ky, kx, None, None] * win
+            sum_x += win
+        else:
+            value += np.einsum('oi,ihw->ohw', wt[:, :, ky, kx], win)
+            sum_x += win.sum(0, keepdims=True)
+    sum_w = wt.reshape(L.c_out, -1).sum(1)[:, None, None]
+    g_ic = 1 if L.depthwise else L.c_in
+    acc = value + ((L.arg_x * sum_x) >> L.shr_x) + ((L.arg_w * sum_w) >> L.shr_w) + L.arg_add * g_ic
+    v = ((acc * L.bn_mul[:, None, None]) >> L.bn_shift[:, None, None]) + L.bn_add[:, None, None]
+    if bn_out:
+        return v
+    tab = np.array(L.act, np.int64)                           # [16, (start_x, mul, shift, bias)]
+    seg = np.clip(np.searchsorted(tab[:, 0], v, side='left') - 1, 0, 15)   # highest i with v > start_x[i]
+    out = _banker_shift((v - tab[seg, 0]) * tab[seg, 1], tab[seg, 2]) + tab[seg, 3]
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
@@ -262,9 +262,10 @@ def act_table(fn, xf_min: float, xf_max: float, act_in_scale: float, zq: QParam,
 def from_float(w: np.ndarray, b: np.ndarray, depthwise: bool, h: int, w_: int, in_range, out_range, post_range,
                fn=lambda x: x, kinks=()) -> Tuple[Layer, QParam, QParam]:
     """Quantize a float conv (weights [oc, ic|1, k, k], bias [oc]) the nncase 0.2 way.
-    Ranges: input activations, conv output (pre-activation), activation output. Returns (layer, iq, zq)."""
+    Ranges: input activations (or the previous layer's output QParam), conv output (pre-activation),
+    activation output. Returns (layer, iq, zq)."""
     oc, k = w.shape[0], w.shape[-1]
-    iq = quant_param(*in_range)
+    iq = in_range if isinstance(in_range, QParam) else quant_param(*in_range)
     yq = quant_param(*out_range)
     zq = quant_param(*post_range)
     # Weights: per-channel symmetric around a shared zero point of 128 (the KPU has one arg_x for the
@@ -289,7 +290,8 @@ def from_float(w: np.ndarray, b: np.ndarray, depthwise: bool, h: int, w_: int, i
     xf_max = (255 - yq.zp) / yq.scale
     L = Layer(kernel=k, depthwise=depthwise, c_in=oc if depthwise else w.shape[1], c_out=oc, h=h, w=w_, weights=qw,
               arg_x=-wzp, arg_w=-iq.zp, arg_add=k * k * wzp * iq.zp, pad_value=iq.zp,
-              bn_mul=bn_mul, bn_shift=bn_sh, bn_add=bn_add, act=act_table(fn, xf_min, xf_max, s_act_in, zq, kinks))
+              bn_mul=bn_mul, bn_shift=bn_sh, bn_add=bn_add, act=act_table(fn, xf_min, xf_max, s_act_in, zq, kinks),
+              act_in_scale=s_act_in)
     return L, iq, zq
 
 
@@ -306,6 +308,210 @@ def float_conv(x: np.ndarray, w: np.ndarray, b: np.ndarray, depthwise: bool) -> 
                     out[o] += w[o, 0 if depthwise else ic, ky, kx] * xp[ic, ky:ky + H, kx:kx + W]
         out[o] += b[o]
     return out
+
+
+# ---------------------------------------------------------------- chains of layers (1-D nets)
+
+@dataclass
+class FloatLayer:
+    """A float conv for the KPU: weights [oc, ic|1, k, k] (2-D kernel), bias [oc], activation."""
+    w: np.ndarray
+    b: np.ndarray
+    depthwise: bool = False
+    act: str = 'none'           # 'none' | 'leaky' (slope 0.1)
+
+
+ACTS = {'none': (lambda v: v, ()), 'leaky': (lambda v: np.where(v > 0, v, 0.1 * v), (0.0,))}
+
+
+def time_kernel(w1d: np.ndarray) -> np.ndarray:
+    """Conv1d weights [oc, ic, k] -> 2-D [oc, ic, k, k] with only the middle row set: a 1-D conv along
+    the image rows (time is folded into rows, see fold_time)."""
+    oc, ic, k = w1d.shape
+    w = np.zeros((oc, ic, k, k), w1d.dtype)
+    w[:, :, k // 2, :] = w1d
+    return w
+
+
+def fold_rows(T: int, W: int, halo: int) -> int:
+    return max(4, 1 + max(0, math.ceil((T - W) / (W - 2 * halo))))
+
+
+def fold_time(x: np.ndarray, W: int, halo: int) -> np.ndarray:
+    """[C, T] -> [C, H, W]: row y holds frames [y*S, y*S + W), S = W - 2*halo, zero past the end.
+    `halo` = number of 3-tap layers: each row's outer `halo` columns are only context, so rows never
+    need to see each other (the 3x3 kernels have zero top/bottom rows). Row 0's left edge is the
+    utterance start, where the KPU's padding equals PyTorch's zero padding."""
+    C, T = x.shape
+    S = W - 2 * halo
+    H = fold_rows(T, W, halo)
+    xp = np.zeros((C, (H - 1) * S + W), x.dtype)
+    xp[:, :T] = x
+    idx = np.arange(H)[:, None] * S + np.arange(W)[None, :]
+    return xp[:, idx]
+
+
+def unfold_time(y: np.ndarray, T: int, halo: int) -> np.ndarray:
+    """Inverse of fold_time on a net output: [C, H, W] -> [C, T], each frame from the row where its
+    whole receptive field lies inside (the last row's right edge is the padded end, so all of it)."""
+    W = y.shape[2]
+    S = W - 2 * halo
+    t = np.arange(T)
+    row = np.minimum(np.where(t < S + halo, 0, (t - halo) // S), y.shape[1] - 1)
+    return y[:, row, t - row * S]
+
+
+def float_layer(fl: FloatLayer, x: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """[C, H, W] float -> (pre-activation, post-activation)."""
+    k, p = fl.w.shape[-1], fl.w.shape[-1] // 2
+    xp = np.pad(x, ((0, 0), (p, p), (p, p)))
+    H, W = x.shape[1:]
+    pre = np.zeros((fl.w.shape[0], H, W))
+    for ky, kx, win in _windows(xp, k, H, W):
+        if fl.depthwise:
+            pre += fl.w[:, 0, ky, kx, None, None] * win
+        else:
+            pre += np.einsum('oi,ihw->ohw', fl.w[:, :, ky, kx], win)
+    pre += fl.b[:, None, None]
+    return pre, ACTS[fl.act][0](pre)
+
+
+def equalize_chain(fls: List[FloatLayer], calib: List[np.ndarray], alpha: float = 0.5, pct: float = 99.99) -> List[FloatLayer]:
+    """Cross-layer equalization: per-tensor int8 activations starve small channels when a few are
+    large, so rescale every channel between two layers (producer row / s, consumer column * s; exact
+    in float because 'none' and leaky ReLU commute with positive scales). Into a depthwise consumer
+    the channels are fully equalized (its weights are quantized per channel anyway); into a dense
+    consumer by (range ratio)**alpha, which trades activation against weight resolution."""
+    fls = [FloatLayer(fl.w.copy(), fl.b.copy(), fl.depthwise, fl.act) for fl in fls]
+    acts, xs = [], calib
+    for fl in fls[:-1]:
+        xs = [float_layer(fl, x)[1] for x in xs]
+        v = np.concatenate([x.reshape(x.shape[0], -1) for x in xs], 1)
+        acts.append(np.percentile(np.abs(v), pct, axis=1))
+    for i, r in enumerate(acts):
+        r = np.maximum(r, r.max() * 1e-3)
+        cons = fls[i + 1]
+        s = r / r.max() if cons.depthwise else (r / r.max()) ** alpha
+        fls[i].w /= s[:, None, None, None]
+        fls[i].b /= s
+        if cons.depthwise:
+            cons.w *= s[:, None, None, None]
+        else:
+            cons.w *= s[None, :, None, None]
+    return fls
+
+
+@dataclass
+class Chain:
+    layers: List[Layer]
+    iq: QParam                  # input quantization
+    zq: QParam                  # output quantization
+    h: int
+    w: int
+    blob: bytes = b''
+    words: List[List[int]] = field(default_factory=list)
+
+    def run(self, xq: np.ndarray) -> np.ndarray:
+        for L in self.layers:
+            xq = simulate(L, xq)
+        return xq
+
+    @property
+    def src(self) -> int:
+        return self.layers[0].src
+
+    @property
+    def dst(self) -> int:
+        return self.layers[-1].dst
+
+
+def compile_chain(fls: List[FloatLayer], calib: List[np.ndarray], h: int, w: int, pct: float = 100.0,
+                  bias_correct: bool = True) -> Chain:
+    """Quantize a plain chain of convs on [C, h, w] maps (calibration maps any size), allocate AI SRAM
+    (input at line 0, outputs ping-pong between two regions) and encode it into one blob.
+    `pct`: percentile of |activation| used for the ranges (100 = min/max). `bias_correct`: after each
+    layer, run the int8 chain so far on the calibration maps and remove each channel's mean
+    pre-activation error against the float net from its BN add (rounding of weights, biases and
+    shifts otherwise accumulates into a steady offset)."""
+    def rng(arrs):
+        v = np.concatenate([a.ravel() for a in arrs])
+        if pct >= 100:
+            return float(v.min()), float(v.max())
+        return float(np.percentile(v, 100 - pct)), float(np.percentile(v, pct))
+
+    layers, xs = [], calib
+    iq = quant_param(*rng(xs))
+    q = iq
+    xqs = [iq.q(x) for x in xs]
+    for fl in fls:
+        outs = [float_layer(fl, x) for x in xs]
+        fn, kinks = ACTS[fl.act]
+        L, _, q = from_float(fl.w, fl.b, fl.depthwise, h, w, q, rng([o[0] for o in outs]),
+                             rng([o[1] for o in outs]), fn=lambda v, fn=fn: float(fn(np.float64(v))), kinks=kinks)
+        if bias_correct:
+            err = sum((simulate(L, xq, bn_out=True) / L.act_in_scale - o[0]).sum((1, 2)) for xq, o in zip(xqs, outs))
+            err /= sum(o[0][0].size for o in outs)
+            L.bn_add = L.bn_add - np.round(err * L.act_in_scale).astype(np.int64)
+        layers.append(L)
+        xs = [o[1] for o in outs]
+        xqs = [simulate(L, xq) for xq in xqs]
+    sizes = [map_lines(L.c_in, h, w) for L in layers] + [map_lines(layers[-1].c_out, h, w)]
+    region = max(sizes)
+    for i, L in enumerate(layers):                            # src of layer i = dst of layer i-1
+        L.src = 0 if i == 0 else layers[i - 1].dst
+        L.dst = region if L.src == 0 else 0
+    if 2 * region > 32768:
+        raise ValueError(f'maps need {2 * region} lines > 32768 (2 MiB AI SRAM)')
+    blob = bytearray()
+    words = [encode(L, blob) for L in layers]
+    return Chain(layers, iq, q, h, w, bytes(blob), words)
+
+
+def write_chain_bundle(path: str, chain: Chain, cases: List[Tuple[str, np.ndarray]]):
+    """Board test bundle (glados-k210/kpunet): 'KPN1', n_layers, n_cases, blob length, src/dst lines,
+    in/out map lines, out bytes (C*H*W), pad to 8; layer words; blob (padded to 8); per case: name[48],
+    input map image, golden output map image, golden output as the compact C*H*W stream the last
+    layer's DMA delivers (padded to 8); then the output map's valid-byte mask."""
+    L0, Ln = chain.layers[0], chain.layers[-1]
+    in_lines, out_lines = map_lines(L0.c_in, chain.h, chain.w), map_lines(Ln.c_out, chain.h, chain.w)
+    out_bytes = Ln.c_out * chain.h * chain.w
+    pad8 = lambda b: b + bytes(-len(b) % 8)
+    out = bytearray(b'KPN1' + struct.pack('<8I', len(chain.layers), len(cases), len(chain.blob), chain.src, chain.dst,
+                                          in_lines, out_lines, out_bytes) + bytes(4))
+    for wd in chain.words:
+        out += struct.pack('<12Q', *wd)
+    out += pad8(chain.blob)
+    for name, xq in cases:
+        nm = name.encode()[:47]
+        y = chain.run(xq)
+        out += nm + bytes(48 - len(nm)) + pack(xq) + pack(y) + pad8(y.tobytes())
+    out += valid_mask(Ln.c_out, chain.h, chain.w)
+    with open(path, 'wb') as f:
+        f.write(out)
+    return len(out)
+
+
+def chain_selftest(path: str, seed: int = 1):
+    """A random 1-D net shaped like F0Net (1x1 in, depthwise k3 + 1x1 blocks, 1x1 out), time-folded."""
+    rng = np.random.default_rng(seed)
+    C_in, ch, T, W, blocks = 24, 32, 300, 64, 3
+    def lin(oc, ic, k=1):
+        return rng.standard_normal((oc, ic, k)) / math.sqrt(ic * k)
+    fls = [FloatLayer(lin(ch, C_in)[..., None], rng.standard_normal(ch) * 0.1)]
+    for _ in range(blocks):
+        fls.append(FloatLayer(time_kernel(rng.standard_normal((ch, 1, 3)) / math.sqrt(3)), rng.standard_normal(ch) * 0.1, True, 'leaky'))
+        fls.append(FloatLayer(lin(ch, ch)[..., None], rng.standard_normal(ch) * 0.1, False, 'leaky'))
+    fls.append(FloatLayer(lin(3, ch)[..., None], np.zeros(3)))
+    xs = [fold_time(rng.standard_normal((C_in, T)), W, blocks) for _ in range(2)]
+    ch_ = compile_chain(fls, xs, xs[0].shape[1], W)
+    ref = xs[0]
+    for fl in fls:
+        ref = float_layer(fl, ref)[1]
+    got = ch_.zq.dq(ch_.run(ch_.iq.q(xs[0])))
+    err = np.abs(unfold_time(got, T, blocks) - unfold_time(ref, T, blocks)).max() * ch_.zq.scale
+    print(f'chain: {len(fls)} layers, {xs[0].shape[1]}x{W} map, blob {len(ch_.blob)} B, sim vs float max err {err:.1f} LSB')
+    n = write_chain_bundle(path, ch_, [(f'random {i}', ch_.iq.q(x)) for i, x in enumerate(xs)])
+    print(f'wrote {path}: {n} bytes')
 
 
 # ---------------------------------------------------------------- board self-test bundle
@@ -356,3 +562,5 @@ def selftest(path: str, seed: int = 0):
 if __name__ == '__main__':
     if sys.argv[1] == 'selftest':
         selftest(sys.argv[2])
+    elif sys.argv[1] == 'chaintest':
+        chain_selftest(sys.argv[2])
