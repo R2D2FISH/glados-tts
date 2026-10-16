@@ -238,3 +238,9 @@ That's later; the TTS student comes first.
   `samples/step_NNNNNN/` next to `samples/teacher/`. Audio cache (int16, 24 kHz) in
   `~/hdd/machine-learning/tts/student/cache/`. Resumes from latest.pt if restarted with the same command.
 - Then: stage 3 (student durations + F0), and the K210 variant (16 kHz, hop 128) via --sr/--hop.
+- 2026-10-16 morning: user heard steps 5k/30k/70k (review page https://claude.ai/artifact/MXDhGcGuhFWFU8ua46sZVe,
+  built from samples by a scratchpad script): buzz, improving with steps; wants a bigger vocoder (Pi for sure,
+  K210 if it fits). Plan: 384 ch x 16 blocks shared (K210: 2.5 MB weights, RF 33 frames, ~120 ms KPU per
+  730 frames); Pi-only 512+ later if its RTF allows. 512 is too tight on the K210 once PhonemeNet (~4 MB as
+  f32, needs int8/fp16 on the CPU) shares the 6 MB SRAM. `~/hdd/.../student/switch_to_384x16.sh` stops the
+  256x12 baseline at step 100k (resumable) and starts `stage2_384x16`; compare at matched steps.
