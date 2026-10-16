@@ -18,6 +18,7 @@ import numpy as np
 
 LINE = 64
 WEIGHT_LOAD_LIMIT = 30 * 1024
+LOAD_ALIGN = 8              # each weight load must be a whole number of 64-bit words (board-checked)
 
 
 # ---------------------------------------------------------------- AI SRAM layout
@@ -180,7 +181,9 @@ def simulate(L: Layer, x: np.ndarray, bn_out: bool = False) -> np.ndarray:
     if bn_out:
         return v
     tab = np.array(L.act, np.int64)                           # [16, (start_x, mul, shift, bias)]
-    seg = np.clip(np.searchsorted(tab[:, 0], v, side='left') - 1, 0, 15)   # highest i with v > start_x[i]
+    # highest i with v >= start_x[i]: the board's rule (nncase's simulator uses v > start_x[i], which
+    # differs when v lands exactly on a segment start)
+    seg = np.clip(np.searchsorted(tab[:, 0], v, side='right') - 1, 0, 15)
     out = _banker_shift((v - tab[seg, 0]) * tab[seg, 1], tab[seg, 2]) + tab[seg, 3]
     return np.clip(out, 0, 255).astype(np.uint8)
 
@@ -212,13 +215,12 @@ def encode(L: Layer, blob: bytearray) -> List[int]:
     else:
         one = f * f * L.c_in
         per_load = min(L.c_out, WEIGHT_LOAD_LIMIT // one)
-        if per_load < L.c_out:
-            # Diverges from nncase (which packs the most channels that fit): every weight load starts
-            # 256-byte aligned. Conservative; the board failures seen while adding this turned out to
-            # be a cache bug, so whether the KPU needs it is untested.
-            while per_load > 1 and (per_load * one) % 256:
-                per_load -= 1
+        # nncase 0.2 packs the most channels that fit; with an odd channel count the next load then
+        # starts mid-word and its channels come out wrong (195 -> 256 on the board)
+        while per_load < L.c_out and (per_load * one) % LOAD_ALIGN:
+            per_load -= 1
         para_size, load_time, coef = one * per_load, math.ceil(L.c_out / per_load) - 1, per_load - 1
+        assert load_time < 64, 'load_time is 6 bits'
     gi, rli, _ = layout(L.w)
     go, rlo, _ = layout(L.w)
     words = [
