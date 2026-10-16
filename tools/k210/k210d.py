@@ -11,6 +11,7 @@ REPL (MaixPy bench only), 'log' returns the console output buffered since the la
 writes the SPI flash (docs/HANDOFF-student.md, flash wear rule).
 """
 import argparse
+import base64
 import binascii
 import json
 import os
@@ -102,6 +103,13 @@ class Board:
 
     # --- k210-link (boot2 / firmware), see glados-k210/k210-link -----------------------------------
     def link(self, cmd, addr=0, payload=b'', length=None, timeout=2.0):
+        status, value, data = self.link_raw(cmd, addr, payload, length, timeout)
+        if status != 0:
+            raise RuntimeError(f'link cmd {cmd}: status {status}, value {value:#x}, {data[:200]!r}')
+        return value, data
+
+    def link_raw(self, cmd, addr=0, payload=b'', length=None, timeout=2.0):
+        """One k210-link request -> (status, value, data); raises only on timeout / corrupt reply."""
         n = len(payload) if length is None else length
         crc = binascii.crc32(payload) & 0xFFFFFFFF
         self.s.write(b'\x5a\xa5' + struct.pack('<BBIII', cmd, 0, addr, n, crc) + payload)
@@ -114,9 +122,9 @@ class Board:
                 while len(buf) < i + 16 + ln and time.time() < end:
                     buf += self.s.read(max(1, self.s.in_waiting))
                 data = buf[i + 16:i + 16 + ln]
-                if status != 0 or len(data) != ln or binascii.crc32(data) & 0xFFFFFFFF != rcrc:
-                    raise RuntimeError(f'link cmd {cmd}: status {status}, value {value:#x}, {len(data)}/{ln} bytes')
-                return value, data
+                if len(data) != ln or binascii.crc32(data) & 0xFFFFFFFF != rcrc:
+                    raise RuntimeError(f'link cmd {cmd}: corrupt reply ({len(data)}/{ln} bytes) raw {buf[i:].hex()}')
+                return status, value, data
         raise TimeoutError(f'link cmd {cmd}: no reply')
 
     def fast_boot(self, boot2, image, baud=2_000_000, addr=0x80000000, chunk=16384):
@@ -195,6 +203,21 @@ def serve(board):
                 elif req['cmd'] == 'log':
                     resp = {'out': bytes(board.log[sent:]).decode(errors='replace')}
                     sent = len(board.log)
+                elif req['cmd'] == 'link':
+                    try:
+                        st, val, data = board.link_raw(req['op'], req.get('addr', 0), base64.b64decode(req.get('payload', '')),
+                                                       timeout=req.get('timeout', 5.0))
+                        resp = {'status': st, 'value': val, 'data': base64.b64encode(data).decode()}
+                    except (TimeoutError, RuntimeError) as e:
+                        resp = {'error': str(e)}
+                elif req['cmd'] == 'baud':
+                    try:
+                        board.link(4, req['baud']); time.sleep(0.01)
+                        board.s.baudrate = req['baud']; board.s.reset_input_buffer()
+                        board.link(0); resp = {'ok': True}
+                    except (TimeoutError, RuntimeError) as e:
+                        board.s.baudrate = 115200
+                        resp = {'error': str(e)}
                 elif req['cmd'] == 'send':
                     board.s.write(req['data'].encode('latin-1')); board.pump(req.get('wait', 0.3)); resp = {'ok': True}
                 elif req['cmd'] == 'sram':
