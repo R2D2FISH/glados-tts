@@ -43,11 +43,12 @@ def step(phon, f0net, b, device, sproj=None):
     b = {k: v.to(device) for k, v in b.items()}
     tm, fm = masks(b, device)
     s_phon, s_frame = sproj(b['style']) if sproj is not None else (None, None)
-    feats, log_dur = phon(b['tokens'], b['tok_len'], s_phon)
+    films = sproj.films(b['style']) if sproj is not None else {}
+    feats, log_dur = phon(b['tokens'], b['tok_len'], s_phon, films.get('dur'))
     aligned = regulate(feats, b['frames'], b['frame_len'])
     if s_frame is not None:
         aligned = torch.cat([aligned, style_channels(s_frame, aligned.shape[-1])], 1)
-    out = f0net(aligned)
+    out = f0net(aligned, films.get('f0'))
     lf0, vlogit, en = out[:, 0], out[:, 1], out[:, 2]
     vm = b['voiced'] * fm
     losses = {
@@ -97,6 +98,7 @@ def main():
     ap.add_argument('--keep', action='append', default=[], help='extra keep lists (e.g. the style slice)')
     ap.add_argument('--val', default='eval', help='validation manifest name')
     ap.add_argument('--dropout', type=float, default=0.0, help='dropout in PhonemeNet (encoder + duration branch) and on F0Net inputs')
+    ap.add_argument('--film', action='store_true', help='per-block FiLM from the style (F0Net + duration branch); folds into per-preset weights')
     ap.add_argument('--wd', type=float, default=1e-4, help='AdamW weight decay')
     ap.add_argument('--preset-centroids', help='clustering.npz: condition on the preset centre, not the clip style')
     args = ap.parse_args()
@@ -122,7 +124,8 @@ def main():
     device = torch.device(args.device)
     phon = PhonemeNet(dropout=args.dropout).to(device)
     f0net = F0Net(block=args.block, style_ch=STYLE_CH if args.style else 0, dropout=args.dropout).to(device)
-    sproj = StyleProj().to(device) if args.style else None
+    film = dict(film_f0=(len(f0net.blocks), f0net.inp.out_channels), film_dur=(len(phon.dur), phon.dur_in.out_channels)) if args.film else {}
+    sproj = StyleProj(**film).to(device) if args.style else None
     params = list(phon.parameters()) + list(f0net.parameters()) + (list(sproj.parameters()) if sproj else [])
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.wd)
     rng = np.random.default_rng(0)

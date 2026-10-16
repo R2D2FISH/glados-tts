@@ -23,13 +23,15 @@ PRESETS = {0: 'sarcasm', 2: 'announcer', 1: 'deadpan', 4: 'taunt', 5: 'rant'}   
 
 def student_prosody(phon, f0net, sproj, tokens, style, stats, sr, hop, device):
     tok = torch.as_tensor(tokens, dtype=torch.long, device=device)[None]
-    s_phon, s_frame = sproj(torch.as_tensor(style, device=device)[None])
-    feats, log_dur = phon(tok, torch.tensor([len(tokens)], device=device), s_phon)
+    st = torch.as_tensor(style, device=device)[None]
+    s_phon, s_frame = sproj(st)
+    films = sproj.films(st)
+    feats, log_dur = phon(tok, torch.tensor([len(tokens)], device=device), s_phon, films.get('dur'))
     dur = torch.round(torch.exp(log_dur[0])).clamp(min=1).long().cpu().numpy()
     frames = torch.as_tensor(student_frames(dur, sr, hop), device=device)
     aligned = torch.repeat_interleave(feats[0], frames, dim=-1)[None]
     aligned = torch.cat([aligned, style_channels(s_frame, aligned.shape[-1])], 1)
-    out = smooth_f0(f0net(aligned))[0].cpu().numpy()
+    out = smooth_f0(f0net(aligned, films.get('f0')))[0].cpu().numpy()
     # student frames -> teacher F0 frames (two per duration frame)
     T = 2 * int(dur.sum())
     src = (np.arange(out.shape[1]) + 0.5) * hop / sr
@@ -56,7 +58,9 @@ def main():
     use_preset_centroids(cfg['preset_centroids'])
     cents = sdata.CENTROIDS
     device = torch.device(args.device)
-    phon, f0net, sproj = PhonemeNet().to(device), F0Net(block=cfg['block'], style_ch=STYLE_CH).to(device), StyleProj().to(device)
+    phon, f0net = PhonemeNet().to(device), F0Net(block=cfg['block'], style_ch=STYLE_CH).to(device)
+    film = dict(film_f0=(len(f0net.blocks), f0net.inp.out_channels), film_dur=(len(phon.dur), phon.dur_in.out_channels)) if cfg.get('film') else {}
+    sproj = StyleProj(**film).to(device)
     phon.load_state_dict(ck['phoneme']); f0net.load_state_dict(ck['f0']); sproj.load_state_dict(ck['style_proj'])
     for m in (phon, f0net, sproj):
         m.eval()

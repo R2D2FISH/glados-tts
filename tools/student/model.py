@@ -44,8 +44,11 @@ class ConvBlock(nn.Module):
         self.bn = nn.BatchNorm1d(ch)
         self.act = nn.LeakyReLU(0.1) if act == 'leaky' else nn.ReLU()
 
-    def forward(self, x):
-        return x + self.act(self.bn(self.conv(x)))
+    def forward(self, x, film=None):              # film: (gamma, beta), each [N, ch, 1]
+        y = self.bn(self.conv(x))
+        if film is not None:
+            y = y * film[0] + film[1]
+        return x + self.act(y)
 
 
 class RepDWBlock(nn.Module):
@@ -66,12 +69,32 @@ class RepDWBlock(nn.Module):
         self.act = nn.LeakyReLU(0.1) if act == 'leaky' else nn.ReLU()
         self.deployed = None                      # (dw, pw) after reparameterize()
 
-    def forward(self, x):
+    def forward(self, x, film=None):              # film: (g1, b1, g2, b2), each [N, ch, 1]
         if self.deployed is not None:
             dw, pw = self.deployed
-            return self.act(pw(self.act(dw(x))))
-        y = self.act(self.dw3_bn(self.dw3(x)) + self.dw1_bn(self.dw1(x)) + self.dw_id(x))
-        return self.act(self.pw_bn(self.pw(y)) + self.pw_id(y))
+            a = dw(x)
+            if film is not None:
+                a = a * film[0] + film[1]
+            a = pw(self.act(a))
+            if film is not None:
+                a = a * film[2] + film[3]
+            return self.act(a)
+        a = self.dw3_bn(self.dw3(x)) + self.dw1_bn(self.dw1(x)) + self.dw_id(x)
+        if film is not None:
+            a = a * film[0] + film[1]
+        y = self.act(a)
+        a = self.pw_bn(self.pw(y)) + self.pw_id(y)
+        if film is not None:
+            a = a * film[2] + film[3]
+        return self.act(a)
+
+    @torch.no_grad()
+    def fold_film(self, film):
+        """Bake one style's FiLM (batch 1) into the deployed convs: per-preset weights, no runtime cost."""
+        dw, pw = self.deployed
+        g1, b1, g2, b2 = (f.reshape(-1) for f in film)
+        dw.weight.mul_(g1[:, None, None]); dw.bias.mul_(g1).add_(b1)
+        pw.weight.mul_(g2[:, None, None]); pw.bias.mul_(g2).add_(b2)
 
     @staticmethod
     def _bn(bn):
@@ -110,11 +133,28 @@ class StyleProj(nn.Module):
     """Style vector -> additive phoneme-rate offset and constant frame-rate channels.
     Runs on the CPU once per utterance (docs/SPEC.md, Style presets)."""
 
-    def __init__(self, phon_dim=192, frame_ch=STYLE_CH):
+    def __init__(self, phon_dim=192, frame_ch=STYLE_CH, film_f0=None, film_dur=None):
         super().__init__()
         self.mlp = nn.Sequential(nn.Linear(STYLE_DIM, 256), nn.ReLU())
         self.to_phon = nn.Linear(256, phon_dim)
         self.to_frame = nn.Linear(256, frame_ch)
+        # FiLM heads: film_f0 = (blocks, ch) of F0Net (4 tensors per block), film_dur = (blocks, ch) of
+        # PhonemeNet's duration branch (2 per block). Zero-init, so training starts at the identity.
+        self.film_shape = {'f0': (film_f0, 4), 'dur': (film_dur, 2)}
+        self.film = nn.ModuleDict()
+        for k, (shape, per) in self.film_shape.items():
+            if shape:
+                self.film[k] = nn.Linear(256, shape[0] * per * shape[1])
+                nn.init.zeros_(self.film[k].weight); nn.init.zeros_(self.film[k].bias)
+
+    def films(self, style):
+        """style [N, 256] -> {'f0': [per-block tuples], 'dur': [...]}: gamma = 1 + delta, beta."""
+        h, out = self.mlp(style), {}
+        for k, lin in self.film.items():
+            (blocks, ch), per = self.film_shape[k]
+            v = lin(h).view(-1, blocks, per, ch, 1)
+            out[k] = [tuple(1 + v[:, b, i] if i % 2 == 0 else v[:, b, i] for i in range(per)) for b in range(blocks)]
+        return out
 
     def forward(self, style):                       # [N, 256]
         h = self.mlp(style)
@@ -138,7 +178,7 @@ class PhonemeNet(nn.Module):
         self.dur = nn.Sequential(*[ConvBlock(dur_dim, 'relu') for _ in range(dur_blocks)])
         self.dur_out = nn.Conv1d(dur_dim, 1, 1)
 
-    def forward(self, tokens, lengths=None, style_add=None):   # [N, L] int64, [N, dim]
+    def forward(self, tokens, lengths=None, style_add=None, film=None):   # [N, L] int64, [N, dim]
         e = self.emb(tokens)
         if style_add is not None:
             e = e + style_add[:, None, :]
@@ -154,8 +194,8 @@ class PhonemeNet(nn.Module):
                 h = self.lstm(h)[0]
             x = x + F.dropout(h.transpose(1, 2), self.p, self.training)
         d = F.dropout(self.dur_in(x), self.p, self.training)
-        for blk in self.dur:
-            d = F.dropout(blk(d), self.p, self.training)
+        for i, blk in enumerate(self.dur):
+            d = F.dropout(blk(d, film[i] if film else None), self.p, self.training)
         log_dur = self.dur_out(d).squeeze(1)
         return x, log_dur                           # [N, dim, L], [N, L]
 
@@ -170,8 +210,16 @@ class F0Net(nn.Module):
         self.blocks = nn.Sequential(*[make_block(ch, block) for _ in range(blocks)])
         self.out = nn.Conv1d(ch, F0_OUT, 1)
 
-    def forward(self, aligned):
-        return self.out(self.blocks(self.inp(F.dropout(aligned, self.p, self.training))))
+    def forward(self, aligned, film=None):
+        x = self.inp(F.dropout(aligned, self.p, self.training))
+        for i, blk in enumerate(self.blocks):
+            x = blk(x, film[i] if film else None)
+        return self.out(x)
+
+    def fold_film(self, film):
+        """After deploy(): bake one preset's FiLM into the blocks (one kmodel per preset)."""
+        for blk, f in zip(self.blocks, film):
+            blk.fold_film(f)
 
     def receptive_field(self):
         return 1 + 2 * len(self.blocks)
