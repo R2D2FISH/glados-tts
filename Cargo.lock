@@ -236,6 +236,7 @@ name = "kpunet"
 version = "0.1.0"
 dependencies = [
  "dock",
+ "embedded-sdmmc",
  "k210",
  "k210-rt",
 ]

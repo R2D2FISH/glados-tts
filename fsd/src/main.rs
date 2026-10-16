@@ -218,14 +218,14 @@ fn main() -> ! {
         Ok(v) => v,
         Err(e) => {
             println!("fsd: SD init failed: {e:?}");
-            loop {}
+            k210::idle()
         }
     };
     let vol = match vm.open_raw_volume(VolumeIdx(0)) {
         Ok(v) => v,
         Err(e) => {
             println!("fsd: no FAT volume: {e:?}");
-            loop {}
+            k210::idle()
         }
     };
     println!("fsd ready: card {} MiB", bytes >> 20);
@@ -237,11 +237,11 @@ fn main() -> ! {
 #[no_mangle]
 fn trap_handler(mcause: usize, mepc: usize, mtval: usize) -> ! {
     println!("fsd TRAP mcause {mcause:#x} mepc {mepc:#x} mtval {mtval:#x}");
-    loop {}
+    k210::idle()
 }
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     println!("fsd PANIC {info}");
-    loop {}
+    k210::idle()
 }

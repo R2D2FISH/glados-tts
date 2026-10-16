@@ -65,17 +65,17 @@ fn main() -> ! {
     println!("\nirqtest: {} blocks by interrupt in {:.3} s (audio {:.3} s), main loop busy {} x 40 ms, overrun {}",
              DONE.load(Ordering::SeqCst), t, expect, busy, overrun);
     println!("irqtest {}", if !overrun && (t - expect).abs() < 0.05 { "PASS" } else { "FAIL" });
-    loop {}
+    k210::idle()
 }
 
 #[no_mangle]
 fn trap_handler(mcause: usize, mepc: usize, mtval: usize) -> ! {
     println!("TRAP mcause {mcause:#x} mepc {mepc:#x} mtval {mtval:#x}");
-    loop {}
+    k210::idle()
 }
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     println!("PANIC {info}");
-    loop {}
+    k210::idle()
 }

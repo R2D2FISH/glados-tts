@@ -20,11 +20,11 @@ fn main() -> ! {
 #[no_mangle]
 fn trap_handler(mcause: usize, mepc: usize, _mtval: usize) -> ! {
     k210::println!("boot2 TRAP {mcause:#x} at {mepc:#x}");
-    loop {}
+    k210::idle()
 }
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     uarths::write(b"boot2 panic\r\n");
-    loop {}
+    k210::idle()
 }

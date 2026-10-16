@@ -26,6 +26,15 @@ pub fn cycles() -> u64 {
     c
 }
 
+/// Park this hart for good: `wfi` instead of a busy spin, so a finished or failed program leaves
+/// the core asleep (much less power and heat if the board stays plugged in). An enabled interrupt
+/// still runs its handler, then the hart goes back to sleep.
+pub fn idle() -> ! {
+    loop {
+        unsafe { core::arch::asm!("wfi") };
+    }
+}
+
 pub fn delay_us(us: u64) {
     let end = cycles() + us * (sysctl::cpu_hz() as u64 / 1_000_000);
     while cycles() < end {}

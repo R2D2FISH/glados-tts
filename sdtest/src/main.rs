@@ -42,7 +42,7 @@ fn main() -> ! {
         Ok(n) => println!("card: {:?}, {} MB", card.get_card_type(), n / 1_000_000),
         Err(e) => {
             println!("card init failed: {e:?}");
-            loop {}
+            k210::idle()
         }
     }
     let hz = spi::set_hz(25_000_000);
@@ -52,7 +52,7 @@ fn main() -> ! {
         Ok(v) => v,
         Err(e) => {
             println!("open volume: {e:?}");
-            loop {}
+            k210::idle()
         }
     };
     let root = vol.open_root_dir().unwrap();
@@ -86,17 +86,17 @@ fn main() -> ! {
     f.close().unwrap();
     println!("1 MiB: write {:.2} s ({:.0} KiB/s), read {:.2} s ({:.0} KiB/s), {} bytes, verify {}", w, 1024.0 / w, r, 1024.0 / r, n, ok);
     println!("sdtest done");
-    loop {}
+    k210::idle()
 }
 
 #[no_mangle]
 fn trap_handler(mcause: usize, mepc: usize, mtval: usize) -> ! {
     println!("TRAP mcause {mcause:#x} mepc {mepc:#x} mtval {mtval:#x}");
-    loop {}
+    k210::idle()
 }
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     println!("PANIC {info}");
-    loop {}
+    k210::idle()
 }

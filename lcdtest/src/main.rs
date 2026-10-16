@@ -82,11 +82,11 @@ fn main() -> ! {
 #[no_mangle]
 fn trap_handler(mcause: usize, mepc: usize, mtval: usize) -> ! {
     println!("TRAP mcause {mcause:#x} mepc {mepc:#x} mtval {mtval:#x}");
-    loop {}
+    k210::idle()
 }
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     println!("PANIC {info}");
-    loop {}
+    k210::idle()
 }
