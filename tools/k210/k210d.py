@@ -69,6 +69,7 @@ class Board:
         return len(r) >= 2 and r[1] == 0xE0          # ISP_RET_OK
 
     def enter_isp(self, tries=5):
+        self.s.baudrate = 115200          # the boot ROM only talks at 115200
         for _ in range(tries):
             self.reset(isp=True)
             self.s.reset_input_buffer()
@@ -197,40 +198,48 @@ def serve(board):
         with conn:
             conn.settimeout(None)
             req = json.loads(conn.makefile().readline())
-            with board.lock:
-                if req['cmd'] == 'exec':
-                    resp = board.exec_raw(req['code'], req.get('timeout', 30))
-                elif req['cmd'] == 'log':
-                    resp = {'out': bytes(board.log[sent:]).decode(errors='replace')}
-                    sent = len(board.log)
-                elif req['cmd'] == 'link':
-                    try:
-                        st, val, data = board.link_raw(req['op'], req.get('addr', 0), base64.b64decode(req.get('payload', '')),
-                                                       timeout=req.get('timeout', 5.0))
-                        resp = {'status': st, 'value': val, 'data': base64.b64encode(data).decode()}
-                    except (TimeoutError, RuntimeError) as e:
-                        resp = {'error': str(e)}
-                elif req['cmd'] == 'baud':
-                    try:
-                        board.link(4, req['baud']); time.sleep(0.01)
-                        board.s.baudrate = req['baud']; board.s.reset_input_buffer()
-                        board.link(0); resp = {'ok': True}
-                    except (TimeoutError, RuntimeError) as e:
-                        board.s.baudrate = 115200
-                        resp = {'error': str(e)}
-                elif req['cmd'] == 'send':
-                    board.s.write(req['data'].encode('latin-1')); board.pump(req.get('wait', 0.3)); resp = {'ok': True}
-                elif req['cmd'] == 'sram':
-                    if req.get('boot2'):
-                        board.fast_boot(open(req['boot2'], 'rb').read(), open(req['path'], 'rb').read(), req.get('baud', 2_000_000))
-                    else:
-                        board.sram_boot(open(req['path'], 'rb').read())
-                    board.pump(1); resp = {'ok': True}
-                else:
-                    resp = {'error': 'unknown cmd'}
-                if req['cmd'] == 'exec':
-                    sent = len(board.log)      # exec returns its own output
+            try:
+                resp = handle(board, req, sent)
+            except Exception as e:            # keep serving: a failed command must not drop the port
+                resp = {'error': f'{type(e).__name__}: {e}'}
+            if req['cmd'] == 'log' or req['cmd'] == 'exec':
+                sent = len(board.log)
             conn.sendall((json.dumps(resp) + '\n').encode())
+
+
+def handle(board, req, sent):
+    """One daemon request -> JSON-able reply (exceptions are turned into errors by the caller)."""
+    with board.lock:
+        if req['cmd'] == 'exec':
+            resp = board.exec_raw(req['code'], req.get('timeout', 30))
+        elif req['cmd'] == 'log':
+            resp = {'out': bytes(board.log[sent:]).decode(errors='replace')}
+        elif req['cmd'] == 'link':
+            try:
+                st, val, data = board.link_raw(req['op'], req.get('addr', 0), base64.b64decode(req.get('payload', '')),
+                                               timeout=req.get('timeout', 5.0))
+                resp = {'status': st, 'value': val, 'data': base64.b64encode(data).decode()}
+            except (TimeoutError, RuntimeError) as e:
+                resp = {'error': str(e)}
+        elif req['cmd'] == 'baud':
+            try:
+                board.link(4, req['baud']); time.sleep(0.01)
+                board.s.baudrate = req['baud']; board.s.reset_input_buffer()
+                board.link(0); resp = {'ok': True}
+            except (TimeoutError, RuntimeError) as e:
+                board.s.baudrate = 115200
+                resp = {'error': str(e)}
+        elif req['cmd'] == 'send':
+            board.s.write(req['data'].encode('latin-1')); board.pump(req.get('wait', 0.3)); resp = {'ok': True}
+        elif req['cmd'] == 'sram':
+            if req.get('boot2'):
+                board.fast_boot(open(req['boot2'], 'rb').read(), open(req['path'], 'rb').read(), req.get('baud', 2_000_000))
+            else:
+                board.sram_boot(open(req['path'], 'rb').read())
+            board.pump(1); resp = {'ok': True}
+        else:
+            resp = {'error': 'unknown cmd'}
+    return resp
 
 
 def main():
