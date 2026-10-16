@@ -1,6 +1,6 @@
 //! Startup for the K210 when the image runs straight from SRAM (no copy: .data is already in place).
 //!
-//! Hart 0: gp, sp, FPU on, .bss zeroed, trap vector set, then `main()`. Hart 1 parks in `wfi`
+//! Hart 0: gp, sp, FPU on, .bss zeroed (uncached, see below), trap vector set, then `main()`. Hart 1 parks in `wfi`
 //! (it only reaches `_start` when booted from flash; under ISP it stays in the ROM).
 //! The binary defines `#[no_mangle] fn main() -> !` and `#[no_mangle] fn trap_handler(mcause, mepc, mtval) -> !`
 //! (exceptions). Machine external interrupts go to `k210_external_irq()` (provided by the k210 crate,
@@ -24,8 +24,13 @@ _start:
     li t0, 0x2000           /* mstatus.FS = initial: FPU on */
     csrs mstatus, t0
     fscsr zero
+    /* zero .bss through the uncached alias (addr - 0x4000_0000): zeroing it through the cache would
+       leave dirty lines that a later eviction writes over DMA/KPU buffers the CPU filled uncached */
     la t0, _sbss
     la t1, _ebss
+    li t2, 0x40000000
+    sub t0, t0, t2
+    sub t1, t1, t2
 1:  bgeu t0, t1, 2f
     sd zero, 0(t0)
     addi t0, t0, 8

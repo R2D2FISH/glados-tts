@@ -192,6 +192,7 @@ pub fn serve(inbuf: &mut [u8], outbuf: &mut [u8], handler: &mut impl Handler) ->
             JUMP => {
                 reply(OK, JUMP, req.addr, &[]);
                 uarths::flush();
+                k210::delay_us(50_000); // let the host drop back to 115200 before the new image talks
                 unsafe { core::arch::asm!("fence.i", "jr {0}", in(reg) req.addr as usize, options(noreturn)) }
             }
             c if c >= 0x10 => {

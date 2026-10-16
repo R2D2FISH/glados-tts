@@ -64,3 +64,14 @@ macro_rules! println {
         let _ = writeln!($crate::uarths::Writer, $($arg)*);
     }};
 }
+
+/// Debug helper: "i:count" for every nonzero entry.
+pub fn print_list(v: &[u16]) {
+    use core::fmt::Write as _;
+    for (i, &c) in v.iter().enumerate() {
+        if c != 0 {
+            let _ = write!(Writer, "{i}:{c} ");
+        }
+    }
+    let _ = writeln!(Writer);
+}

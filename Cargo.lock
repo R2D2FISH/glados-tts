@@ -232,6 +232,15 @@ name = "k210-rt"
 version = "0.1.0"
 
 [[package]]
+name = "kputest"
+version = "0.1.0"
+dependencies = [
+ "dock",
+ "k210",
+ "k210-rt",
+]
+
+[[package]]
 name = "lcdtest"
 version = "0.1.0"
 dependencies = [

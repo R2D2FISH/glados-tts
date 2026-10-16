@@ -9,12 +9,14 @@ mod fpioa_table;
 pub mod gpiohs;
 pub mod i2s;
 pub mod irq;
+pub mod kpu;
 pub mod sysctl;
 pub mod sha256;
 pub mod spi;
 pub mod uarths;
 
 pub use fpioa_table::Function;
+pub use uarths::print_list;
 
 /// Cycle counter (CPU clock).
 #[inline(always)]

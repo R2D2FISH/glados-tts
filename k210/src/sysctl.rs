@@ -57,3 +57,23 @@ pub fn pll2_audio() -> u32 {
     s.pll2().modify(|_, w| w.out_en().set_bit());
     pll2_hz()
 }
+
+/// PLL1 = IN0 26 MHz * 46 / 3 = 398.67 MHz (VCO 1196 MHz): the KPU clock (MaixPy uses the same).
+/// The boot ROM leaves PLL1 off, and KPU register accesses stall without it.
+pub fn pll1_kpu() -> u32 {
+    let s = sysctl();
+    s.pll1().modify(|_, w| w.out_en().clear_bit().pwrd().clear_bit());
+    s.pll1().modify(|_, w| unsafe { w.clkr().bits(0).clkf().bits(45).clkod().bits(2).bwadj().bits(45).bypass().clear_bit() });
+    s.pll1().modify(|_, w| w.pwrd().set_bit());
+    crate::delay_us(1);
+    s.pll1().modify(|_, w| w.reset().clear_bit());
+    s.pll1().modify(|_, w| w.reset().set_bit());
+    crate::delay_us(1);
+    s.pll1().modify(|_, w| w.reset().clear_bit());
+    while s.pll_lock().read().pll_lock1().bits() & 1 == 0 {
+        s.pll_lock().modify(|_, w| w.pll_slip_clear1().set_bit());
+    }
+    s.pll1().modify(|_, w| w.out_en().set_bit());
+    let p = s.pll1().read();
+    (IN0_HZ as u64 * (p.clkf().bits() as u64 + 1) / ((p.clkr().bits() as u64 + 1) * (p.clkod().bits() as u64 + 1))) as u32
+}
