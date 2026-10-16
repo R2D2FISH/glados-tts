@@ -136,3 +136,22 @@ That's later; the TTS student comes first.
 - Faster link plan: a tiny Rust stage-2 loader (ROM-loaded at 115200 in < 1 s, then switches the UART to
   ~2 Mbaud, receives the image, jumps): first bare-metal Rust program.
 - FiLM run result: val metrics identical to the reg run (0.118 / 205c), but the user hears it as **audibly more expressive** -> keep `--film`. Next: adversarial prosody loss (user agreed), Rust firmware stack (plan proposed first).
+
+## Update 2026-10-15 night (session 2)
+- **Firmware repo: `~/machine-learning/tts/glados-k210`** (own git repo, Rust, user's choice; plan approved:
+  M0 toolchain, M1 hello, M2 boot2, M3 drivers, M4 SD file service, M5 own KPU driver + compiler, M6 TTS
+  runtime, M7 ASR/WiFi/Claude). rustup in ~/.rustup (`export PATH=~/.cargo/bin:$PATH`), target
+  riscv64gc-unknown-none-elf, svd2rust/form/cargo-binutils installed.
+  Done: M0, M1 (hello: cpu 390 MHz after ROM, UARTHS, GPIOHS LED), M2 (boot2 at 0x805F0000 + k210-link:
+  2 MB in 14 s at 2 Mbaud, CRC-checked; `k210d --boot2 target/boot2.bin --sram target/x.bin`, or
+  `client.py sram x.bin boot2.bin`), M3 started (SPI1 + embedded-sdmmc: card SDHC 7948 MB, 24 MHz,
+  read ~1 MB/s, write ~0.2 MB/s, verify ok).
+- **SD card:** ex-EdgeTX radio card. Raw image + files backed up in `~/hdd/machine-learning/tts/k210/sd_backup/`
+  (GLaDOS voice pack in `files/SOUNDS/en`: EdgeTX standard names, 16-bit mono 32 kHz; the user may want it
+  re-voiced with the new model). Reformatted MBR + FAT32 `MAIXSD` with /OUT, /MODELS. Holder is flaky
+  (no click, some corrosion): reseat if the card stops answering.
+- **Stage-1 spread metrics** (pred/teacher per-utterance spread; `tools/student/eval_ckpt.py`): epoch-6,
+  reg, FiLM all have F0 spread **0.71-0.73** (dur ~0.95, energy ~1.0): the flatness is pitch.
+- **Adversarial run** (`student/stage1_presets_adv`: FiLM warm start, `--noise 8 --adv 1 --fm 2 --lr 3e-4`):
+  F0 spread oscillates 0.72-1.04, dur MAE worsens 0.122 -> 0.178, sample diversity small (~18c). Every epoch
+  saved (`epoch_NN.pt`); previews of epochs 4/8/12 in `samples_epNN/`. Judge by ear.
