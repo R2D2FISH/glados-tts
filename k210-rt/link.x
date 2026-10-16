@@ -3,6 +3,7 @@
 INCLUDE memory.x
 ENTRY(_start)
 PROVIDE(_stack_size = 64K);
+PROVIDE(_stack1_size = 64K);
 
 SECTIONS
 {
@@ -25,6 +26,10 @@ SECTIONS
     .stack (NOLOAD) : ALIGN(16) {
         . += _stack_size;
         _stack_top = .;
+    } > RAM
+    .stack1 (NOLOAD) : ALIGN(16) {
+        . += _stack1_size;
+        _stack1_top = .;
     } > RAM
     _heap_start = .;
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr) }

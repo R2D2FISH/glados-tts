@@ -78,6 +78,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dualtest"
+version = "0.1.0"
+dependencies = [
+ "dock",
+ "k210",
+ "k210-rt",
+ "k210-sched",
+]
+
+[[package]]
 name = "embedded-graphics"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -230,6 +240,13 @@ dependencies = [
 [[package]]
 name = "k210-rt"
 version = "0.1.0"
+
+[[package]]
+name = "k210-sched"
+version = "0.1.0"
+dependencies = [
+ "k210-rt",
+]
 
 [[package]]
 name = "kpunet"

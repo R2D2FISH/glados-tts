@@ -1,10 +1,17 @@
-//! PLIC (SiFive layout, 0x0C00_0000) for hart 0 in M-mode, with a handler table. No nesting:
-//! a handler runs with interrupts off, then the source is completed.
+//! PLIC (SiFive layout, 0x0C00_0000) in M-mode, per hart (context 2 * hart), with one handler table
+//! shared by both harts: route each source to one hart by registering it there. No nesting: a
+//! handler runs with interrupts off, then the source is completed.
 use core::ptr::{read_volatile, write_volatile};
 
 const PLIC: usize = 0x0C00_0000;
 const SOURCES: usize = 66;
-const CTX: usize = 0; // hart 0, M-mode
+
+/// This hart's M-mode PLIC context.
+fn ctx() -> usize {
+    let h: usize;
+    unsafe { core::arch::asm!("csrr {0}, mhartid", out(reg) h) };
+    2 * h
+}
 
 /// PLIC source numbers (SDK plic.h).
 pub mod source {
@@ -26,31 +33,36 @@ fn r(off: usize) -> u32 {
     unsafe { read_volatile((PLIC + off) as *const u32) }
 }
 
-/// Disable every source for this hart, zero priorities and threshold, enable MEIE + MIE.
+/// Disable every source for this hart, zero its threshold, enable MEIE + MIE. On hart 0 also zero all
+/// priorities (call it there first).
 pub fn init() {
+    let c = ctx();
     for i in 0..(SOURCES + 31) / 32 {
-        w(0x2000 + 0x80 * CTX + 4 * i, 0);
+        w(0x2000 + 0x80 * c + 4 * i, 0);
     }
-    for s in 0..SOURCES {
-        w(4 * s, 0);
+    if c == 0 {
+        for s in 0..SOURCES {
+            w(4 * s, 0);
+        }
     }
-    w(0x20_0000 + 0x1000 * CTX, 0);
+    w(0x20_0000 + 0x1000 * c, 0);
     unsafe {
         core::arch::asm!("csrs mie, {0}", in(reg) 1usize << 11); // MEIE
         core::arch::asm!("csrs mstatus, {0}", in(reg) 1usize << 3); // MIE
     }
 }
 
-/// Install `handler` for `src` and enable it at `priority` (1..7).
+/// Install `handler` for `src` and enable it at `priority` (1..7) on the calling hart.
 pub fn register(src: usize, priority: u32, handler: fn()) {
     unsafe { (*core::ptr::addr_of_mut!(HANDLERS))[src] = Some(handler) };
     w(4 * src, priority);
-    let off = 0x2000 + 0x80 * CTX + 4 * (src / 32);
+    let off = 0x2000 + 0x80 * ctx() + 4 * (src / 32);
     w(off, r(off) | 1 << (src % 32));
 }
 
+/// Disable `src` on the calling hart.
 pub fn disable(src: usize) {
-    let off = 0x2000 + 0x80 * CTX + 4 * (src / 32);
+    let off = 0x2000 + 0x80 * ctx() + 4 * (src / 32);
     w(off, r(off) & !(1 << (src % 32)));
 }
 
@@ -67,14 +79,15 @@ pub fn free<T>(f: impl FnOnce() -> T) -> T {
 
 #[no_mangle]
 fn k210_external_irq() {
+    let c = ctx();
     loop {
-        let src = r(0x20_0004 + 0x1000 * CTX) as usize; // claim
+        let src = r(0x20_0004 + 0x1000 * c) as usize; // claim
         if src == 0 {
             break;
         }
         if let Some(h) = unsafe { (*core::ptr::addr_of!(HANDLERS)).get(src).copied().flatten() } {
             h();
         }
-        w(0x20_0004 + 0x1000 * CTX, src as u32); // complete
+        w(0x20_0004 + 0x1000 * c, src as u32); // complete
     }
 }

@@ -2,5 +2,8 @@
 name = "k210-rt"
 version = "0.1.0"
 edition = "2021"
-description = "Minimal startup for the K210 running from SRAM: hart 0 runs main, hart 1 parks"
+description = "Minimal startup for the K210 running from SRAM: hart 0 runs main, hart 1 waits for start_hart1"
 links = "k210-rt"
+
+[features]
+qemu = []
