@@ -127,9 +127,10 @@ def style_channels(frame_style, T):
 
 
 class PhonemeNet(nn.Module):
-    def __init__(self, dim=192, blocks=6, lstm=True, dur_dim=128, dur_blocks=3):
+    def __init__(self, dim=192, blocks=6, lstm=True, dur_dim=128, dur_blocks=3, dropout=0.0):
         super().__init__()
         self.dim = dim
+        self.p = dropout                            # training-only regularization, no inference cost
         self.emb = nn.Embedding(N_TOKENS, dim)
         self.enc = nn.Sequential(*[ConvBlock(dim, 'relu') for _ in range(blocks)])
         self.lstm = nn.LSTM(dim, dim // 2, batch_first=True, bidirectional=True) if lstm else None
@@ -141,7 +142,9 @@ class PhonemeNet(nn.Module):
         e = self.emb(tokens)
         if style_add is not None:
             e = e + style_add[:, None, :]
-        x = self.enc(e.transpose(1, 2))
+        x = e.transpose(1, 2)
+        for blk in self.enc:
+            x = F.dropout(blk(x), self.p, self.training)
         if self.lstm is not None:
             h = x.transpose(1, 2)
             if lengths is not None:
@@ -149,22 +152,26 @@ class PhonemeNet(nn.Module):
                 h = nn.utils.rnn.pad_packed_sequence(self.lstm(h)[0], batch_first=True, total_length=x.shape[-1])[0]
             else:
                 h = self.lstm(h)[0]
-            x = x + h.transpose(1, 2)
-        log_dur = self.dur_out(self.dur(self.dur_in(x))).squeeze(1)
+            x = x + F.dropout(h.transpose(1, 2), self.p, self.training)
+        d = F.dropout(self.dur_in(x), self.p, self.training)
+        for blk in self.dur:
+            d = F.dropout(blk(d), self.p, self.training)
+        log_dur = self.dur_out(d).squeeze(1)
         return x, log_dur                           # [N, dim, L], [N, L]
 
 
 class F0Net(nn.Module):
     """Aligned features -> (log-F0, voicing logit, energy) per frame. Accelerator."""
 
-    def __init__(self, in_dim=192, ch=128, blocks=4, block='rep', style_ch=0):
+    def __init__(self, in_dim=192, ch=128, blocks=4, block='rep', style_ch=0, dropout=0.0):
         super().__init__()
+        self.p = dropout
         self.inp = nn.Conv1d(in_dim + style_ch, ch, 1)
         self.blocks = nn.Sequential(*[make_block(ch, block) for _ in range(blocks)])
         self.out = nn.Conv1d(ch, F0_OUT, 1)
 
     def forward(self, aligned):
-        return self.out(self.blocks(self.inp(aligned)))
+        return self.out(self.blocks(self.inp(F.dropout(aligned, self.p, self.training))))
 
     def receptive_field(self):
         return 1 + 2 * len(self.blocks)

@@ -96,6 +96,8 @@ def main():
     ap.add_argument('--style', action='store_true', help='condition on the teacher style vectors (docs/SPEC.md, Style presets)')
     ap.add_argument('--keep', action='append', default=[], help='extra keep lists (e.g. the style slice)')
     ap.add_argument('--val', default='eval', help='validation manifest name')
+    ap.add_argument('--dropout', type=float, default=0.0, help='dropout in PhonemeNet (encoder + duration branch) and on F0Net inputs')
+    ap.add_argument('--wd', type=float, default=1e-4, help='AdamW weight decay')
     ap.add_argument('--preset-centroids', help='clustering.npz: condition on the preset centre, not the clip style')
     args = ap.parse_args()
     out = Path(args.out).expanduser()
@@ -118,11 +120,11 @@ def main():
           f'{sum(int(it.frames.sum()) for it in train) * args.hop / args.sr / 3600:.1f} h; loaded in {time.time() - t0:.0f} s', flush=True)
 
     device = torch.device(args.device)
-    phon = PhonemeNet().to(device)
-    f0net = F0Net(block=args.block, style_ch=STYLE_CH if args.style else 0).to(device)
+    phon = PhonemeNet(dropout=args.dropout).to(device)
+    f0net = F0Net(block=args.block, style_ch=STYLE_CH if args.style else 0, dropout=args.dropout).to(device)
     sproj = StyleProj().to(device) if args.style else None
     params = list(phon.parameters()) + list(f0net.parameters()) + (list(sproj.parameters()) if sproj else [])
-    opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=1e-4)
+    opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.wd)
     rng = np.random.default_rng(0)
     n_batches = len(batches(train, args.batch_frames, False, rng))
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=args.epochs * n_batches, pct_start=0.05)
