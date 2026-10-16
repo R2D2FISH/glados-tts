@@ -178,3 +178,26 @@ That's later; the TTS student comes first.
 - Future (user idea, not now): internet for the board without WiFi via SLIP/PPP over the USB serial link
   (K210 has no USB device controller, so no USB-Ethernet gadget); smoltcp on the board, NAT on the host.
 - WiFi antenna: not available yet; nothing needs it before M7.
+
+## Update 2026-10-16 (session 2, M5 start)
+- User on the GAN run: "wiggly ... being chased by the adversary": noise-driven wavers in the wrong places.
+  Root cause: the preset corpus teacher is deterministic (fixed noise seed per preset), so the noise had
+  nothing to model. Replaced by (1) frame position channels into F0Net (`--pos`: in-phoneme, log phoneme
+  length, in-word, in-phrase; separators close their segment) and (2) a multi-lag log-F0 difference loss
+  (`--shape`, lags 1/3/9). Run `student/stage1_presets_pos` (FiLM warm start, `--shape 3 --lr 5e-4`): dur
+  0.113 (best), F0 spread still ~0.72 at epoch 9; samples in its `samples/` for the user's ears.
+- LCD MADCTL 0xA0 = upright (user-checked).
+- **M5 (KPU) started.** `tools/k210/kpu.py`: nncase-0.2-derived quantizer with our own per-channel symmetric
+  weights (zp 128, scale folded into the per-channel BN multiplier; nncase's stretch divides by zero for
+  one-signed channels), AI SRAM layout, bit-exact simulator, 12-word encoder; `k210::kpu` runs a layer
+  (PLL1 = 398.67 MHz must be enabled, or KPU register accesses stall). `kputest`: 5 layer types (3x3,
+  depthwise, 1x1 on a 2-line-wide map, 2 weight loads, 4 ch/line) **bit-exact vs the simulator**, every run.
+  Recipes: `~/hdd/machine-learning/tts/k210/ref/{RECIPES,KPU_RECIPE}.md`.
+- **Cache rule (bit us):** the D-cache is not coherent with DMA/KPU. k210-rt now zeroes .bss through the
+  uncached alias (cached zeroing left dirty lines that evicted over uncached-filled buffers). DMA/KPU
+  buffers: CPU touches them only via `dmac::uncached()`. Expect the same between the two cores.
+- Next M5 steps: chained layers in AI SRAM; output by DMA (send_data_out, stream format to learn);
+  compile the deployed F0Net (folded RepDW + FiLM per preset + position channels) and compare board vs
+  PyTorch; the time-folding layout (rows with halos) for long utterances (H 4..256, W 4..512).
+- User ideas (future): Super Mario 64 on the K210 (core split logic/render, KPU for upscale/AA), a light
+  scheduler/concurrency layer (also for the TTS + Claude client).
