@@ -223,3 +223,18 @@ That's later; the TTS student comes first.
   stream is compact C*H*W, FIFO refilled on almost_empty).
 - Next: a compiled-net file on the SD card (words + blob + CPU-side scales/affines + max H), loaded by the
   runtime (M6 start). Real DecoderNet needs stage 2 first. Maybe QAT later if 15-20 cents is audible.
+
+## Update 2026-10-16 (session 3, cont.): SD model load, idle, stage 2 started
+- K210: `k210::idle()` (wfi) ends every firmware; fsd still polls the UART while serving. kpunet loads a
+  compiled net from `/MODELS/F0DEAD.KPN` (currently the sarcasm F0Net bundle, 631 KB in 661 ms), else its
+  built-in copy: 3/3 bit-exact. Board unplugged by the user overnight; restart k210d when it is back.
+- **Stage 2 running** (`tools/student/train_decoder.py`, out `~/hdd/machine-learning/tts/student/stage2`,
+  log `train.out` / `log.jsonl`): Pi config (24 kHz, hop 256), DecoderNet 256 ch x 12 RepDW blocks +
+  SpectralHead; frozen stage-1 PhonemeNet (stage1_presets_pos) with teacher durations, teacher F0 (unvoiced
+  gaps interpolated) / voicing (+-4 logit) / energy through smooth_f0. Mel L1 at 3 resolutions (x15
+  each); GAN from step 5000 (MPD 2/3/5/7/11 + MRD, LSGAN, feature matching x2; `tools/student/disc.py`,
+  bf16 discriminators). 1 s crops, batch 16, lr 2e-4 halving per 100k, 200k steps at ~2 steps/s with GAN
+  (GPU-bound at the 1600 MHz cap, checked: not the CPU/PCIe). Samples every 5k steps in
+  `samples/step_NNNNNN/` next to `samples/teacher/`. Audio cache (int16, 24 kHz) in
+  `~/hdd/machine-learning/tts/student/cache/`. Resumes from latest.pt if restarted with the same command.
+- Then: stage 3 (student durations + F0), and the K210 variant (16 kHz, hop 128) via --sr/--hop.

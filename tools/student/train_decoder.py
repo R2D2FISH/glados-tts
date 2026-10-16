@@ -1,0 +1,237 @@
+"""Stage 2: DecoderNet + SpectralHead on teacher features (docs/SPEC.md, Training stages).
+
+    python -m tools.student.train_decoder --out ~/hdd/machine-learning/tts/student/stage2 \
+        --stage1 ~/hdd/machine-learning/tts/student/stage1_presets_pos/best.pt
+
+Teacher forcing: the frozen stage-1 PhonemeNet (preset style) gives encoder features, length-regulated
+by the TEACHER durations; F0 / voicing / energy are the teacher's (unvoiced log-F0 interpolated across
+the gap, voicing as a +-4 logit, energy standardized), through smooth_f0 as at runtime. The decoder
+predicts log-magnitude + phase pairs, iSTFT makes audio. Losses: multi-resolution mel L1, then (after
+--gan-start steps) least-squares GAN with multi-period + multi-resolution discriminators and feature
+matching. Trains on random crops; validation renders whole eval utterances to <out>/samples.
+"""
+import argparse
+import json
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from scipy.io import wavfile
+
+from tools.student.data import Stats, load_split, use_preset_centroids
+from tools.student.disc import Discriminators, MelLoss, d_loss, fm_loss, g_loss
+from tools.student.model import DecoderNet, PhonemeNet, SpectralHead, StyleProj, istft_glue, smooth_f0
+from tools.student.k210_f0net import load as load_stage1
+
+
+def load_audio(items, render: Path, sr: int, cache: Path):
+    """utt -> int16 waveform at `sr`, cached in one .npy (+ offsets json) so restarts skip the HDD scan."""
+    idx_path = cache.with_suffix('.json')
+    if cache.exists() and idx_path.exists():
+        idx = json.loads(idx_path.read_text())
+        if all(it.utt in idx for it in items):
+            data = np.load(cache, mmap_mode='r')
+            return {u: data[a:b] for u, (a, b) in idx.items()}
+    import torchaudio.functional as AF
+    chunks, idx, pos = [], {}, 0
+    for i, it in enumerate(items):
+        file_sr, w = wavfile.read(render / 'wav' / f'{it.utt}.wav')
+        if file_sr != sr:
+            w = (AF.resample(torch.from_numpy(w.astype(np.float32)), file_sr, sr).clamp(-32768, 32767)).short().numpy()
+        chunks.append(w.astype(np.int16))
+        idx[it.utt] = (pos, pos + len(w))
+        pos += len(w)
+        if i % 2000 == 0:
+            print(f'audio {i}/{len(items)}', flush=True)
+    data = np.concatenate(chunks)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    np.save(cache, data)
+    idx_path.write_text(json.dumps(idx))
+    return {u: data[a:b] for u, (a, b) in idx.items()}
+
+
+def teacher_f0e(it, stats) -> torch.Tensor:
+    """[3, T]: log-F0 (unvoiced gaps interpolated), voicing logit, standardized energy; smoothed."""
+    v = it.voiced > 0
+    t = np.arange(len(v))
+    lf0 = np.interp(t, t[v], it.log_f0[v]) if v.any() else np.full(len(v), 5.0)
+    x = np.stack([lf0, np.where(v, 4.0, -4.0), (it.energy - stats.e_mean) / stats.e_std]).astype(np.float32)
+    return smooth_f0(torch.from_numpy(x)[None])[0]
+
+
+class Encoder:
+    """Frozen stage-1 PhonemeNet with the preset style: tokens -> aligned features at teacher durations."""
+
+    def __init__(self, phon, sproj, device):
+        self.phon, self.sproj, self.device = phon.to(device), sproj.to(device), device
+
+    @torch.no_grad()
+    def __call__(self, items):
+        n, L = len(items), max(len(it.tokens) for it in items)
+        tok = torch.zeros(n, L, dtype=torch.long)
+        for i, it in enumerate(items):
+            tok[i, :len(it.tokens)] = torch.from_numpy(it.tokens)
+        lens = torch.tensor([len(it.tokens) for it in items])
+        st = torch.from_numpy(np.stack([it.style for it in items])).to(self.device)
+        s_phon, _ = self.sproj(st)
+        feats, _ = self.phon(tok.to(self.device), lens, s_phon, self.sproj.films(st).get('dur'))
+        return [torch.repeat_interleave(feats[i, :, :len(it.tokens)], torch.from_numpy(it.frames).to(self.device), dim=-1)
+                for i, it in enumerate(items)]
+
+
+def synth(dec, head, aligned, f0e, hop, length=None):
+    return istft_glue(head(dec(aligned, f0e)), hop, length=length)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--stage1', required=True, help='stage-1 checkpoint (PhonemeNet, StyleProj, stats)')
+    ap.add_argument('--work', default='corpus_work')
+    ap.add_argument('--train', default='presets_train')
+    ap.add_argument('--val', default='presets_eval')
+    ap.add_argument('--keep', default='corpus_work/render_presets/keep.txt')
+    ap.add_argument('--sr', type=int, default=24000)
+    ap.add_argument('--hop', type=int, default=256)
+    ap.add_argument('--ch', type=int, default=256)
+    ap.add_argument('--blocks', type=int, default=12)
+    ap.add_argument('--seg', type=int, default=96, help='training crop, frames')
+    ap.add_argument('--batch', type=int, default=16)
+    ap.add_argument('--steps', type=int, default=200000)
+    ap.add_argument('--gan-start', type=int, default=5000)
+    ap.add_argument('--lr', type=float, default=2e-4)
+    ap.add_argument('--mel-w', type=float, default=15.0, help='per mel resolution (3 of them)')
+    ap.add_argument('--fm-w', type=float, default=2.0)
+    ap.add_argument('--val-every', type=int, default=5000)
+    ap.add_argument('--device', default='cuda')
+    args = ap.parse_args()
+    out = Path(args.out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    (out / 'config.json').write_text(json.dumps(vars(args), indent=1))
+    dev = torch.device(args.device)
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
+
+    cfg1, phon, _, sproj = load_stage1(args.stage1)        # sets the preset centroids (style = preset centre)
+    work = Path(args.work)
+    keep = Path(args.keep)
+    train = load_split(work / 'render', [work / 'manifests' / f'{args.train}.jsonl'], keep, args.sr, args.hop)
+    val = load_split(work / 'render', [work / 'manifests' / f'{args.val}.jsonl'], keep, args.sr, args.hop)
+    stats = Stats.__new__(Stats); stats.e_mean, stats.e_std = cfg1['stats']['e_mean'], cfg1['stats']['e_std']
+    train = [it for it in train if int(it.frames.sum()) >= args.seg]
+    print(f'train {len(train)} val {len(val)}', flush=True)
+    audio = load_audio(train + val, work / 'render', args.sr,
+                       Path('~/hdd/machine-learning/tts/student/cache').expanduser() / f'audio_{args.train}_{args.sr}.npy')
+    f0e_cache = {}
+
+    enc = Encoder(phon, sproj, dev)
+    dec = DecoderNet(ch=args.ch, blocks=args.blocks).to(dev)
+    head = SpectralHead(ch=args.ch).to(dev)
+    disc = Discriminators().to(dev)
+    mel = MelLoss(args.sr).to(dev)
+    opt_g = torch.optim.AdamW(list(dec.parameters()) + list(head.parameters()), args.lr, betas=(0.8, 0.99))
+    opt_d = torch.optim.AdamW(disc.parameters(), args.lr, betas=(0.8, 0.99))
+    step = 0
+    if (out / 'latest.pt').exists():
+        ck = torch.load(out / 'latest.pt', map_location=dev, weights_only=False)
+        dec.load_state_dict(ck['dec']); head.load_state_dict(ck['head']); disc.load_state_dict(ck['disc'])
+        opt_g.load_state_dict(ck['opt_g']); opt_d.load_state_dict(ck['opt_d']); step = ck['step']
+        print(f'resumed at step {step}', flush=True)
+    decay = lambda s: 0.5 ** (s / 100000)                  # halve every 100k steps
+    rng = np.random.default_rng(step)
+    hop, seg, half = args.hop, args.seg, args.hop // 2
+    seg_len = (seg - 1) * hop
+    log = open(out / 'log.jsonl', 'a')
+    t0, acc = time.time(), {}
+
+    def f0e_of(it):
+        if it.utt not in f0e_cache:
+            f0e_cache[it.utt] = teacher_f0e(it, stats)
+        return f0e_cache[it.utt]
+
+    while step < args.steps:
+        items = [train[i] for i in rng.integers(len(train), size=args.batch)]
+        aligned = enc(items)
+        xs, fs, ys = [], [], []
+        for it, a in zip(items, aligned):
+            T = a.shape[-1]
+            s = int(rng.integers(T - seg + 1))
+            xs.append(a[:, s:s + seg])
+            fs.append(f0e_of(it)[:, s:s + seg])
+            w = audio[it.utt]
+            a0 = s * hop + half
+            y = np.zeros(seg_len, np.float32)
+            chunk = w[a0:a0 + seg_len]
+            y[:len(chunk)] = chunk / 32768.0
+            ys.append(torch.from_numpy(y))
+        x, f, y = torch.stack(xs), torch.stack(fs).to(dev), torch.stack(ys).to(dev)[:, None]
+        for g in opt_g.param_groups + opt_d.param_groups:
+            g['lr'] = args.lr * decay(step)
+        y_hat = synth(dec, head, x, f, hop, seg_len)[:, None]
+        gan = step >= args.gan_start
+        if gan:
+            opt_d.zero_grad(set_to_none=True)
+            ld = d_loss(disc(y), disc(y_hat.detach()))
+            ld.backward()
+            torch.nn.utils.clip_grad_norm_(disc.parameters(), 100.0)
+            opt_d.step()
+        lm = mel(y_hat.squeeze(1), y.squeeze(1))
+        loss = args.mel_w * lm
+        if gan:
+            real, fake = disc(y), disc(y_hat)
+            lg, lf = g_loss(fake), fm_loss(real, fake)
+            loss = loss + lg + args.fm_w * lf
+        opt_g.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(list(dec.parameters()) + list(head.parameters()), 100.0)
+        opt_g.step()
+        step += 1
+        for k, v in (('mel', lm), ) + ((('d', ld), ('g', lg), ('fm', lf)) if gan else ()):
+            acc[k] = acc.get(k, 0.0) + float(v.detach())
+        acc['n'] = acc.get('n', 0) + 1
+        if step % 200 == 0:
+            rec = {'step': step, 'sec': round(time.time() - t0, 1), **{k: round(v / acc['n'], 4) for k, v in acc.items() if k != 'n'}}
+            print(rec, flush=True)
+            log.write(json.dumps(rec) + '\n'); log.flush()
+            acc, t0 = {}, time.time()
+        if step % args.val_every == 0 or step == args.steps:
+            validate(dec, head, enc, val, f0e_of, audio, mel, args, out, step, log)
+            state = {'dec': dec.state_dict(), 'head': head.state_dict(), 'disc': disc.state_dict(),
+                     'opt_g': opt_g.state_dict(), 'opt_d': opt_d.state_dict(), 'step': step,
+                     'config': vars(args), 'stats': cfg1['stats']}
+            torch.save(state, out / 'latest.pt')
+            if step % (4 * args.val_every) == 0:
+                torch.save({k: state[k] for k in ('dec', 'head', 'step', 'config', 'stats')}, out / f'step_{step:06d}.pt')
+
+
+@torch.no_grad()
+def validate(dec, head, enc, val, f0e_of, audio, mel, args, out, step, log, n=40, n_wav=6):
+    dec.eval(); head.eval()
+    hop, half = args.hop, args.hop // 2
+    sd = out / 'samples' / f'step_{step:06d}'
+    sd.mkdir(parents=True, exist_ok=True)
+    # spread the listening set over the presets
+    picks = sorted(val, key=lambda it: it.utt)[:: max(1, len(val) // n)][:n]
+    losses = []
+    for i, it in enumerate(picks):
+        a = enc([it])[0][None]
+        T = a.shape[-1]
+        y_hat = synth(dec, head, a, f0e_of(it)[None].to(a.device), hop, (T - 1) * hop)[0]
+        w = audio[it.utt][half:half + (T - 1) * hop] / 32768.0
+        y = torch.zeros_like(y_hat); y[:len(w)] = torch.from_numpy(np.asarray(w, np.float32))
+        losses.append(float(mel(y_hat[None], y[None])))
+        if i < n_wav:
+            wavfile.write(sd / f'{it.utt}_student.wav', args.sr, (y_hat.clamp(-1, 1).cpu().numpy() * 32767).astype(np.int16))
+            if not (out / 'samples' / 'teacher' / f'{it.utt}.wav').exists():
+                (out / 'samples' / 'teacher').mkdir(parents=True, exist_ok=True)
+                wavfile.write(out / 'samples' / 'teacher' / f'{it.utt}.wav', args.sr, (y.cpu().numpy() * 32767).astype(np.int16))
+    rec = {'step': step, 'val_mel': round(float(np.mean(losses)), 4)}
+    print('VAL', rec, flush=True)
+    log.write(json.dumps(rec) + '\n'); log.flush()
+    dec.train(); head.train()
+
+
+if __name__ == '__main__':
+    main()

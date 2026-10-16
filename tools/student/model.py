@@ -324,13 +324,13 @@ def smooth_f0(f0e, taps=7, voicing_taps=5):
     return torch.cat([lf0, v, f0e[:, 2:]], 1)
 
 
-def istft_glue(head, hop, bins=N_BINS):
+def istft_glue(head, hop, bins=N_BINS, length=None):
     logmag, cos, sin = head.split(bins, dim=1)
     norm = torch.sqrt(cos ** 2 + sin ** 2).clamp(min=1e-6)
     spec = torch.exp(logmag.clamp(max=8)) * torch.complex(cos / norm, sin / norm)
     if bins != N_BINS:     # fewer bins on the K210 if the float head is too slow: zero-fill the top
         spec = F.pad(spec, (0, 0, 0, N_BINS - bins))
-    return torch.istft(spec, N_FFT, hop_length=hop, window=torch.hann_window(N_FFT, device=head.device))
+    return torch.istft(spec, N_FFT, hop_length=hop, window=torch.hann_window(N_FFT, device=head.device), length=length)
 
 
 class Student(nn.Module):
