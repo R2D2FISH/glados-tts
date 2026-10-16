@@ -74,7 +74,9 @@ def render_styletts2(manifest: Path, out: Path, checkpoint: str, config: str, re
             scale = None
             if 'hawaiian' in (row.get('tags') or []):
                 scale = token_scale(row['phonemes'], hawaiian_spans(fe, row['text'], row['phonemes']), shape)
-            if fixed_noise is not None:
+            if row.get('noise_seed') is not None:
+                teacher.rng.manual_seed(int(row['noise_seed']))     # a preset's own fixed noise
+            elif fixed_noise is not None:
                 # the same diffusion noise for every utterance: prosody stays text-driven
                 # (beta) but becomes a consistent, learnable function of the text
                 teacher.rng.manual_seed(int(fixed_noise))
@@ -84,6 +86,8 @@ def render_styletts2(manifest: Path, out: Path, checkpoint: str, config: str, re
             audio, feat = teacher.synthesize(row['text'], row['phonemes'], features=True, token_scale=scale, ref_s=ref_s)
             if row.get('style') is not None:
                 feat['style_cluster'] = np.int16(row['style'])
+            if row.get('preset') is not None:
+                feat['preset'] = np.int16(row['preset'])
             write_wav(out / 'wav' / f'{utt}.wav', teacher.sample_rate,
                       (np.clip(audio, -1, 1) * 32767).astype(np.int16))
             np.savez_compressed(out / 'feat' / f'{utt}.npz', **feat)
