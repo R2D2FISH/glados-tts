@@ -1,0 +1,8 @@
+[package]
+name = "k210-link"
+version = "0.1.0"
+edition = "2021"
+description = "Framed, CRC-checked host link over UARTHS (shared by boot2 and the firmware)"
+
+[dependencies]
+k210 = { path = "../k210" }

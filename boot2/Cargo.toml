@@ -1,0 +1,10 @@
+[package]
+name = "boot2"
+version = "0.1.0"
+edition = "2021"
+description = "Stage-2 loader: ROM-loaded at 115200, then serves the k210-link memory protocol at up to 2 Mbaud"
+
+[dependencies]
+k210 = { path = "../k210" }
+k210-rt = { path = "../k210-rt" }
+k210-link = { path = "../k210-link" }
