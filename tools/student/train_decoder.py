@@ -82,6 +82,56 @@ class Encoder:
                 for i, it in enumerate(items)]
 
 
+@torch.no_grad()
+def expand_from(ck, dec, head):
+    """Warm start a wider/deeper DecoderNet + head from a smaller trained one (Net2Net style).
+    Width is exact: old channels keep their weights, new channels get fresh incoming weights and zero
+    outgoing weights (pointwise columns, head columns), so the old function is unchanged at step 0.
+    Depth is near-identity: the extra blocks are spread evenly between the old ones, with its conv branches'
+    BN scales at 0 and identity branches at 1, so it passes its input through up to the extra leaky
+    ReLU on negatives and BatchNorm's batch statistics."""
+    old_sd, new_sd = ck['dec'], dec.state_dict()
+    blocks = [m for m in list(dec.a) + list(dec.b)]
+    names = [f'a.{i}' for i in range(len(dec.a))] + [f'b.{i}' for i in range(len(dec.b))]
+    n_old = len({k.split('.')[1] + k.split('.')[0] for k in old_sd if k[:2] in ('a.', 'b.')})
+    half = n_old // 2
+    old_names = [f'a.{i}' for i in range(half)] + [f'b.{i}' for i in range(n_old - half)]
+    extra = len(blocks) - n_old
+    assert extra >= 0, 'fewer new blocks than old ones'
+    after = {(j + 1) * n_old // extra for j in range(extra)} if extra else set()   # old-block counts
+    slots = []                                           # new block index -> old block name or None
+    for i, nm in enumerate(old_names):
+        slots.append(nm)
+        if i + 1 in after:
+            slots.append(None)
+
+    def put(dst, src):                                   # copy the overlapping corner
+        idx = tuple(slice(0, n) for n in src.shape)
+        dst[idx] = src
+    for name, src_name in zip(names, slots):
+        blk = dict(blocks[names.index(name)].named_parameters()) | dict(blocks[names.index(name)].named_buffers())
+        if src_name is None:
+            for bn in ('dw3_bn', 'dw1_bn', 'pw_bn'):
+                blk[f'{bn}.weight'].zero_(); blk[f'{bn}.bias'].zero_()
+            for bn in ('dw_id', 'pw_id'):
+                blk[f'{bn}.weight'].fill_(1); blk[f'{bn}.bias'].zero_()
+            continue
+        for k, t in blk.items():
+            src = old_sd.get(f'{src_name}.{k}')
+            if src is None or t.dim() == 0:
+                continue
+            if k == 'pw.weight':
+                t[:src.shape[0], src.shape[1]:] = 0      # old outputs ignore the new channels
+            put(t, src)
+    put(new_sd['inp.weight'], old_sd['inp.weight']); put(new_sd['inp.bias'], old_sd['inp.bias'])
+    w = head.proj.weight
+    old_w = ck['head']['proj.weight']
+    w[:, old_w.shape[1]:] = 0
+    put(w, old_w)
+    head.proj.bias.copy_(ck['head']['proj.bias'])
+    print(f'expanded {n_old} -> {len(blocks)} blocks: ' + ' '.join(s or 'NEW' for s in slots), flush=True)
+
+
 def synth(dec, head, aligned, f0e, hop, length=None):
     return istft_glue(head(dec(aligned, f0e)), hop, length=length)
 
@@ -106,6 +156,7 @@ def main():
     ap.add_argument('--mel-w', type=float, default=15.0, help='per mel resolution (3 of them)')
     ap.add_argument('--fm-w', type=float, default=2.0)
     ap.add_argument('--val-every', type=int, default=5000)
+    ap.add_argument('--expand', help='warm start from a smaller stage-2 latest.pt (decoder widened/deepened, discriminators reused)')
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
     out = Path(args.out).expanduser()
@@ -139,6 +190,10 @@ def main():
         dec.load_state_dict(ck['dec']); head.load_state_dict(ck['head']); disc.load_state_dict(ck['disc'])
         opt_g.load_state_dict(ck['opt_g']); opt_d.load_state_dict(ck['opt_d']); step = ck['step']
         print(f'resumed at step {step}', flush=True)
+    elif args.expand:
+        ck = torch.load(Path(args.expand).expanduser(), map_location=dev, weights_only=False)
+        expand_from(ck, dec, head)
+        disc.load_state_dict(ck['disc']); opt_d.load_state_dict(ck['opt_d'])
     decay = lambda s: 0.5 ** (s / 100000)                  # halve every 100k steps
     rng = np.random.default_rng(step)
     hop, seg, half = args.hop, args.seg, args.hop // 2
