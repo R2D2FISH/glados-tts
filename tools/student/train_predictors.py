@@ -39,12 +39,12 @@ def masks(b, device):
     return tm, fm
 
 
-def step(phon, f0net, b, device, sproj=None):
+def step(phon, f0net, b, device, sproj=None, noise=None):
     b = {k: v.to(device) for k, v in b.items()}
     tm, fm = masks(b, device)
     s_phon, s_frame = sproj(b['style']) if sproj is not None else (None, None)
     films = sproj.films(b['style']) if sproj is not None else {}
-    feats, log_dur = phon(b['tokens'], b['tok_len'], s_phon, films.get('dur'))
+    feats, log_dur = phon(b['tokens'], b['tok_len'], s_phon, films.get('dur'), noise)
     aligned = regulate(feats, b['frames'], b['frame_len'])
     if s_frame is not None:
         aligned = torch.cat([aligned, style_channels(s_frame, aligned.shape[-1])], 1)
@@ -65,7 +65,19 @@ def step(phon, f0net, b, device, sproj=None):
     both = vm * (vlogit > 0).float()
     cents = 1200 / math.log(2) * (lf0 - b['log_f0'])
     metrics['f0_rmse_cents'] = math.sqrt(((cents ** 2) * both).sum().item() / max(1.0, both.sum().item()))
-    return losses, metrics
+    # expressiveness: per-utterance spread of the prediction vs the teacher's (1.0 = as lively)
+    metrics['f0_spread_ratio'] = (_spread(lf0, vm) / _spread(b['log_f0'], vm).clamp(min=1e-4)).mean().item()
+    metrics['dur_spread_ratio'] = (_spread(log_dur, tm) / _spread(b['log_dur'], tm).clamp(min=1e-4)).mean().item()
+    metrics['en_spread_ratio'] = (_spread(en, fm) / _spread(b['energy'], fm).clamp(min=1e-4)).mean().item()
+    aux = {'b': b, 'tm': tm, 'fm': fm, 'vm': vm, 'feats': feats, 'aligned': aligned, 'log_dur': log_dur,
+           'lf0': lf0, 'en': en}
+    return losses, metrics, aux
+
+
+def _spread(x, m):
+    n = m.sum(1).clamp(min=1)
+    mu = (x * m).sum(1) / n
+    return (((x - mu[:, None]) ** 2 * m).sum(1) / n).sqrt()
 
 
 def evaluate(phon, f0net, items, stats, device, batch_frames, sproj=None):
@@ -73,7 +85,15 @@ def evaluate(phon, f0net, items, stats, device, batch_frames, sproj=None):
     agg, n = {}, 0
     with torch.no_grad():
         for idx in batches(items, batch_frames, False, np.random.default_rng(0)):
-            losses, m = step(phon, f0net, collate([items[i] for i in idx], stats), device, sproj)
+            b = collate([items[i] for i in idx], stats)
+            g = torch.Generator().manual_seed(len(agg) + n)
+            z = torch.randn(len(idx), phon.noise.in_features, generator=g).to(device) if phon.noise is not None else None
+            losses, m, aux = step(phon, f0net, b, device, sproj, z)
+            if z is not None:      # sample diversity: a second noise draw, F0 difference in cents
+                _, _, aux2 = step(phon, f0net, b, device, sproj, torch.randn_like(z))
+                vm = aux['vm']
+                m['f0_div_cents'] = (1200 / math.log(2) * ((aux['lf0'] - aux2['lf0']).abs() * vm).sum() / vm.sum().clamp(min=1)).item()
+                m['dur_div_log'] = (((aux['log_dur'] - aux2['log_dur']).abs() * aux['tm']).sum() / aux['tm'].sum()).item()
             w = len(idx)
             for k, v in {**{f'loss_{k}': v.item() for k, v in losses.items()}, **m}.items():
                 agg[k] = agg.get(k, 0) + v * w
@@ -99,6 +119,11 @@ def main():
     ap.add_argument('--val', default='eval', help='validation manifest name')
     ap.add_argument('--dropout', type=float, default=0.0, help='dropout in PhonemeNet (encoder + duration branch) and on F0Net inputs')
     ap.add_argument('--film', action='store_true', help='per-block FiLM from the style (F0Net + duration branch); folds into per-preset weights')
+    ap.add_argument('--noise', type=int, default=0, help='per-utterance noise dim into PhonemeNet (for --adv)')
+    ap.add_argument('--adv', type=float, default=0.0, help='adversarial loss weight (0 = off)')
+    ap.add_argument('--fm', type=float, default=2.0, help='feature-matching weight (with --adv)')
+    ap.add_argument('--rec', type=float, default=1.0, help='weight of the L1 dur/F0/energy losses')
+    ap.add_argument('--init', help='warm-start checkpoint (missing keys, e.g. the noise layer, stay fresh)')
     ap.add_argument('--wd', type=float, default=1e-4, help='AdamW weight decay')
     ap.add_argument('--preset-centroids', help='clustering.npz: condition on the preset centre, not the clip style')
     args = ap.parse_args()
@@ -122,12 +147,23 @@ def main():
           f'{sum(int(it.frames.sum()) for it in train) * args.hop / args.sr / 3600:.1f} h; loaded in {time.time() - t0:.0f} s', flush=True)
 
     device = torch.device(args.device)
-    phon = PhonemeNet(dropout=args.dropout).to(device)
+    phon = PhonemeNet(dropout=args.dropout, noise_dim=args.noise).to(device)
     f0net = F0Net(block=args.block, style_ch=STYLE_CH if args.style else 0, dropout=args.dropout).to(device)
     film = dict(film_f0=(len(f0net.blocks), f0net.inp.out_channels), film_dur=(len(phon.dur), phon.dur_in.out_channels)) if args.film else {}
     sproj = StyleProj(**film).to(device) if args.style else None
+    if args.init:
+        ck = torch.load(Path(args.init).expanduser(), map_location=device, weights_only=False)
+        print('init', args.init, phon.load_state_dict(ck['phoneme'], strict=False), f0net.load_state_dict(ck['f0']),
+              sproj.load_state_dict(ck['style_proj']) if sproj else '', flush=True)
     params = list(phon.parameters()) + list(f0net.parameters()) + (list(sproj.parameters()) if sproj else [])
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.wd)
+    if args.adv:
+        from tools.student import adv
+        cond_f = f0net.inp.in_channels
+        d_f0 = adv.MultiScaleD(2, cond_f).to(device)
+        d_dur = adv.MultiScaleD(1, phon.dim, scales=(1, 2)).to(device)
+        d_params = list(d_f0.parameters()) + list(d_dur.parameters())
+        d_opt = torch.optim.AdamW(d_params, lr=2e-4, betas=(0.5, 0.9), weight_decay=1e-4)
     rng = np.random.default_rng(0)
     n_batches = len(batches(train, args.batch_frames, False, rng))
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=args.epochs * n_batches, pct_start=0.05)
@@ -139,8 +175,24 @@ def main():
         te = time.time()
         tot = {}
         for idx in batches(train, args.batch_frames, True, rng):
-            losses, _ = step(phon, f0net, collate([train[i] for i in idx], stats), device, sproj)
-            loss = losses['dur'] + losses['f0'] + losses['voicing'] + losses['energy']
+            losses, _, aux = step(phon, f0net, collate([train[i] for i in idx], stats), device, sproj)
+            loss = args.rec * (losses['dur'] + losses['f0'] + losses['energy']) + losses['voicing']
+            if args.adv:
+                b, fm_, tm = aux['b'], aux['fm'], aux['tm']
+                cond_f, cond_d = aux['aligned'].detach(), aux['feats'].detach()
+                real_c = adv.contour_input(b['log_f0'], b['energy'], b['voiced'], fm_)
+                fake_c = adv.contour_input(aux['lf0'], aux['en'], b['voiced'], fm_)
+                real_d, fake_d = (b['log_dur'] * tm)[:, None], (aux['log_dur'] * tm)[:, None]
+                # discriminator step
+                dl = adv.d_loss(d_f0(real_c, cond_f, fm_[:, None]), d_f0(fake_c.detach(), cond_f, fm_[:, None])) + \
+                     adv.d_loss(d_dur(real_d, cond_d, tm[:, None]), d_dur(fake_d.detach(), cond_d, tm[:, None]))
+                d_opt.zero_grad(set_to_none=True); dl.backward(); d_opt.step()
+                # generator terms
+                a1, f1 = adv.g_loss(d_f0(real_c, cond_f, fm_[:, None]), d_f0(fake_c, cond_f, fm_[:, None]))
+                a2, f2 = adv.g_loss(d_dur(real_d, cond_d, tm[:, None]), d_dur(fake_d, cond_d, tm[:, None]))
+                loss = loss + args.adv * (a1 + a2) + args.fm * (f1 + f2)
+                for k, v in (('d', dl), ('g_adv', a1 + a2), ('g_fm', f1 + f2)):
+                    losses[k] = v.detach()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0)
@@ -153,7 +205,13 @@ def main():
                'val': {k: round(x, 4) for k, x in v.items()}}
         log.write(json.dumps(rec) + '\n'); log.flush()
         print(f"epoch {epoch}: train {rec['train']} | val dur {v['dur_mae_log']:.3f} f0 {v['f0_rmse_cents']:.0f}c "
-              f"voicing {v['voicing_acc']:.3f} energy {v['energy_mae']:.3f} ({rec['sec']} s)", flush=True)
+              f"voicing {v['voicing_acc']:.3f} energy {v['energy_mae']:.3f} | spread f0 {v['f0_spread_ratio']:.2f} "
+              f"dur {v['dur_spread_ratio']:.2f} en {v['en_spread_ratio']:.2f}"
+              + (f" | div f0 {v['f0_div_cents']:.0f}c dur {v['dur_div_log']:.3f}" if 'f0_div_cents' in v else '')
+              + f" ({rec['sec']} s)", flush=True)
+        if args.adv:      # L1 scores get worse by design: keep every epoch, pick by ear
+            torch.save({'phoneme': phon.state_dict(), 'f0': f0net.state_dict(), 'config': cfg, 'epoch': epoch, 'val': v,
+                        'style_proj': sproj.state_dict() if sproj else None}, out / f'epoch_{epoch:02d}.pt')
         state = {'phoneme': phon.state_dict(), 'f0': f0net.state_dict(), 'config': cfg, 'epoch': epoch, 'val': v,
                  'style_proj': sproj.state_dict() if sproj else None}
         torch.save(state, out / 'latest.pt')

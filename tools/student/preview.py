@@ -58,7 +58,7 @@ def main():
     use_preset_centroids(cfg['preset_centroids'])
     cents = sdata.CENTROIDS
     device = torch.device(args.device)
-    phon, f0net = PhonemeNet().to(device), F0Net(block=cfg['block'], style_ch=STYLE_CH).to(device)
+    phon, f0net = PhonemeNet(noise_dim=cfg.get('noise', 0)).to(device), F0Net(block=cfg['block'], style_ch=STYLE_CH).to(device)
     film = dict(film_f0=(len(f0net.blocks), f0net.inp.out_channels), film_dur=(len(phon.dur), phon.dur_in.out_channels)) if cfg.get('film') else {}
     sproj = StyleProj(**film).to(device)
     phon.load_state_dict(ck['phoneme']); f0net.load_state_dict(ck['f0']); sproj.load_state_dict(ck['style_proj'])

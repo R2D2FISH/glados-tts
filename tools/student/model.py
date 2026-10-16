@@ -167,9 +167,11 @@ def style_channels(frame_style, T):
 
 
 class PhonemeNet(nn.Module):
-    def __init__(self, dim=192, blocks=6, lstm=True, dur_dim=128, dur_blocks=3, dropout=0.0):
+    def __init__(self, dim=192, blocks=6, lstm=True, dur_dim=128, dur_blocks=3, dropout=0.0, noise_dim=0):
         super().__init__()
         self.dim = dim
+        # per-utterance noise (adversarial training): CPU side only, the accelerator nets never see it
+        self.noise = nn.Linear(noise_dim, dim) if noise_dim else None
         self.p = dropout                            # training-only regularization, no inference cost
         self.emb = nn.Embedding(N_TOKENS, dim)
         self.enc = nn.Sequential(*[ConvBlock(dim, 'relu') for _ in range(blocks)])
@@ -178,8 +180,11 @@ class PhonemeNet(nn.Module):
         self.dur = nn.Sequential(*[ConvBlock(dur_dim, 'relu') for _ in range(dur_blocks)])
         self.dur_out = nn.Conv1d(dur_dim, 1, 1)
 
-    def forward(self, tokens, lengths=None, style_add=None, film=None):   # [N, L] int64, [N, dim]
+    def forward(self, tokens, lengths=None, style_add=None, film=None, noise=None):   # [N, L] int64, [N, dim]
         e = self.emb(tokens)
+        if self.noise is not None:
+            z = noise if noise is not None else torch.randn(tokens.shape[0], self.noise.in_features, device=tokens.device)
+            e = e + self.noise(z)[:, None, :]
         if style_add is not None:
             e = e + style_add[:, None, :]
         x = e.transpose(1, 2)

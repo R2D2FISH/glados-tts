@@ -153,11 +153,15 @@ def serve(board):
                     resp = board.exec_raw(req['code'], req.get('timeout', 30))
                 elif req['cmd'] == 'log':
                     resp = {'out': bytes(board.log[sent:]).decode(errors='replace')}
+                    sent = len(board.log)
+                elif req['cmd'] == 'send':
+                    board.s.write(req['data'].encode('latin-1')); board.pump(req.get('wait', 0.3)); resp = {'ok': True}
                 elif req['cmd'] == 'sram':
                     board.sram_boot(open(req['path'], 'rb').read()); board.pump(2); resp = {'ok': True}
                 else:
                     resp = {'error': 'unknown cmd'}
-                sent = len(board.log)
+                if req['cmd'] == 'exec':
+                    sent = len(board.log)      # exec returns its own output
             conn.sendall((json.dumps(resp) + '\n').encode())
 
 
