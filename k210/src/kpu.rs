@@ -31,6 +31,46 @@ pub fn init() -> u32 {
     hz
 }
 
+/// AI SRAM map layout for width `w`: (channels per 64-byte line, lines per row, byte pitch between
+/// the channels sharing a line).
+pub const fn layout(w: usize) -> (usize, usize, usize) {
+    if w <= 16 {
+        (4, 1, 16)
+    } else if w <= 32 {
+        (2, 1, 32)
+    } else {
+        (1, w.div_ceil(64), 64)
+    }
+}
+
+/// Lines taken by a [c, h, w] map.
+pub const fn map_lines(c: usize, h: usize, w: usize) -> usize {
+    let (g, row_len, _) = layout(w);
+    let per = if c < g { c } else { g };
+    row_len * h * c.div_ceil(per)
+}
+
+/// Byte offset of (channel, y, x) in a map of height `h`, width `w`.
+pub const fn offset(c: usize, y: usize, x: usize, h: usize, w: usize) -> usize {
+    let (g, row_len, pitch) = layout(w);
+    (c / g) * row_len * h * 64 + (c % g) * pitch + y * row_len * 64 + x
+}
+
+/// A compiled layer run at map height `h` (at most the compiled height, so the maps keep their
+/// compiled AI SRAM addresses): patches the height, the per-channel line strides and the DMA sizes.
+pub fn with_height(words: &[u64; 12], h: usize) -> [u64; 12] {
+    let mut w = *words;
+    let h = h as u64;
+    let wid = (w[3] & 0x3ff) + 1;
+    let c_out = ((w[2] >> 32) & 0x3ff) + 1;
+    let (rl_in, rl_out) = ((w[7] >> 16) & 0xf, (w[8] >> 16) & 0xf);
+    w[3] = (w[3] & !(0x1ff << 10) & !(0x1ff << 42)) | (h - 1) << 10 | (h - 1) << 42;
+    w[7] = (w[7] & !0x7fff) | rl_in * h;
+    w[8] = (w[8] & !0x7fff) | rl_out * h;
+    w[11] = (w[11] & 0xffff) | (wid * h - 1) << 16 | (wid * h * c_out - 1) << 32;
+    w
+}
+
 /// Pointer to AI SRAM line `line` (uncached).
 pub fn line_ptr(line: usize) -> *mut u8 {
     (AI_RAM + line * 64) as *mut u8
