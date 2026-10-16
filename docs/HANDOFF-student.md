@@ -135,3 +135,4 @@ That's later; the TTS student comes first.
 - **User: on-device code must be bare-metal Rust (C acceptable), no MicroPython.** MaixPy is bench only.
 - Faster link plan: a tiny Rust stage-2 loader (ROM-loaded at 115200 in < 1 s, then switches the UART to
   ~2 Mbaud, receives the image, jumps): first bare-metal Rust program.
+- FiLM run result: val metrics identical to the reg run (0.118 / 205c), but the user hears it as **audibly more expressive** -> keep `--film`. Next: adversarial prosody loss (user agreed), Rust firmware stack (plan proposed first).
