@@ -10,6 +10,8 @@ audio, SD, and later a compact Claude client. No MicroPython.
 - `k210-link`: framed, CRC-checked host link (PING, BAUD, WRITE, READ, CRC, JUMP + custom commands).
 - `boot2`: 4 KB stage-2 loader at 0x805F0000: ROM-loaded at 115200, then 2 Mbaud (2 MB in 14 s).
 - `hello`: M1 smoke test.
+- `dock`: Maix Dock board support (pin map, console, SD mount).
+- `fsd`: M4 SD file service over k210-link (host: `glados-tts/tools/k210/sdsync.py`).
 - `sdtest`: M3 SD card (SPI1 + embedded-sdmmc FAT32): ~1 MB/s read, ~0.2 MB/s write so far.
 
 Development never writes the SPI flash: images are ISP-loaded into SRAM by the host daemon in the

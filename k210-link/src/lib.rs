@@ -131,18 +131,60 @@ pub fn switch_baud(baud: u32) {
     uarths::init(baud);
 }
 
-/// Serve the memory commands forever (boot2). Never returns: JUMP transfers control.
-pub fn serve_memory() -> ! {
+/// What a command handler sends back.
+pub struct Reply {
+    pub status: u8,
+    pub value: u32,
+    pub len: usize, // bytes of the output buffer to send
+}
+
+impl Reply {
+    pub fn ok(value: u32, len: usize) -> Self {
+        Reply { status: OK, value, len }
+    }
+}
+
+/// Firmware-specific commands (numbers >= 0x10). `payload` is the request payload, `out` the reply buffer.
+pub trait Handler {
+    fn handle(&mut self, req: &Request, payload: &[u8], out: &mut [u8]) -> Reply;
+}
+
+/// No custom commands (boot2).
+pub struct NoCommands;
+
+impl Handler for NoCommands {
+    fn handle(&mut self, req: &Request, _: &[u8], _: &mut [u8]) -> Reply {
+        Reply { status: BAD_CMD, value: req.cmd as u32, len: 0 }
+    }
+}
+
+fn memory(req: &Request) -> &'static [u8] {
+    unsafe { core::slice::from_raw_parts(req.addr as usize as *const u8, req.len as usize) }
+}
+
+/// Serve requests forever: memory commands built in, the rest go to `handler`.
+/// Custom-command payloads land in `inbuf`; replies are built in `outbuf`.
+pub fn serve(inbuf: &mut [u8], outbuf: &mut [u8], handler: &mut impl Handler) -> ! {
     loop {
-        let Some(req) = next_request(|r| Some(unsafe { core::slice::from_raw_parts_mut(r.addr as usize as *mut u8, r.len as usize) })) else {
+        let cap = inbuf.len();
+        let mut plen = 0usize;
+        let Some(req) = next_request(|r| {
+            if r.cmd == WRITE {
+                Some(unsafe { core::slice::from_raw_parts_mut(r.addr as usize as *mut u8, r.len as usize) })
+            } else if (r.len as usize) <= cap {
+                plen = r.len as usize;
+                Some(&mut inbuf[..r.len as usize])
+            } else {
+                None
+            }
+        }) else {
             continue;
         };
-        let mem = unsafe { core::slice::from_raw_parts(req.addr as usize as *const u8, req.len as usize) };
         match req.cmd {
             PING => reply(OK, PING, VERSION, &[]),
             WRITE => reply(OK, WRITE, req.len, &[]),
-            READ => reply(OK, READ, 0, mem),
-            CRC => reply(OK, CRC, crc32(mem), &[]),
+            READ => reply(OK, READ, 0, memory(&req)),
+            CRC => reply(OK, CRC, crc32(memory(&req)), &[]),
             BAUD => {
                 reply(OK, BAUD, req.addr, &[]);
                 switch_baud(req.addr);
@@ -150,9 +192,11 @@ pub fn serve_memory() -> ! {
             JUMP => {
                 reply(OK, JUMP, req.addr, &[]);
                 uarths::flush();
-                unsafe {
-                    core::arch::asm!("fence.i", "jr {0}", in(reg) req.addr as usize, options(noreturn));
-                }
+                unsafe { core::arch::asm!("fence.i", "jr {0}", in(reg) req.addr as usize, options(noreturn)) }
+            }
+            c if c >= 0x10 => {
+                let r = handler.handle(&req, &inbuf[..plen], outbuf);
+                reply(r.status, c, r.value, &outbuf[..r.len]);
             }
             c => reply(BAD_CMD, c, 0, &[]),
         }

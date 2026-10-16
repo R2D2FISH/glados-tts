@@ -47,6 +47,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
 
 [[package]]
+name = "dock"
+version = "0.1.0"
+dependencies = [
+ "embedded-sdmmc",
+ "k210",
+]
+
+[[package]]
 name = "embedded-hal"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -86,6 +94,17 @@ dependencies = [
  "bitbybit",
  "bitflags",
  "thiserror",
+]
+
+[[package]]
+name = "fsd"
+version = "0.1.0"
+dependencies = [
+ "dock",
+ "embedded-sdmmc",
+ "k210",
+ "k210-link",
+ "k210-rt",
 ]
 
 [[package]]

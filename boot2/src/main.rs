@@ -13,7 +13,8 @@ fn main() -> ! {
     uarths::init(115_200);
     k210_link::crc_init();
     uarths::write(b"\r\nboot2 ready\r\n");
-    k210_link::serve_memory()
+    let (mut i, mut o) = ([0u8; 0], [0u8; 0]);
+    k210_link::serve(&mut i, &mut o, &mut k210_link::NoCommands)
 }
 
 #[no_mangle]

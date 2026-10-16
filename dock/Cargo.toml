@@ -1,0 +1,9 @@
+[package]
+name = "dock"
+version = "0.1.0"
+edition = "2021"
+description = "Maix Dock board support: pin map, console, SD card"
+
+[dependencies]
+k210 = { path = "../k210" }
+embedded-sdmmc = { version = "0.10", default-features = false }
