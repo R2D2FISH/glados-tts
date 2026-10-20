@@ -26,6 +26,14 @@ pub fn cycles() -> u64 {
     c
 }
 
+/// This hart's id (0 or 1).
+#[inline(always)]
+pub fn hart_id() -> usize {
+    let h: usize;
+    unsafe { core::arch::asm!("csrr {0}, mhartid", out(reg) h) };
+    h
+}
+
 /// Park this hart for good: `wfi` instead of a busy spin, so a finished or failed program leaves
 /// the core asleep (much less power and heat if the board stays plugged in). An enabled interrupt
 /// still runs its handler, then the hart goes back to sleep.

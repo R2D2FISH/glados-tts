@@ -1,7 +1,8 @@
 //! High-speed UART (pads 4/5 on the Dock, the CH340 console). Clocked from the CPU clock.
+//! `print!`/`println!` lock the console (both harts may print); `eprintln!` and `Writer` do not.
 use crate::{pac, sysctl};
 use core::fmt;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 static BAUD: AtomicU32 = AtomicU32::new(0);
 
@@ -77,8 +78,61 @@ impl fmt::Write for Writer {
     }
 }
 
+// Console lock: the holding hart's id + 1 (0: free). Both harts printing at once interleave and drop
+// characters, so `print!`/`println!` hold it for a whole call.
+static OWNER: AtomicUsize = AtomicUsize::new(0);
+
+/// Run `f` holding the console lock, with this hart's interrupts masked (an interrupt handler that
+/// prints cannot deadlock against its own hart). Reentrant on the holding hart, so a trap or panic
+/// that prints from inside a print still gets through.
+pub fn locked<R>(f: impl FnOnce() -> R) -> R {
+    let me = crate::hart_id() + 1;
+    let mstatus: usize;
+    unsafe { core::arch::asm!("csrrci {0}, mstatus, 8", out(reg) mstatus) };
+    let nested = OWNER.load(Ordering::Relaxed) == me;
+    if !nested {
+        while OWNER.compare_exchange_weak(0, me, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+    }
+    let r = f();
+    if !nested {
+        OWNER.store(0, Ordering::Release);
+    }
+    if mstatus & 8 != 0 {
+        unsafe { core::arch::asm!("csrsi mstatus, 8") };
+    }
+    r
+}
+
+#[doc(hidden)]
+pub fn _print(args: fmt::Arguments, newline: bool) {
+    use fmt::Write as _;
+    locked(|| {
+        let _ = Writer.write_fmt(args);
+        if newline {
+            let _ = Writer.write_str("\n");
+        }
+    });
+}
+
+/// Print to the console (UARTHS), holding the console lock: safe from both harts.
+#[macro_export]
+macro_rules! print {
+    ($($arg:tt)*) => { $crate::uarths::_print(format_args!($($arg)*), false) };
+}
+
+/// `print!` plus a newline; one line goes out whole even when both harts print.
 #[macro_export]
 macro_rules! println {
+    () => { $crate::uarths::_print(format_args!(""), true) };
+    ($($arg:tt)*) => { $crate::uarths::_print(format_args!($($arg)*), true) };
+}
+
+/// Unlocked `println!` for trap and panic handlers that must print whatever the other hart is doing
+/// (its output may interleave).
+#[macro_export]
+macro_rules! eprintln {
     ($($arg:tt)*) => {{
         use core::fmt::Write as _;
         let _ = writeln!($crate::uarths::Writer, $($arg)*);

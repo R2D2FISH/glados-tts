@@ -320,6 +320,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rttest"
+version = "0.1.0"
+dependencies = [
+ "dock",
+ "k210",
+ "k210-rt",
+]
+
+[[package]]
 name = "sdprobe"
 version = "0.1.0"
 dependencies = [

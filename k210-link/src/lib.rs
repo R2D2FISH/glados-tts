@@ -158,8 +158,23 @@ impl Handler for NoCommands {
     }
 }
 
+static UNCACHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// WRITE, READ and CRC through the uncached SRAM alias (for a loader): what the CRC checks is then
+/// what instruction fetch will see. Through the cache, written lines can stay dirty in the D-cache past
+/// the `fence.i` of JUMP, and the new image then runs over the previous image's bytes, still in SRAM
+/// (suspected cause of the silent first boot after loading a different image).
+pub fn set_uncached(on: bool) {
+    UNCACHED.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn mem_addr(addr: u32) -> usize {
+    let a = addr as usize as *mut u8;
+    (if UNCACHED.load(core::sync::atomic::Ordering::Relaxed) { k210::dmac::uncached(a) } else { a }) as usize
+}
+
 fn memory(req: &Request) -> &'static [u8] {
-    unsafe { core::slice::from_raw_parts(req.addr as usize as *const u8, req.len as usize) }
+    unsafe { core::slice::from_raw_parts(mem_addr(req.addr) as *const u8, req.len as usize) }
 }
 
 /// Serve requests forever: memory commands built in, the rest go to `handler`.
@@ -170,7 +185,7 @@ pub fn serve(inbuf: &mut [u8], outbuf: &mut [u8], handler: &mut impl Handler) ->
         let mut plen = 0usize;
         let Some(req) = next_request(|r| {
             if r.cmd == WRITE {
-                Some(unsafe { core::slice::from_raw_parts_mut(r.addr as usize as *mut u8, r.len as usize) })
+                Some(unsafe { core::slice::from_raw_parts_mut(mem_addr(r.addr) as *mut u8, r.len as usize) })
             } else if (r.len as usize) <= cap {
                 plen = r.len as usize;
                 Some(&mut inbuf[..r.len as usize])

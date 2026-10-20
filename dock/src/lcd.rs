@@ -4,9 +4,11 @@
 //!
 //! Pixels go out by DMA (channel 2) from a 320x240 RGB565 framebuffer, two pixels per u32 word
 //! ((left << 16) | right, sent MSB first). The CPU only touches the framebuffer through the uncached
-//! SRAM alias, so the DMAC always sees what was drawn.
+//! SRAM alias, so the DMAC always sees what was drawn. `flush` sends it and waits; `flush_from(buf)` +
+//! `wait()` send a frame of the caller's while the next one is drawn.
 use embedded_graphics_core::{draw_target::DrawTarget, geometry::{OriginDimensions, Size}, pixelcolor::{Rgb565, raw::RawU16}, prelude::RawData, Pixel};
 use k210::dmac::{self, Burst, Dir, Request, Width};
+use core::sync::atomic::{AtomicBool, Ordering};
 use k210::{fpioa, gpiohs, pac, sysctl, Function};
 
 pub const W: usize = 320;
@@ -18,6 +20,9 @@ const RST: u8 = 30;
 const DC: u8 = 31;
 
 static mut FB: [u32; W * H / 2] = [0; W * H / 2];
+static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// Start of the AI SRAM (cached view); the main SRAM is below it.
+const AI_SRAM: usize = 0x8060_0000;
 
 fn spi0() -> &'static pac::spi0::RegisterBlock {
     unsafe { &*pac::Spi0::ptr() }
@@ -155,19 +160,50 @@ impl Lcd {
         cmd(0x2C);
     }
 
-    /// Send the whole framebuffer (DMA, 38400 words).
+    /// Send the whole framebuffer (DMA, 38400 words) and wait for it (~10 ms at 15 MHz).
     pub fn flush(&self) {
+        self.flush_from(unsafe { &*core::ptr::addr_of!(FB) });
+        self.wait();
+    }
+
+    /// Start sending a whole frame from `buf` (W * H / 2 words, two pixels per word as in the
+    /// framebuffer) and return at once; the DMA reads `buf` until `wait()` (or the next flush) sees it
+    /// done, so draw the next frame elsewhere meanwhile. A transfer still in flight is waited for first.
+    ///
+    /// `buf` must be in the main SRAM: with the DMAC reading a frame from the AI SRAM while both harts
+    /// also used the AI SRAM, the board locked up within a few frames (sm64-k210, 2026-10). Write it
+    /// through the uncached alias (`dmac::uncached`), or the DMAC may read stale lines.
+    pub fn flush_from(&self, buf: &'static [u32]) {
+        assert_eq!(buf.len(), W * H / 2, "lcd: a frame is W * H / 2 words");
+        let a = buf.as_ptr() as usize;
+        let cached = if a < 0x8000_0000 { a + 0x4000_0000 } else { a }; // from the uncached alias
+        assert!(cached < AI_SRAM, "lcd: frame buffer {a:#x} is in the AI SRAM; use the main SRAM");
+        self.wait();
         self.window(0, 0, W as u16 - 1, H as u16 - 1);
         gpiohs::write(DC, true);
         config(32, 0x22);
         let r = spi0();
         r.dmacr().write(|w| unsafe { w.bits(2) });
         r.ssienr().write(|w| unsafe { w.bits(1) });
-        dmac::start(DMA_CH, Dir::MemToPeriph(Request::Ssi0Tx), fb() as usize, DR, true, false, Width::B32, Burst::M4, W * H / 2);
+        let src = dmac::uncached(buf.as_ptr() as *mut u32) as usize;
+        dmac::start(DMA_CH, Dir::MemToPeriph(Request::Ssi0Tx), src, DR, true, false, Width::B32, Burst::M4, W * H / 2);
         r.ser().write(|w| unsafe { w.bits(SS3) });
-        dmac::wait(DMA_CH);
-        finish();
-        r.dmacr().write(|w| unsafe { w.bits(0) });
+        IN_FLIGHT.store(true, Ordering::Release);
+    }
+
+    /// True while a frame started by `flush_from` is still going out.
+    pub fn busy(&self) -> bool {
+        IN_FLIGHT.load(Ordering::Acquire) && dmac::busy(DMA_CH)
+    }
+
+    /// Wait for the frame in flight (if any) and release the bus (then commands work again).
+    pub fn wait(&self) {
+        if IN_FLIGHT.load(Ordering::Acquire) {
+            dmac::wait(DMA_CH);
+            finish();
+            spi0().dmacr().write(|w| unsafe { w.bits(0) });
+            IN_FLIGHT.store(false, Ordering::Release);
+        }
     }
 }
 

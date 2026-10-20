@@ -12,6 +12,7 @@ fn main() -> ! {
     fpioa::set_function(5, Function::UARTHS_TX);
     uarths::init(115_200);
     k210_link::crc_init();
+    k210_link::set_uncached(true); // the image goes straight to SRAM, where instruction fetch reads it
     uarths::write(b"\r\nboot2 ready\r\n");
     let (mut i, mut o) = ([0u8; 0], [0u8; 0]);
     k210_link::serve(&mut i, &mut o, &mut k210_link::NoCommands)

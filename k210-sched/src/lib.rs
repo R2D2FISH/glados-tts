@@ -31,5 +31,5 @@ pub mod exec;
 pub mod sync;
 pub mod time;
 
-pub use exec::{block_on, run, spawn, yield_now};
+pub use exec::{block_on, run, spawn, spawn_named, yield_now};
 pub use k210_rt::{hart_id, start_hart1};

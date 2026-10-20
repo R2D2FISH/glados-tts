@@ -4,6 +4,9 @@ INCLUDE memory.x
 ENTRY(_start)
 PROVIDE(_stack_size = 64K);
 PROVIDE(_stack1_size = 64K);
+/* below each hart's stack: painted at boot and never used, so an overflow lands here first
+   (k210_rt::stack_guard_intact) instead of in .bss or hart 0's outermost frames */
+PROVIDE(_stack_guard_size = 4K);
 
 SECTIONS
 {
@@ -24,10 +27,16 @@ SECTIONS
         _ebss = .;
     } > RAM
     .stack (NOLOAD) : ALIGN(16) {
+        _stack_guard0 = .;
+        . += _stack_guard_size;
+        _stack_bottom = .;
         . += _stack_size;
         _stack_top = .;
     } > RAM
     .stack1 (NOLOAD) : ALIGN(16) {
+        _stack_guard1 = .;
+        . += _stack_guard_size;
+        _stack1_bottom = .;
         . += _stack1_size;
         _stack1_top = .;
     } > RAM
