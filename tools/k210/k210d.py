@@ -219,16 +219,24 @@ def serve(board):
     sent = 0
     while True:
         conn, _ = srv.accept()
-        with conn:
-            conn.settimeout(None)
-            req = json.loads(conn.makefile().readline())
-            try:
-                resp, end = handle(board, req, sent)
-            except Exception as e:            # keep serving: a failed command must not drop the port
-                resp, end = {'error': f'{type(e).__name__}: {e}'}, None
-            if end is not None and req['cmd'] in ('log', 'exec'):
-                sent = end
-            conn.sendall((json.dumps(resp) + '\n').encode())
+        # a client can vanish at any point (killed by `timeout`, Ctrl-C): drop it and keep serving
+        try:
+            with conn:
+                conn.settimeout(None)
+                line = conn.makefile().readline()
+                if not line:
+                    continue
+                req = json.loads(line)
+                try:
+                    resp, end = handle(board, req, sent)
+                except Exception as e:            # keep serving: a failed command must not drop the port
+                    resp, end = {'error': f'{type(e).__name__}: {e}'}, None
+                conn.sendall((json.dumps(resp) + '\n').encode())
+                # only once delivered: a 'log' killed mid-call leaves its text for the next one
+                if end is not None and req.get('cmd') in ('log', 'exec'):
+                    sent = end
+        except (OSError, ValueError) as e:      # BrokenPipe / reset, or a garbled request
+            print('client dropped:', type(e).__name__, e, flush=True)
 
 
 def handle(board, req, sent):
