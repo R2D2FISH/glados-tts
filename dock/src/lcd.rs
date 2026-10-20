@@ -85,6 +85,16 @@ pub struct Lcd {
     pub madctl: u8,
 }
 
+/// SPI0 WR clock: 15 MHz (ST7789 write cycle >= 66 ns) from PLL0 / 2; re-derived after a CPU change.
+fn reclock(_cpu_hz: u32) {
+    let r = spi0();
+    let src = sysctl::pll0_hz() / 2;
+    let en = r.ssienr().read().bits();
+    r.ssienr().write(|w| unsafe { w.bits(0) });
+    r.baudr().write(|w| unsafe { w.bits(((src.div_ceil(15_000_000)) + 1) & !1) });
+    r.ssienr().write(|w| unsafe { w.bits(en) });
+}
+
 impl Lcd {
     pub fn new(madctl: u8) -> Self {
         let s = unsafe { &*pac::Sysctl::ptr() };
@@ -112,8 +122,8 @@ impl Lcd {
         r.dmatdlr().write(|w| unsafe { w.bits(0x10) });
         r.ser().write(|w| unsafe { w.bits(0) });
         r.endian().write(|w| unsafe { w.bits(0) });
-        let src = sysctl::pll0_hz() / 2;
-        r.baudr().write(|w| unsafe { w.bits(((src.div_ceil(15_000_000)) + 1) & !1) });
+        reclock(0);
+        sysctl::on_cpu_change(reclock);
         ms(50);
         gpiohs::write(RST, true);
         ms(50);

@@ -5,6 +5,7 @@ use embedded_sdmmc::{SdCard, TimeSource, Timestamp, VolumeManager};
 use k210::{fpioa, gpiohs, spi, uarths, Function};
 
 pub mod lcd;
+pub mod sd;
 
 pub mod pins {
     pub const UART_RX: usize = 4;

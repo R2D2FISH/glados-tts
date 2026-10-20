@@ -10,8 +10,13 @@ const FIFO: usize = 32;
 const DMA_MIN: usize = 64;
 const DMA_CH: u8 = 0;
 const DR: usize = 0x5300_0060; // SPI1 dr[0]
+/// DMA landing buffers sit on cache-line boundaries: at a 4-byte-aligned address (where the linker
+/// happened to put them in kpunet) the receive DMA never completed.
+#[repr(C, align(64))]
+struct Frames<const N: usize>([u32; N]);
+
 /// One u32 per 8-bit frame (the FIFO takes one register write per frame).
-static mut BOUNCE: [u32; 512] = [0; 512];
+static mut BOUNCE: Frames<512> = Frames([0; 512]);
 
 fn bounce() -> *mut u32 {
     dmac::uncached(core::ptr::addr_of_mut!(BOUNCE) as *mut u32)
@@ -96,8 +101,24 @@ pub fn init(hz: u32) {
     r.ssienr().write(|w| unsafe { w.bits(1) });
 }
 
+static HZ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Re-derive the divider for the last requested rate after a CPU / PLL0 change.
+pub(crate) fn reclock() {
+    let hz = HZ.load(core::sync::atomic::Ordering::Relaxed);
+    if hz != 0 {
+        set_hz(hz);
+    }
+}
+
+/// The last rate requested with `set_hz` (0 before `init`).
+pub fn requested_hz() -> u32 {
+    HZ.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Set the bit rate (rounded down to an even divider >= 2); returns the actual rate.
 pub fn set_hz(hz: u32) -> u32 {
+    HZ.store(hz, core::sync::atomic::Ordering::Relaxed);
     let r = regs();
     let div = (source_hz().div_ceil(hz).max(2) + 1) & !1;
     let en = r.ssienr().read().bits();
@@ -194,4 +215,81 @@ impl embedded_hal::delay::DelayNs for Delay {
 /// Clock out `bytes` of 0xFF with every chip select high (SD cards need >= 74 clocks before CMD0).
 pub fn idle_clocks(bytes: usize) {
     xfer(bytes, None, None);
+}
+
+// Bus-level calls for protocols that drive chip select themselves (dock::sd's multi-block reads).
+
+/// Receive `buf.len()` bytes while clocking out 0xFF (DMA from DMA_MIN bytes up).
+pub fn read(buf: &mut [u8]) {
+    if buf.len() >= DMA_MIN {
+        rx_dma(buf)
+    } else {
+        xfer(buf.len(), None, Some(buf))
+    }
+}
+
+/// Transmit `buf`, discarding the input.
+pub fn write(buf: &[u8]) {
+    if buf.len() >= DMA_MIN {
+        tx_dma(buf)
+    } else {
+        xfer(buf.len(), Some(buf), None)
+    }
+}
+
+/// Send one byte, return the byte received with it.
+pub fn byte(out: u8) -> u8 {
+    let mut b = [0u8];
+    xfer(1, Some(&[out]), Some(&mut b));
+    b[0]
+}
+
+// Overlapped receive for block protocols: DMA one block into a landing slot while the CPU drains the
+// other (dock::sd's CMD18 reads: data + CRC of block n arrive while block n - 1 is copied and checked).
+
+/// Frames per landing slot: a 512-byte block, its 2 CRC bytes, room to spare.
+pub const RX_SLOT: usize = 516;
+static mut RX: [Frames<RX_SLOT>; 2] = [Frames([0; RX_SLOT]), Frames([0; RX_SLOT])];
+
+fn slot(s: usize) -> *mut u32 {
+    dmac::uncached(unsafe { core::ptr::addr_of_mut!(RX[s]) } as *mut u32)
+}
+
+/// Start receiving `n` frames (clocking out 0xFF) into landing slot `s` (0 or 1); returns at once.
+pub fn rx_begin(s: usize, n: usize) {
+    assert!(s < 2 && n > 0 && n <= RX_SLOT);
+    set_mode(2, 1, n);
+    dmac::start(DMA_CH, Dir::PeriphToMem(Request::Ssi1Rx), DR, slot(s) as usize, false, true, Width::B32, Burst::M1, n);
+    regs().dr(0).write(|w| unsafe { w.bits(0xffff_ffff) }); // starts the clock
+}
+
+/// Wait for the `rx_begin` transfer, then return to transmit+receive mode for byte calls.
+pub fn rx_wait() {
+    dmac::wait(DMA_CH);
+    set_mode(0, 0, 0);
+}
+
+/// Copy frames `from..from + out.len()` of slot `s` (after `rx_wait`).
+pub fn rx_copy(s: usize, from: usize, out: &mut [u8]) {
+    let p = slot(s);
+    for (i, d) in out.iter_mut().enumerate() {
+        *d = unsafe { p.add(from + i).read_volatile() } as u8;
+    }
+}
+
+static RX_DELAY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+pub fn rx_delay() -> u8 {
+    RX_DELAY.load(core::sync::atomic::Ordering::Relaxed) as u8
+}
+
+/// RX sample delay in source-clock cycles (DesignWare RX_SAMPLE_DLY): moves the MISO sampling point
+/// later, for fast bit rates where the card's output arrives late in the bit.
+pub fn set_rx_delay(cycles: u8) {
+    RX_DELAY.store(cycles as u32, core::sync::atomic::Ordering::Relaxed);
+    let r = regs();
+    let en = r.ssienr().read().bits();
+    r.ssienr().write(|w| unsafe { w.bits(0) });
+    r.rx_sample_delay().write(|w| unsafe { w.bits(cycles as u32) });
+    r.ssienr().write(|w| unsafe { w.bits(en) });
 }

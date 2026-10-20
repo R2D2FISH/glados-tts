@@ -2,9 +2,8 @@
 
 Thin async scheduler for the K210's two harts. No heap, no OS, no dependencies beyond `k210-rt`.
 
-Status (2026-10-16): logic verified on QEMU `virt` with 2 harts (`dualtest --features qemu`, 6/6 runs
-clean). **Not yet run on the board**: two hardware facts are still open (see below), so treat the API as
-settled and the hart-1 start-up path as provisional.
+Status (2026-10-16): verified on QEMU `virt` with 2 harts (6/6 runs clean) and on the Maix Dock
+(`dualtest` ISP-loaded via boot2, 3/3 runs clean, all five checks).
 
 ## Model
 
@@ -61,13 +60,11 @@ hart); a handler typically does `SIGNAL.signal(..)` or `CHANNEL.try_send(..)` to
 - Screen bands across both harts: per-band `Channel` of work items, and a `Channel<(), 2>` per hart for
   "band done".
 
-## Open on hardware (dualtest on the board answers both)
+## Measured on the board (dualtest, 2026-10-16)
 
-1. **ISP boot:** under ISP the ROM holds hart 1; `start_hart1` sends it an IPI and expects it to enter
-   the image at 0x8000_0000 (it does when booted from flash). If `dualtest` reports that hart 1 did not
-   start, the next step is to read the boot ROM over the link and follow its hart-1 loop.
-2. **Cache coherence between the harts:** the design assumes the two L1 data caches are coherent. The
-   bulk test (512 KiB written by hart 1 with plain stores, read by hart 0) fails if they are not; then
-   shared data moves to the uncached alias.
-
-Also to measure there: IPI round-trip latency (ping-pong) and the `mtime` rate (cpu / 50 expected).
+1. **Hart 1 start under ISP/boot2:** works; hart 1 is already alive when hart 0 first checks (0 us).
+2. **Cache coherence:** 512 KiB written by hart 1 with plain cached stores, read by hart 0: 0 words wrong
+   (3 runs). Shared data can stay in ordinary cached memory.
+3. **IPI round trip** (channel ping-pong, 10k rounds): 3.45 us, ~1347 cycles.
+4. **mtime = cpu / 50:** 7.8 MHz at 390 MHz; mcycle and mtime agree (1347 cycles / 3.45 us = 390 MHz).
+   10 x 10 ms sleeps took 100.031 ms while hart 1's 1 kHz Ticker counted exactly 100.

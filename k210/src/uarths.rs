@@ -1,6 +1,9 @@
 //! High-speed UART (pads 4/5 on the Dock, the CH340 console). Clocked from the CPU clock.
 use crate::{pac, sysctl};
 use core::fmt;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+static BAUD: AtomicU32 = AtomicU32::new(0);
 
 fn regs() -> &'static pac::uarths::RegisterBlock {
     unsafe { &*pac::Uarths::ptr() }
@@ -8,10 +11,23 @@ fn regs() -> &'static pac::uarths::RegisterBlock {
 
 pub fn init(baud: u32) {
     let r = regs();
-    let div = (sysctl::cpu_hz() + baud / 2) / baud - 1;
-    r.div().write(|w| unsafe { w.div().bits(div as u16) });
+    BAUD.store(baud, Ordering::Relaxed);
+    set_div(baud);
     r.txctrl().write(|w| w.txen().set_bit());
     r.rxctrl().write(|w| w.rxen().set_bit());
+}
+
+fn set_div(baud: u32) {
+    let div = (sysctl::cpu_hz() + baud / 2) / baud - 1;
+    regs().div().write(|w| unsafe { w.div().bits(div as u16) });
+}
+
+/// Keep the requested baud rate after a CPU clock change (sysctl::set_cpu_hz).
+pub(crate) fn reclock() {
+    let baud = BAUD.load(Ordering::Relaxed);
+    if baud != 0 {
+        set_div(baud);
+    }
 }
 
 /// Actual baud rate after rounding the divider.
@@ -37,10 +53,14 @@ pub fn getc() -> Option<u8> {
     if v.empty().bit() { None } else { Some(v.data().bits()) }
 }
 
-/// Wait until the transmit FIFO has drained (before changing the baud rate).
+/// Wait until the last byte has left the wire (before changing the baud rate or the CPU clock):
+/// with txcnt = 1 the watermark is pending only once the FIFO is empty, then one character time
+/// for the shift register.
 pub fn flush() {
-    while regs().txdata().read().full().bit() {}
-    crate::delay_us(200);
+    let r = regs();
+    r.txctrl().modify(|_, w| unsafe { w.txcnt().bits(1) });
+    while !r.ip().read().txwm().bit() {}
+    crate::delay_us(10_000_000 / baud().max(1) as u64 + 1);
 }
 
 pub struct Writer;

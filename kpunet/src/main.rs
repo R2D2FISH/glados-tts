@@ -6,7 +6,7 @@
 #![no_std]
 #![no_main]
 
-use embedded_sdmmc::{Mode, VolumeIdx};
+use embedded_sdmmc::VolumeIdx;
 use k210::{kpu, println, sysctl};
 use k210_rt as _;
 
@@ -23,13 +23,13 @@ fn load_sd() -> Option<&'static [u8]> {
     let vol = vm.open_volume(VolumeIdx(0)).ok()?;
     let root = vol.open_root_dir().ok()?;
     let dir = root.open_dir(SD_DIR).ok()?;
-    let f = dir.open_file_in_dir(SD_NET, Mode::ReadOnly).ok()?;
+    let e = dir.find_directory_entry(SD_NET).ok()?;
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(NETBUF) };
-    let mut n = 0;
-    while !f.is_eof() && n < NETBUF_MAX {
-        n += f.read(&mut buf[n..]).ok()?;
-    }
-    Some(&buf[..n])
+    let n = (e.size as usize).min(NETBUF_MAX);
+    // no FastReader::tune here: its ~0.14 s costs more than it saves on one 631 KB read
+    let mut r = dock::sd::FastReader::new(&vm).ok()?;
+    let got = r.read(&e, 0, &mut buf[..n]).ok()?; // CMD18 per contiguous cluster run
+    Some(&buf[..got])
 }
 
 const BLOB_MAX: usize = 1536 * 1024;

@@ -27,6 +27,13 @@ pub fn init(ticks_per_sec: u64) {
     }
 }
 
+/// Change the `mtime` rate after a CPU clock change, e.g.
+/// `k210::sysctl::on_cpu_change(|hz| time::set_rate(hz as u64 / 50))`. Timers already pending keep
+/// their tick deadlines (they fire early or late by the clock ratio, once); re-create Tickers.
+pub fn set_rate(ticks_per_sec: u64) {
+    TICKS_PER_SEC.store(ticks_per_sec, Ordering::SeqCst);
+}
+
 pub fn ticks_per_sec() -> u64 {
     TICKS_PER_SEC.load(Ordering::Relaxed)
 }
