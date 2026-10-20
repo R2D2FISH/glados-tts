@@ -7,7 +7,9 @@ the board into whatever is in flash, losing a RAM-loaded image. So one process h
     python -m tools.k210.k210d                            # attach to whatever is running (resets once)
 
 Clients talk to it over a Unix socket (tools/k210/client.py): 'exec' runs a MicroPython snippet via raw
-REPL (MaixPy bench only), 'log' returns the console output buffered since the last call. Nothing here
+REPL (MaixPy bench only), 'log' returns the console output buffered since the last call. A reader thread
+drains the port whenever no command holds it: the kernel's tty buffer is only ~4 KB, so a port nobody
+reads drops console bytes (polling 'log' in a tight loop used to starve the old accept-timeout pump). Nothing here
 writes the SPI flash (docs/HANDOFF-student.md, flash wear rule).
 """
 import argparse
@@ -33,6 +35,35 @@ class Board:
         self.s.open()
         self.lock = threading.Lock()
         self.log = bytearray()
+        self.log_base = 0                     # bytes trimmed off the front: offsets are absolute
+
+    LOG_MAX, LOG_KEEP = 4 << 20, 1 << 20
+
+    def _add(self, data):
+        self.log += data
+        if len(self.log) > self.LOG_MAX:
+            drop = len(self.log) - self.LOG_KEEP
+            del self.log[:drop]
+            self.log_base += drop
+
+    def log_end(self):
+        return self.log_base + len(self.log)
+
+    def log_since(self, pos):
+        return bytes(self.log[max(0, pos - self.log_base):])
+
+    def start_reader(self):
+        """Drain the console in the background; commands take self.lock and read the port themselves."""
+        def run():
+            while True:
+                try:
+                    with self.lock:
+                        self._add(self.s.read(max(1, self.s.in_waiting)))   # blocks <= the 50 ms timeout
+                except serial.SerialException as e:
+                    print('reader:', e, flush=True)
+                    time.sleep(1)
+                time.sleep(0.002)                    # let a waiting command take the lock
+        threading.Thread(target=run, daemon=True, name='console').start()
 
     # --- K210 boot ROM ISP (SLIP frames: op u16, reason u16, crc32 u32, payload) -------------------
     def _lines(self, dtr, rts, wait=0.1):
@@ -153,13 +184,13 @@ class Board:
     def pump(self, seconds):
         end = time.time() + seconds
         while time.time() < end:
-            self.log += self.s.read(4096)
+            self._add(self.s.read(4096))
 
     def until(self, tok, timeout):
-        start, end = len(self.log), time.time() + timeout
-        while time.time() < end and tok not in self.log[start:]:
-            self.log += self.s.read(4096)
-        return bytes(self.log[start:])
+        start, end = self.log_end(), time.time() + timeout
+        while time.time() < end and tok not in self.log_since(start):
+            self._add(self.s.read(4096))
+        return self.log_since(start)
 
     def exec_raw(self, code, timeout=30):
         self.s.write(b'\r\x03\x03'); self.pump(0.3)
@@ -187,32 +218,28 @@ def serve(board):
     print('serving on', SOCK, flush=True)
     sent = 0
     while True:
-        srv.settimeout(0.2)
-        try:
-            conn, _ = srv.accept()
-        except socket.timeout:
-            with board.lock:
-                board.pump(0.05)                      # keep draining the console
-            continue
+        conn, _ = srv.accept()
         with conn:
             conn.settimeout(None)
             req = json.loads(conn.makefile().readline())
             try:
-                resp = handle(board, req, sent)
+                resp, end = handle(board, req, sent)
             except Exception as e:            # keep serving: a failed command must not drop the port
-                resp = {'error': f'{type(e).__name__}: {e}'}
-            if req['cmd'] == 'log' or req['cmd'] == 'exec':
-                sent = len(board.log)
+                resp, end = {'error': f'{type(e).__name__}: {e}'}, None
+            if end is not None and req['cmd'] in ('log', 'exec'):
+                sent = end
             conn.sendall((json.dumps(resp) + '\n').encode())
 
 
 def handle(board, req, sent):
-    """One daemon request -> JSON-able reply (exceptions are turned into errors by the caller)."""
+    """One daemon request -> (JSON-able reply, log position it covers); exceptions become errors in the
+    caller. The position is taken under the lock: the reader thread appends as soon as it is released."""
     with board.lock:
         if req['cmd'] == 'exec':
             resp = board.exec_raw(req['code'], req.get('timeout', 30))
         elif req['cmd'] == 'log':
-            resp = {'out': bytes(board.log[sent:]).decode(errors='replace')}
+            out = board.log_since(sent)
+            resp = {'out': out.decode(errors='replace')}
         elif req['cmd'] == 'link':
             try:
                 st, val, data = board.link_raw(req['op'], req.get('addr', 0), base64.b64decode(req.get('payload', '')),
@@ -238,7 +265,7 @@ def handle(board, req, sent):
             board.pump(1); resp = {'ok': True}
         else:
             resp = {'error': 'unknown cmd'}
-    return resp
+        return resp, board.log_end()
 
 
 def main():
@@ -255,6 +282,7 @@ def main():
     elif args.sram:
         board.sram_boot(open(args.sram, 'rb').read())
         board.pump(3)
+    board.start_reader()
     serve(board)
 
 
