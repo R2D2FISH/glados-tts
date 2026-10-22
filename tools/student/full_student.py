@@ -1,0 +1,83 @@
+"""Hear the whole student: stage-1 PhonemeNet durations and F0Net prosody voiced by a stage-2 decoder,
+with nothing from the teacher (what the device runs; stage 2's own samples use teacher durations/F0).
+
+    python -m tools.student.full_student ~/hdd/machine-learning/tts/student/stage2_384x16/latest.pt \
+        --utts 163971ba8785_a100_p2,060f0ebf64a2_a100_p1
+
+The stage-1 checkpoint is the one the decoder was trained with (its config's --stage1). F0Net's output
+goes through smooth_f0 into the decoder, as at runtime. Writes <decoder dir>/samples/full_student/<utt>.wav
+(24 kHz) and index.tsv (utt, preset, text).
+"""
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+from scipy.io import wavfile
+
+from tools.student import data as sdata
+from tools.student.data import student_frames
+from tools.student.k210_f0net import load as load_stage1
+from tools.student.model import POS_CH, DecoderNet, SpectralHead, position_channels, smooth_f0, style_channels
+from tools.student.train_decoder import synth
+
+
+@torch.no_grad()
+def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device):
+    """tokens (int ids), style (preset centre) -> waveform float [-1, 1], and the predicted durations"""
+    tok = torch.as_tensor(tokens, dtype=torch.long, device=device)[None]
+    st = torch.as_tensor(style, device=device)[None]
+    s_phon, s_frame = sproj(st)
+    films = sproj.films(st)
+    feats, log_dur = phon(tok, torch.tensor([len(tokens)], device=device), s_phon, films.get('dur'))
+    dur = torch.round(torch.exp(log_dur[0])).clamp(min=1).long().cpu().numpy()
+    frames = torch.as_tensor(student_frames(dur, sr, hop), device=device)
+    aligned = torch.repeat_interleave(feats[0], frames, dim=-1)[None]          # the decoder's input
+    f0_in = torch.cat([aligned, style_channels(s_frame, aligned.shape[-1])], 1)
+    if f0net.inp.in_channels == f0_in.shape[1] + POS_CH:
+        f0_in = torch.cat([f0_in, position_channels(tok, frames[None], f0_in.shape[-1])], 1)
+    f0e = smooth_f0(f0net(f0_in, films.get('f0')))
+    T = aligned.shape[-1]
+    y = synth(dec, head, aligned, f0e, hop, (T - 1) * hop)[0]
+    return y.clamp(-1, 1).cpu().numpy(), dur
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('decoder', help='stage-2 latest.pt')
+    ap.add_argument('--manifest', default='corpus_work/manifests/presets_eval.jsonl')
+    ap.add_argument('--render', default='corpus_work/render')
+    ap.add_argument('--utts', help='comma-separated utt ids (default: the first --n of the manifest)')
+    ap.add_argument('--n', type=int, default=6)
+    ap.add_argument('--out')
+    ap.add_argument('--device', default='cuda')
+    args = ap.parse_args()
+    device = torch.device(args.device)
+    ck = torch.load(Path(args.decoder).expanduser(), map_location='cpu', weights_only=False)
+    cfg = ck['config']
+    _, phon, f0net, sproj = load_stage1(cfg['stage1'])                       # sets the preset centroids
+    phon, f0net, sproj = phon.to(device), f0net.to(device), sproj.to(device)
+    dec = DecoderNet(ch=cfg['ch'], blocks=cfg['blocks']).to(device)
+    head = SpectralHead(ch=cfg['ch']).to(device)
+    dec.load_state_dict(ck['dec']); head.load_state_dict(ck['head'])
+    dec.eval(); head.eval()
+    out = Path(args.out).expanduser() if args.out else Path(args.decoder).expanduser().parent / 'samples' / 'full_student'
+    out.mkdir(parents=True, exist_ok=True)
+    rows = {json.loads(l)['utt']: json.loads(l) for l in open(args.manifest, encoding='utf-8')}
+    utts = args.utts.split(',') if args.utts else list(rows)[:args.n]
+    index = []
+    for u in utts:
+        r = rows[u]
+        z = np.load(Path(args.render) / 'feat' / f'{u}.npz')
+        y, dur = full_student(phon, f0net, sproj, dec, head, z['tokens'].astype(np.int64), sdata.CENTROIDS[r['style']],
+                              cfg['sr'], cfg['hop'], device)
+        wavfile.write(out / f'{u}.wav', cfg['sr'], (y * 32767).astype(np.int16))
+        index.append(f"{u}\t{r['preset']}\t{r['text']}")
+        print(f'{u}: {len(y) / cfg["sr"]:.2f} s ({int(dur.sum())} teacher duration frames)', flush=True)
+    (out / 'index.tsv').write_text('\n'.join(index) + '\n', encoding='utf-8')
+    print(f'{len(utts)} lines -> {out}')
+
+
+if __name__ == '__main__':
+    main()

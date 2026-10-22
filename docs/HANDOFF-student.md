@@ -250,3 +250,18 @@ That's later; the TTS student comes first.
   stop runs through script files.
 - **ASR design draft: `docs/ASR-SPEC.md`** (QuartzNet-style CTC, 256 x 24 RepDW, 50 frames/s, (a? b?)
   alternatives from the beam N-best, word-list biasing, KWS for wake). Open questions there for the user.
+
+## Update 2026-10-22 (session 4): 384x16 finished; first full-student renders
+- `stage2_384x16` ran to 200k (2026-10-17): val mel 1.667 at 100k, 1.690 at 200k (256x12 baseline: 1.953 at
+  100k). Mel alone doesn't settle it with the GAN on; the user listens.
+- **New: `tools/student/full_student.py`**: the whole student with nothing from the teacher (stage-1
+  PhonemeNet durations, F0Net through smooth_f0 as at runtime, the stage-2 decoder): what the device will
+  run. Writes `<decoder dir>/samples/full_student/`. On the 6 stage-2 sample lines it is ~8% faster than the
+  teacher overall; levels match (RMS 0.237 vs 0.240).
+- Listening page (teacher / 256x12 100k / 384x16 100k / 384x16 200k / full student with each decoder):
+  https://claude.ai/artifact/BWgefLpaib99afJjPDRNfE
+- Note for stage 3: the decoder was trained on the teacher's F0 features (log-F0 interpolated across unvoiced
+  gaps, voicing as a hard +-4 logit); at runtime it gets smooth_f0(F0Net), whose voicing is a soft logit and
+  whose log-F0 in unvoiced frames is whatever F0Net says. Fine-tuning the decoder on student prosody (or
+  feeding it teacher-style hard voicing) is the obvious first stage-3 step if the full student sounds worse
+  than the stage-2 samples.
