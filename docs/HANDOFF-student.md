@@ -265,3 +265,17 @@ That's later; the TTS student comes first.
   whose log-F0 in unvoiced frames is whatever F0Net says. Fine-tuning the decoder on student prosody (or
   feeding it teacher-style hard voicing) is the obvious first stage-3 step if the full student sounds worse
   than the stage-2 samples.
+- **User on the full student (2026-10-22):** teacher-features 384x16 "sounds great"; the full student is
+  breathy/raspy ("sore throat") and pitched low. Diagnosis (decoder input ablation at teacher durations,
+  mel L1 vs teacher audio, 40 eval lines): teacher 1.690; teacher + student pitch 1.799, + student energy
+  1.815, + student **voicing 1.962**; all student 2.089; all student prepared like the teacher's 1.921. The
+  decoder only saw hard +-4 voicing; F0Net's soft logits, smoothed, read as partly unvoiced -> breathy. Fix
+  without training: `model.decoder_f0e` (hard voicing, log-F0 interpolated over unvoiced, then smooth_f0),
+  used by full_student. Pitch (pyin on renders, 24 lines): features agree with audio (-2c); the **decoder
+  renders ~30c flat** from the teacher's own F0; prepared F0Net pitch is +16c vs the teacher's; renders -45c.
+  full_student adds +45c (stopgap); still ~-67c on the 6 page lines: the decoder follows pitch loosely.
+- Stage 3 plan: (1) fine-tune the decoder so it tracks its F0 input (and on student-style inputs);
+  (2) the user's idea: a per-channel, per-frame "which is the teacher's" discriminator on decoder inputs
+  where segments of each channel are swapped between student and teacher (ELECTRA-style), as F0Net's
+  adversarial loss: local feedback instead of the stage-1 whole-contour GAN that went "wiggly". Smooth both
+  sides identically before the discriminator, or it learns teacher micro-jitter and teaches wiggle.

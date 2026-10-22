@@ -21,6 +21,7 @@ Conv2d on [N, C, 1, T] (3x3 kernel, only the middle row non-zero).
 """
 import math
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -322,6 +323,24 @@ def smooth_f0(f0e, taps=7, voicing_taps=5):
     v = F.avg_pool1d(F.pad(v, (voicing_taps // 2, voicing_taps // 2), mode='replicate'), voicing_taps, 1)
     v = torch.logit(v.clamp(1e-4, 1 - 1e-4))
     return torch.cat([lf0, v, f0e[:, 2:]], 1)
+
+
+def decoder_f0e(raw, cents=0.0):
+    """F0Net output -> DecoderNet input at runtime, prepared the way stage 2 trained on the teacher's
+    (train_decoder.teacher_f0e): voicing as a hard +-4 logit, log-F0 interpolated across unvoiced frames
+    (F0Net's own values there are meaningless), then smooth_f0. Fed F0Net's soft voicing directly, the
+    decoder made voiced speech breathy (mel L1 vs the teacher 2.09 -> 1.92 with this, teacher durations,
+    2026-10-22). `cents`: a pitch offset: the 384x16 decoder renders ~30 cents flat even from the teacher's
+    own F0, ~45 from F0Net's (pyin on renders, 24 eval lines); a stopgap until stage 3."""
+    x = raw.detach().float().cpu().numpy()
+    out = np.empty_like(x)
+    for i, r in enumerate(x):
+        v = r[1] > 0
+        t = np.arange(len(v))
+        out[i, 0] = (np.interp(t, t[v], r[0][v]) if v.any() else r[0]) + cents * np.log(2) / 1200
+        out[i, 1] = np.where(v, 4.0, -4.0)
+        out[i, 2:] = r[2:]
+    return smooth_f0(torch.from_numpy(out).to(raw.device))
 
 
 def istft_glue(head, hop, bins=N_BINS, length=None):

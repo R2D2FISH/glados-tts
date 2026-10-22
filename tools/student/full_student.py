@@ -5,7 +5,7 @@ with nothing from the teacher (what the device runs; stage 2's own samples use t
         --utts 163971ba8785_a100_p2,060f0ebf64a2_a100_p1
 
 The stage-1 checkpoint is the one the decoder was trained with (its config's --stage1). F0Net's output
-goes through smooth_f0 into the decoder, as at runtime. Writes <decoder dir>/samples/full_student/<utt>.wav
+goes through decoder_f0e (hard voicing, interpolated pitch, +45 cents) into the decoder, as at runtime. Writes <decoder dir>/samples/full_student/<utt>.wav
 (24 kHz) and index.tsv (utt, preset, text).
 """
 import argparse
@@ -19,12 +19,12 @@ from scipy.io import wavfile
 from tools.student import data as sdata
 from tools.student.data import student_frames
 from tools.student.k210_f0net import load as load_stage1
-from tools.student.model import POS_CH, DecoderNet, SpectralHead, position_channels, smooth_f0, style_channels
+from tools.student.model import POS_CH, DecoderNet, SpectralHead, decoder_f0e, position_channels, smooth_f0, style_channels
 from tools.student.train_decoder import synth
 
 
 @torch.no_grad()
-def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device):
+def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device, prep=True, cents=45.0):
     """tokens (int ids), style (preset centre) -> waveform float [-1, 1], and the predicted durations"""
     tok = torch.as_tensor(tokens, dtype=torch.long, device=device)[None]
     st = torch.as_tensor(style, device=device)[None]
@@ -37,7 +37,8 @@ def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device):
     f0_in = torch.cat([aligned, style_channels(s_frame, aligned.shape[-1])], 1)
     if f0net.inp.in_channels == f0_in.shape[1] + POS_CH:
         f0_in = torch.cat([f0_in, position_channels(tok, frames[None], f0_in.shape[-1])], 1)
-    f0e = smooth_f0(f0net(f0_in, films.get('f0')))
+    raw = f0net(f0_in, films.get('f0'))
+    f0e = decoder_f0e(raw, cents) if prep else smooth_f0(raw)
     T = aligned.shape[-1]
     y = synth(dec, head, aligned, f0e, hop, (T - 1) * hop)[0]
     return y.clamp(-1, 1).cpu().numpy(), dur
@@ -52,6 +53,8 @@ def main():
     ap.add_argument('--n', type=int, default=6)
     ap.add_argument('--out')
     ap.add_argument('--device', default='cuda')
+    ap.add_argument('--raw', action='store_true', help='F0Net straight into smooth_f0 (before decoder_f0e)')
+    ap.add_argument('--cents', type=float, default=45.0, help='pitch offset (decoder_f0e): the 384x16 decoder renders ~30-45 cents flat')
     args = ap.parse_args()
     device = torch.device(args.device)
     ck = torch.load(Path(args.decoder).expanduser(), map_location='cpu', weights_only=False)
@@ -71,7 +74,7 @@ def main():
         r = rows[u]
         z = np.load(Path(args.render) / 'feat' / f'{u}.npz')
         y, dur = full_student(phon, f0net, sproj, dec, head, z['tokens'].astype(np.int64), sdata.CENTROIDS[r['style']],
-                              cfg['sr'], cfg['hop'], device)
+                              cfg['sr'], cfg['hop'], device, not args.raw, args.cents)
         wavfile.write(out / f'{u}.wav', cfg['sr'], (y * 32767).astype(np.int16))
         index.append(f"{u}\t{r['preset']}\t{r['text']}")
         print(f'{u}: {len(y) / cfg["sr"]:.2f} s ({int(dur.sum())} teacher duration frames)', flush=True)
