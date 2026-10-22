@@ -7,8 +7,8 @@
 //!    came back as garbage.
 //! 2. Misaligned load/store emulation, decoded from a frame (every form the emulation handles; QEMU
 //!    never traps on them, so this is its only coverage there).
-//! 3. Live misaligned accesses: on the board they trap and are emulated (`misaligned_count` grows); on
-//!    QEMU they just run.
+//! 3. Live misaligned accesses: on the board they trap and are emulated (`misaligned_count` grows,
+//!    `misaligned_last` is the last one's address); on QEMU they just run.
 //! 4. Stack painting: the high-water mark grows by a deep frame; the guard below the stack is intact.
 #![no_std]
 #![no_main]
@@ -420,6 +420,7 @@ fn live_test() {
         core::arch::asm!("flw {f}, 26({b})", "fadd.s {f}, {f}, {f}", "fmv.x.w {o}, {f}", b = in(reg) p, f = out(freg) _, o = out(reg) s);
     }
     let n = k210_rt::misaligned_count() - n0;
+    let last = k210_rt::misaligned_last().map(|(_, a)| a);
     let mut want = Buf([0; 48]);
     pattern(&mut want.0);
     let w = &mut want.0;
@@ -430,8 +431,11 @@ fn live_test() {
     let want_s = (f32::from_bits(le(&w[26..30]) as u32) * 2.0).to_bits();
     let ok = ld == want_ld && lw == want_lw && d == 0x0102_0304_0506_0708 && s == want_s && b.0 == *w;
     let expect_n = if cfg!(feature = "qemu") { 0 } else { 6 };
-    check(ok && n == expect_n, format_args!("live misaligned ld/lw/sd/fld/fsd/flw: values {}, {n} emulated (expect {expect_n})",
-                                            if ok { "right" } else { "WRONG" }));
+    // the flw at p + 26 was the last one emulated (QEMU: nothing live, the frame tests' entry stays)
+    let where_ok = cfg!(feature = "qemu") || last == Some(p as usize + 26);
+    check(ok && n == expect_n && where_ok && k210_rt::misaligned_first().is_some(),
+          format_args!("live misaligned ld/lw/sd/fld/fsd/flw: values {}, {n} emulated (expect {expect_n}), last at {:#x} (buffer {p:?})",
+                       if ok { "right" } else { "WRONG" }, last.unwrap_or(0)));
 }
 
 // ---------------------------------------------------------------- 4. stack painting

@@ -8,7 +8,8 @@ audio, SD, and later a compact Claude client. No MicroPython.
   The trap entry saves every register, FP ones both as double and single: the K210 FPU does not NaN-box,
   so an `fsd`/`fld` save loses a single (found by the SM64 port; the restore rule is in `_trap`'s comment,
   from a board probe). Costs ~300 cycles per trap over the old caller-saved-only entry. Misaligned loads/stores trap on the K210
-  (QEMU allows them) and are emulated (`misaligned_count()`). Each stack has a painted 4 KiB guard
+  (QEMU allows them) and are emulated, at ~600 cycles each (`misaligned_count()`; `misaligned_first()` /
+  `misaligned_last()` give the pc and address); feature `misaligned-fatal` sends them to `trap_handler` instead. Each stack has a painted 4 KiB guard
   below it (`_stack_guard_size`): `stack_used(hart)` is the high-water mark, `stack_guard_intact(hart)`
   tells whether it overflowed. `rttest` checks all of this (board, or QEMU with `--features qemu`; board
   2026-10-19: 6/6 clean, and the old `fld`-only restore fails it the way the SM64 port saw).
@@ -41,6 +42,10 @@ audio, SD, and later a compact Claude client. No MicroPython.
 - `clocktest`: CPU clock sweep 200..637 MHz, both harts hashing 1 MiB each + an FPU chain at every step,
   10 s soak at the top. This Dock: clean through 637 MHz (soak 0 errors, work 1.63x stock), 650 MHz traps
   (illegal instruction, same pc each time). Stock is 390 MHz; 598 MHz leaves a margin, 637 is the edge.
+- `boottest`: the SM64 port's start-up (3.7 MB image, hart 1 on 192 KB, console, `set_cpu_hz`,
+  `kpu::init`, LCD, AI SRAM, hart 1), one marker character per step. It found the start-up hang: the
+  PLL1 lock wait in `kpu::init` required both lock bits (since 77fc502), and bit 1 can keep dropping,
+  so 4 of 8 boots hung there; PLL1 now waits for bit 0, as the SDK does (16/16 boots).
 - `sdprobe`: bit-bangs the card's native SD bus and maps DAT0-3 to pads. Result: only DAT0 (26) and
   DAT3 (29) reach the K210; DAT1/DAT2 are not wired, so 4-bit SD needs two wires soldered from the TF
   socket to free pads. SD stays SPI (1 data line in each direction). The card must be freshly powered.

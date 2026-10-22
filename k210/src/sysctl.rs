@@ -70,7 +70,10 @@ pub fn pll1_kpu() -> u32 {
     s.pll1().modify(|_, w| w.reset().set_bit());
     crate::delay_us(1);
     s.pll1().modify(|_, w| w.reset().clear_bit());
-    while s.pll_lock().read().pll_lock1().bits() & 3 != 3 {
+    // PLL1 (like PLL2) is locked when bit 0 reads 1 (SDK sysctl_pll_is_lock: only PLL0 needs both
+    // bits). Bit 1 comes and goes for a while after the relock, and waiting for it as well could spin
+    // forever, clearing the slip each time: half the boots of a 3.7 MB image hung here (boottest)
+    while s.pll_lock().read().pll_lock1().bits() & 1 == 0 {
         s.pll_lock().modify(|_, w| w.pll_slip_clear1().set_bit());
     }
     s.pll1().modify(|_, w| w.out_en().set_bit());
@@ -141,8 +144,8 @@ pub fn set_cpu_hz(hz: u32) -> u32 {
     s.pll0().modify(|_, w| w.reset().set_bit());
     crate::delay_us(1);
     s.pll0().modify(|_, w| w.reset().clear_bit());
-    // PLL0 / PLL1 are locked when both lock bits read 1 (SDK sysctl_pll_is_lock); bit 0 alone can
-    // show early and switching ACLK onto an unlocked PLL0 hangs the CPU
+    // PLL0 is locked when both lock bits read 1 (SDK sysctl_pll_is_lock; PLL1 / PLL2: bit 0); bit 0
+    // alone can show early and switching ACLK onto an unlocked PLL0 hangs the CPU
     while s.pll_lock().read().pll_lock0().bits() & 3 != 3 {
         s.pll_lock().modify(|_, w| w.pll_slip_clear0().set_bit());
     }

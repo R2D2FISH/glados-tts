@@ -17,8 +17,9 @@
 //! and FP register (FP ones in both widths: the K210 FPU does not NaN-box, see `_trap`), so handlers
 //! may use floats and interrupted code keeps its singles.
 //! Misaligned loads and stores (integer and FP, compressed or not) trap on the K210 and are emulated
-//! here, byte by byte (`misaligned_count()` counts them); misaligned AMOs and anything else go to
-//! `trap_handler`.
+//! here, byte by byte (`misaligned_count()` counts them, `misaligned_first()` / `misaligned_last()`
+//! say where); misaligned AMOs and anything else go to `trap_handler`. Feature `misaligned-fatal`:
+//! no emulation, every misaligned access goes to `trap_handler` (debug builds: find them at once).
 #![no_std]
 
 core::arch::global_asm!(
@@ -393,11 +394,31 @@ impl TrapFrame {
 }
 
 static MISALIGNED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+// (pc, address) of the first and the latest emulated access, packed as pc << 32 | address (K210
+// addresses fit in 32 bits) so a reader never pairs one hart's pc with the other's address; 0: none
+static MISALIGNED_FIRST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static MISALIGNED_LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Misaligned loads and stores emulated so far (both harts). The K210 traps on them where QEMU does
-/// not; each one costs a trap (~hundreds of cycles), so a count that grows in a hot loop is worth fixing.
+/// not; each one costs a trap (~600 cycles), so a count that grows in a hot loop is worth fixing:
+/// `misaligned_first` / `misaligned_last` say where. Feature `misaligned-fatal` turns the emulation
+/// off: they go to `trap_handler` (mcause 4 or 6, mtval the address) like any other exception.
 pub fn misaligned_count() -> u32 {
     MISALIGNED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+fn unpack(v: u64) -> Option<(usize, usize)> {
+    (v != 0).then_some(((v >> 32) as usize, v as u32 as usize))
+}
+
+/// (pc, address) of the first misaligned access emulated since boot (either hart).
+pub fn misaligned_first() -> Option<(usize, usize)> {
+    unpack(MISALIGNED_FIRST.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// (pc, address) of the latest misaligned access emulated (either hart).
+pub fn misaligned_last() -> Option<(usize, usize)> {
+    unpack(MISALIGNED_LAST.load(core::sync::atomic::Ordering::Relaxed))
 }
 
 /// One decoded load or store: (is_store, bytes, signed, fp, data register, address, instruction length).
@@ -499,7 +520,11 @@ pub fn emulate_misaligned(f: &mut TrapFrame, pc: usize) -> Option<usize> {
             f.set_reg(a.reg, if a.signed { ((v << sh) as i64 >> sh) as u64 } else { v });
         }
     }
-    MISALIGNED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    use core::sync::atomic::Ordering::Relaxed;
+    MISALIGNED.fetch_add(1, Relaxed);
+    let at = (pc as u64) << 32 | a.addr as u32 as u64;
+    let _ = MISALIGNED_FIRST.compare_exchange(0, at, Relaxed, Relaxed);
+    MISALIGNED_LAST.store(at, Relaxed);
     Some(pc + a.len)
 }
 
@@ -524,7 +549,7 @@ extern "C" fn k210_rt_trap(mcause: usize, mepc: usize, mtval: usize, frame: &mut
         mepc
     } else {
         // 4: load address misaligned, 6: store/AMO address misaligned
-        if mcause == 4 || mcause == 6 {
+        if (mcause == 4 || mcause == 6) && !cfg!(feature = "misaligned-fatal") {
             if let Some(next) = emulate_misaligned(frame, mepc) {
                 return next;
             }
