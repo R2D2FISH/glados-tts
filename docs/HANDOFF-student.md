@@ -329,3 +329,20 @@ New: notes.note_smooth (adaptive bilateral smoother, jitter-calibrated), TapHead
 `train_swapd --taps`), note_loss (`--note`), spread_loss (`--spread`), DataLoader workers in train_swapd,
 full_student `--pitch adaptive` and learned taps. Decoder FT on student energy: val mel 1.672 @5k, 1.619 @10k.
 Listening page v7 compares pitch variants through the FT 10k decoder.
+
+### Word melody as notes + learned shapes (2026-10-22, session 4, night)
+
+- Teacher self-consistency at word level (0.9x vs 1.0x renders): level |diff| 80 c, same 50 c bin 21%; pattern: corr
+  0.92, move direction 0.82, offset-removed 65 c, move spread 1.03 (eval_prosody_lm --teacher).
+- prosody_lm (tiny RWKV, sentence prefill) on 50 c word levels, epoch 5: AR free-running drifts (corr 0.76, spread
+  1.19); non-AR corr 0.84, direction 0.73, 90 c, spread 0.99. Scheduled sampling (--ss) and a HART-style hybrid
+  (--arch hybrid, RWKV + bidirectional attention, non-AR) queued.
+- Oracle F0Net with the teacher's word levels: note level 109 -> 81 c, note interval 91 -> 80 c, phoneme moves
+  unchanged (79 c, size 0.69): levels place words, not the motion inside them.
+- shape_codes.py (the user's "mutate the baseline tokens"): split tree on DCT shape coefficients, CCA split
+  direction, accept on render-to-render kappa + held-out text-probe gain. Cut at 8 (variance 0.56, kappa 0.57,
+  probe gain 0.37 nats/word; past 8 kappa < 0.5): flat 41%, gentle fall 16%, early fall 15%, gentle rise 14%, late
+  fall 6%, scoop 4%, big scoop (-665 c up to the note) 2.6%, dip-and-return 0.3%. Text-prior reassignment is off in
+  practice: even lam 0.05 moved a third of words (and replicate agreement rises trivially, renders share the text).
+  codes_level50_shape8.pkl; F0Net oracle with level + shape running (stage3_levelshape_oracle).
+- Decoder FT on student energy: val mel 1.615 @20k (best), 1.644 @25k.

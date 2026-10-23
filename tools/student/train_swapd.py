@@ -107,9 +107,9 @@ def swap_masks(N, T, fm, rng, device, **kw):
     return crossfade(torch.from_numpy(swap_masks_np(N, T, rng, **kw)).to(device), fm)
 
 
-def frame_codes(items, codes, T):
+def frame_codes(items, codes, T, fill=0):
     """[N, T] per-frame prosody code (prosody_codes.py token codes repeated over each token's frames)"""
-    out = torch.zeros(len(items), T, dtype=torch.long)
+    out = torch.full((len(items), T), fill, dtype=torch.long)
     for i, it in enumerate(items):
         c = np.repeat(codes[it.utt], it.frames)
         out[i, :len(c)] = torch.from_numpy(c[:T])
@@ -137,8 +137,9 @@ class Batches(torch.utils.data.Dataset):
     single-threaded collation, swap masks and note targets were the bottleneck): one length-bucketed batch per
     index, with the swap mask and (optionally) the note targets."""
 
-    def __init__(self, items, stats, batch_frames, notes, want_notes, seed, codes=None):
+    def __init__(self, items, stats, batch_frames, notes, want_notes, seed, codes=None, shapes=None):
         self.items, self.stats, self.notes, self.want, self.seed, self.codes = items, stats, notes, want_notes, seed, codes
+        self.shapes = shapes
         self.idx = batches(items, batch_frames, False, np.random.default_rng(0))
         self.epoch = 0
 
@@ -155,6 +156,8 @@ class Batches(torch.utils.data.Dataset):
             b['note_tgt'], b['note_sid'], b['note_lv'], b['note_pairs'] = self.notes.batch(its, T, 'cpu')
         if self.codes is not None:
             b['codes'] = frame_codes(its, self.codes, T)
+        if self.shapes is not None:
+            b['shapes'] = frame_codes(its, self.shapes, T, -1)
         return b
 
 
@@ -199,23 +202,29 @@ def main():
     print(f'{len(train)} train / {len(val)} val; loaded in {time.time() - t0:.0f} s', flush=True)
 
     phon = PhonemeNet(noise_dim=c1.get('noise', 0)).to(device)
-    codes, code_dim = None, 0
+    codes, code_dim, shapes, n_shapes = None, 0, None, 0
     if args.codes:
         import pickle
         from tools.student.prosody_codes import FIRST
         cb = pickle.load(open(Path(args.codes).expanduser(), 'rb'))
         codes = cb['token_codes']
-        if cb.get('mode') == 'level':       # word base level as a number (+ voiced-word, break flags)
-            code_dim, code_emb = 3, None
+        shapes, n_shapes = (cb['token_shapes'], cb['n_shapes']) if cb.get('mode') == 'level_shape' else (None, 0)
+        if cb.get('mode') in ('level', 'level_shape'):   # word base level as a number (+ voiced-word, break flags)
+            code_dim, code_emb = 3 + n_shapes, None      # + one-hot word shape (shape_codes.py)
             lv_bin, lv_range = cb['bin'], cb['range']
         else:
             code_dim = args.code_dim
             code_emb = nn.Embedding(FIRST + cb['k'], code_dim).to(device)
             nn.init.normal_(code_emb.weight, std=1.0)
 
-    def code_channels(c):
+    def code_channels(c, shp=None):
         if code_emb is not None:
             return code_emb(c).transpose(1, 2)
+        if n_shapes:
+            oh = F.one_hot(shp.clamp(min=0), n_shapes).float() * (shp >= 0).float()[..., None]
+            word = (c >= FIRST).float()
+            lvl = ((c - FIRST).float() * lv_bin - lv_range) / 600 * word
+            return CODE_GAIN * torch.cat([torch.stack([lvl, word, (c == 0).float()], 1), oh.transpose(1, 2)], 1)
         word = (c >= FIRST).float()
         lvl = ((c - FIRST).float() * lv_bin - lv_range) / 600 * word
         # x CODE_GAIN: these channels' input weights start at zero in a low-LR fine-tune; under Adam a k-times
@@ -255,7 +264,7 @@ def main():
             if f0net.inp.in_channels == x.shape[1] + POS_CH + code_dim:
                 x = torch.cat([x, position_channels(b['tokens'], b['frames'], x.shape[-1])], 1)
         if codes is not None:
-            x = torch.cat([x, code_channels(b['codes'])], 1)
+            x = torch.cat([x, code_channels(b['codes'], b.get('shapes'))], 1)
         o, h = f0net(x, films.get('f0'), hidden=True)
         lf_s = apply_taps(interp_unvoiced(o[:, 0], b['voiced'], fm), taps(h)) if taps else None
         return x, fm, o, lf_s
@@ -278,7 +287,7 @@ def main():
         for it in train + val:
             notes(it)
         print(f'note targets in {time.time() - t1:.0f} s', flush=True)
-    loader = torch.utils.data.DataLoader(Batches(train, stats, args.batch_frames, notes, want_notes, 0, codes), batch_size=None,
+    loader = torch.utils.data.DataLoader(Batches(train, stats, args.batch_frames, notes, want_notes, 0, codes, shapes), batch_size=None,
                                          shuffle=True, num_workers=args.workers, persistent_workers=True, prefetch_factor=4)
     step_n = 0
     for epoch in range(1, args.epochs + 1):
@@ -342,6 +351,8 @@ def main():
                 b = collate(its, stats)
                 if codes is not None:
                     b['codes'] = frame_codes(its, codes, b['log_f0'].shape[1])
+                if shapes is not None:
+                    b['shapes'] = frame_codes(its, shapes, b['log_f0'].shape[1], -1)
                 b = {k: v_.to(device) for k, v_ in b.items()}
                 x, fm, o, lf_s = forward(b)
                 tgt, sid, lv, pairs = notes.batch(its, x.shape[-1], device)
