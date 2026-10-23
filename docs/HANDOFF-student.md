@@ -418,3 +418,7 @@ Pending with the user:
   Launcher `run_k210_16k.sh`; resumes from latest.pt.
 - Listening page (teacher / no melody model / corpus melody / distill melody, 12 lines):
   https://claude.ai/artifact/6S8qxnpKgSsvC3M3rxJr7r; wavs in `~/hdd/.../student/listen_distill/`.
+- **User on the distill melody page (2026-10-23): "so much better ... the difference in quality from before is
+  shocking."** But the announcer preset (`_p1`, cluster 2) "doesn't sound quite like Portal 1 GLaDOS". Asked whether
+  the teacher's announcer takes miss it too (preset problem -> a dedicated P1 preset from the real P1 lines' style
+  centre, maybe quantized word levels / short glides) or only the student's.
