@@ -394,3 +394,27 @@ Pending with the user:
   score with `python -m tools.student.eval_prosody_lm <dir>/best.pt --device cpu`.
 - melody_retrieval baseline: corr 0.50 / direction 0.54 (retrieved melodies put moves on the wrong words): dropped.
 - The user allows overnight GPU batches; ask before starting anything on the GPU (Strata shares it).
+
+## Update 2026-10-23 (session 5, overnight: whole GPU free, user's clock cap 1200 MHz, do not change it)
+- SSD is ~95% full (23 GB free): write everything to ~/hdd.
+- **Distillation render finished**: 59,996 / 60,000 lines in `corpus_work/render_distill/feat` (4 shards; ~22 lines/s in
+  total at 1200 MHz). Launcher `~/hdd/.../student/run_distill4.sh`.
+- Codes: `prosody_codes --mode level --distill` -> `codes_level50_distill.pkl` (same preset medians and bins as
+  codes_level50, so the level-conditioned F0Net `stage3_level_oracle/epoch_04.pt` reads them unchanged).
+  `prosody_lm --distill` adds those lines to training; validation is still presets_eval.
+- **Melody with distillation data** (`prosody_lm_level_hybrid_distill`, hybrid, 20 epochs, best epoch 14): val CE
+  2.270 (corpus-only 2.375); pattern corr **0.87** / direction **0.76** / offset-removed **81 c** / spread 0.96 (corpus
+  only 0.85 / 0.74 / 87 / 1.00; teacher vs itself 0.92 / 0.82 / 65 / 1.03). The best melody model so far.
+- Also launched by `run_melody_distill.sh`: `prosody_lm_level_hybrid_crf_distill` (CRF + delivery head), and
+  `prosody_lm_level_hybrid_big_distill` (d 256, 4 layers, hidden 512; epoch 4 val CE 2.298). Score with eval_prosody_lm.
+- Old CRF (corpus only) scored: 0.84 / 0.71 / 90 c / 0.95, no better than the hybrid.
+- **Delivery predictor** (`tools/student/delivery_pred.py`, out `delivery_pred/`): val R2 of the 128-d within-preset
+  deviation: ridge 0.365 (the "0.75" in session 4 was another measure), attention-pooled net **0.412** (corpus);
+  adding the distill lines does not help (ridge 0.361, net 0.35 then collapses): Gutenberg prose sits elsewhere in
+  style space. Keep delivery prediction on corpus data.
+- **K210 decoder**: `stage2_k210_16k` (16 kHz, hop 128, seg 125, 384x16), fine-tuned from the 24 kHz FT-energy
+  generator (step 20k) + its 30k discriminators (`stage2_384x16_ft_energy/merged_g20k_d30k.pt`), student energy p 0.8,
+  lr 1e-4, 100k steps (~2 steps/s, ~14 h). Val mel 3.35 at step 0 -> 1.707 @5k -> 1.819 @10k (GAN swing; listen).
+  Launcher `run_k210_16k.sh`; resumes from latest.pt.
+- Listening page (teacher / no melody model / corpus melody / distill melody, 12 lines):
+  https://claude.ai/artifact/6S8qxnpKgSsvC3M3rxJr7r; wavs in `~/hdd/.../student/listen_distill/`.

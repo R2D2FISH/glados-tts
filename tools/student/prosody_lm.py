@@ -301,6 +301,8 @@ def main():
     ap.add_argument('--epochs', type=int, default=30)
     ap.add_argument('--batch', type=int, default=64)
     ap.add_argument('--lr', type=float, default=1e-3)
+    ap.add_argument('--distill', action='store_true', help='add the prosody-only distillation lines (render_distill) to '
+                    'the training set (needs codes made with prosody_codes --distill); validation is unchanged')
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
     out = Path(args.out).expanduser(); out.mkdir(parents=True, exist_ok=True)
@@ -312,6 +314,13 @@ def main():
     w = Path(args.work); keep = Path(c1['out']) / 'keep_all.txt'
     train = load_split(w / 'render', [w / 'manifests/presets_train.jsonl'], keep, 24000, 256)
     val = load_split(w / 'render', [w / 'manifests/presets_eval.jsonl'], keep, 24000, 256)
+    feat_dir = {it.utt: w / 'render' / 'feat' for it in train + val}
+    if args.distill:
+        assert not (args.clip_style or args.pred_style), '--distill: per-line style inputs not wired for distillation lines'
+        extra = [it for it in load_split(w / 'render_distill', [w / 'manifests/distill_books.jsonl'], None, 24000, 256) if it.utt in codes]
+        feat_dir.update({it.utt: w / 'render_distill' / 'feat' for it in extra})
+        print(f'+ {len(extra)} distillation lines', flush=True)
+        train = train + extra
     t0 = time.time()
     cs = None
     if args.pred_style:
@@ -333,7 +342,7 @@ def main():
     dtarget, dinfo = None, None
     if args.delivery_dim:
         from sklearn.decomposition import PCA
-        clip = {it.utt: np.load(w / 'render' / 'feat' / f'{it.utt}.npz')['style_s'].astype(np.float32) for it in train + val}
+        clip = {it.utt: np.load(feat_dir[it.utt] / f'{it.utt}.npz')['style_s'].astype(np.float32) for it in train + val}
         pre = {u: int(u.rsplit('_p', 1)[1]) for u in clip}
         mean_s = {p: np.mean([clip[it.utt] for it in train if pre[it.utt] == p], 0) for p in set(pre.values())}
         dev_ = {u: clip[u] - mean_s[pre[u]] for u in clip}

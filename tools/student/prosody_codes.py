@@ -122,6 +122,9 @@ def main():
     ap.add_argument('--bin', type=float, default=50.0, help='level mode: bin width in cents')
     ap.add_argument('--work', default='corpus_work')
     ap.add_argument('--keep', default='~/hdd/machine-learning/tts/student/stage1_presets_pos/keep_all.txt')
+    ap.add_argument('--distill', action='store_true', help='level mode: also code the prosody-only distillation lines '
+                    '(render_distill, manifests/distill_books.jsonl; no keep filter, they have no audio to score) with '
+                    "the training set's preset medians")
     args = ap.parse_args()
     from sklearn.cluster import MiniBatchKMeans
     w = Path(args.work)
@@ -135,8 +138,11 @@ def main():
         for p_ in sorted({preset_of(it.utt) for it in train}):
             pm[p_] = float(np.median(np.concatenate([it.log_f0[it.voiced > 0] for it in train if preset_of(it.utt) == p_])))
         print('preset median Hz', {k: round(float(np.exp(v)), 1) for k, v in pm.items()}, flush=True)
+        extra = load_split(w / 'render_distill', [w / 'manifests/distill_books.jsonl'], None, 24000, 256) if args.distill else []
+        if extra:
+            print(f'{len(extra)} distillation lines', flush=True)
         codes, lvs = {}, []
-        for it in train + val:
+        for it in train + val + extra:
             segs, lv = word_levels(it, pm[preset_of(it.utt)])
             c, n = level_bins(lv, args.bin)
             codes[it.utt] = token_codes(segs, c, len(it.tokens))
