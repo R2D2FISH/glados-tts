@@ -67,7 +67,7 @@ def main():
         ck = torch.load(Path(path).expanduser(), map_location=dev, weights_only=False)
         cfg = ck['config']
         m = ProsodyLM(cfg['in_dim'], cfg['n_codes'], cfg['d'], cfg['layers'], cfg['hidden'], ar=not cfg['no_ar'],
-                      prefill=not cfg.get('no_prefill', False)).to(dev).eval()
+                      prefill=not cfg.get('no_prefill', False), arch=cfg.get('arch', 'rwkv')).to(dev).eval()
         m.load_state_dict(ck['model'])
         err, same, near, sp, corr, dirs, oerr = [], [], [], [], [], [], []
         g = torch.Generator(device=dev).manual_seed(0)

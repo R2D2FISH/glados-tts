@@ -80,14 +80,35 @@ class Block(nn.Module):
         return x + self.ffn(self.ln2(x))
 
 
-class ProsodyLM(nn.Module):
-    def __init__(self, in_dim, n_codes, d=128, layers=2, hidden=256, code_dim=32, ar=True, dropout=0.1, prefill=True):
+class AttnBlock(nn.Module):
+    """Bidirectional self-attention over the sentence's segments (HART, arXiv 2610.12883: interleaving attention with
+    RWKV lets every position query the history directly instead of through the recurrent state's decay)."""
+
+    def __init__(self, d, hidden, heads=4):
         super().__init__()
+        self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d)
+        self.att = nn.MultiheadAttention(d, heads, batch_first=True)
+        self.ffn = nn.Sequential(nn.Linear(d, hidden), nn.GELU(), nn.Linear(hidden, d))
+
+    def forward(self, x, pad=None):
+        h = self.ln1(x)
+        x = x + self.att(h, h, h, key_padding_mask=pad, need_weights=False)[0]
+        return x + self.ffn(self.ln2(x))
+
+
+class ProsodyLM(nn.Module):
+    def __init__(self, in_dim, n_codes, d=128, layers=2, hidden=256, code_dim=32, ar=True, dropout=0.1, prefill=True,
+                 arch='rwkv'):
+        super().__init__()
+        self.arch = arch
+        if arch == 'hybrid':           # non-autoregressive, whole sentence at once: RWKV and attention blocks 1:1
+            ar, prefill = False, False
         self.n_codes, self.ar, self.prefill = n_codes, ar, prefill
         self.code = nn.Embedding(n_codes + 2, code_dim)           # + BOS, + PROMPT (prefill steps)
         self.inp = nn.Linear(in_dim + code_dim, d)
         self.ln0 = nn.LayerNorm(d)
-        self.blocks = nn.ModuleList(Block(d, hidden) for _ in range(layers))
+        self.blocks = nn.ModuleList((AttnBlock(d, hidden) if arch == 'hybrid' and i % 2 else Block(d, hidden))
+                                    for i in range(layers))
         self.ln_out = nn.LayerNorm(d)
         self.head = nn.Linear(d, n_codes)
         self.drop = nn.Dropout(dropout)
@@ -109,8 +130,13 @@ class ProsodyLM(nn.Module):
                 full[i, n:n + T] = x[i]
             x = full
         x = self.ln0(x)
+        pad = None
+        if self.arch == 'hybrid':
+            N, T = x.shape[:2]
+            ln = torch.tensor(lens if lens is not None else [T] * N, device=x.device)
+            pad = torch.arange(T, device=x.device)[None] >= ln[:, None]
         for b in self.blocks:
-            x = b(x)
+            x = b(x, pad) if isinstance(b, AttnBlock) else b(x)
         if self.prefill:
             x = torch.stack([x[i, n:n + T] for i, n in enumerate(lens)])
         return self.head(self.ln_out(x))
@@ -120,6 +146,10 @@ class ProsodyLM(nn.Module):
         """Greedy (or sampled) left to right; recomputes the causal pass each step (T ~ 30 words): fine offline.
         Output t depends only on the prefill and decode steps <= t, so later placeholder codes don't leak."""
         N, T, _ = feats.shape
+        if not self.ar:                # no feedback: one pass
+            lo = self(feats, torch.full((N, T), self.n_codes, dtype=torch.long, device=feats.device), lens)
+            return lo.argmax(-1) if temperature <= 0 else torch.multinomial(
+                torch.softmax(lo.reshape(N * T, -1) / temperature, -1), 1, generator=gen).view(N, T)
         prev = torch.full((N, T), self.n_codes, dtype=torch.long, device=feats.device)
         out = torch.zeros(N, T, dtype=torch.long, device=feats.device)
         for t in range(T):
@@ -186,6 +216,7 @@ def main():
     ap.add_argument('--layers', type=int, default=2)
     ap.add_argument('--hidden', type=int, default=256)
     ap.add_argument('--no-prefill', action='store_true', help='start decoding with an empty state')
+    ap.add_argument('--arch', choices=['rwkv', 'hybrid'], default='rwkv', help='hybrid: RWKV + bidirectional attention 1:1, non-autoregressive')
     ap.add_argument('--no-ar', action='store_true', help='ignore previous codes (independent per-word classifier, for comparison)')
     ap.add_argument('--ss', type=float, default=0.0, help='scheduled sampling: final fraction of previous codes replaced by the '
                     "model's own (sampled) picks from a teacher-forced first pass; ramps up linearly over training")
@@ -206,7 +237,8 @@ def main():
     t0 = time.time()
     F_ = segment_features(train + val, phon, sproj, dev)
     print(f'{len(train)} train / {len(val)} val; segment features in {time.time() - t0:.0f} s', flush=True)
-    model = ProsodyLM(F_[train[0].utt][0].shape[1], n_codes, args.d, args.layers, args.hidden, ar=not args.no_ar, prefill=not args.no_prefill).to(dev)
+    model = ProsodyLM(F_[train[0].utt][0].shape[1], n_codes, args.d, args.layers, args.hidden, ar=not args.no_ar, prefill=not args.no_prefill,
+                      arch=args.arch).to(dev)
     print(f'{sum(p.numel() for p in model.parameters()) / 1e3:.0f}k parameters', flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     tr_u = [it.utt for it in train]; va_u = [it.utt for it in val]
