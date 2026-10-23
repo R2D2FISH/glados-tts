@@ -11,6 +11,8 @@ F0Net (L1-trained) undershoots: only ~half its note moves reach 90% of the teach
   (initialised to a Hann), applied to its own interpolated log-F0 on the CPU.
 - plateaus / NoteTargets: the teacher's plateaus, for a note-level loss (plateau means and the intervals
   between consecutive plateaus).
+- fuzzy_kf: the user's suggestion (2026-10-22): a fuzzy adaptive Kalman smoother with a hold/glide membership;
+  removes in-note jitter and int8 steps almost entirely while leaving glides as they are.
 - spread_loss: matches the size of pitch moves (RMS change over 2-8 frames) per utterance. The teacher's own
   notes are only loosely determined by the text (same line at 0.9x/1.1x speed: token-to-token moves differ by
   ~47 cents), so the L1 average shrinks moves to 0.70 of the teacher's; this keeps them full size.
@@ -165,3 +167,40 @@ def spread_loss(lf, tgt, vm, lags=SPREAD_LAGS):
         r = 0.5 * (torch.log(ds + 1e-8) - torch.log(dt + 1e-8))
         loss = loss + (r.abs() * ok).sum() / ok.sum().clamp(min=1)
     return loss / len(lags)
+
+
+def fuzzy_kf(lf, q_hold=0.3, q_glide=1000.0, a=6.0, b=0.0, r0=6.0, k=1.5, ema=0.0, win=15, return_mu=False):
+    """Fuzzy adaptive Kalman smoother on [T] log-F0 (unvoiced interpolated) -> [T]. State [pitch, velocity] in
+    cents, constant-velocity model, white-noise acceleration q. Per frame, degree of mismatch DoM = (EMA of)
+    innovation^2 / the innovation variance expected while holding; fuzzy 'glide' membership
+    mu = sigmoid(a * (log DoM - b)); q = q_hold * (q_glide / q_hold) ** mu. Measurement noise from the local jitter
+    (r0 floor). Forward filter then Rauch-Tung-Striebel backward pass, so no lag. Teacher (60 eval lines): in-note
+    jitter 6.4 -> 0.4 cents with glide rise (53 ms) and note completion (99%) unchanged; F0Net with int8 steps
+    -> 0.1 cents. A few dozen float ops per frame on the CPU."""
+    z = np.asarray(lf, float) * C2; T = len(z)
+    jit = median_filter(np.abs(np.diff(z, 2, prepend=z[0], append=z[-1])), size=win, mode='nearest')
+    R = np.maximum(r0, k * jit) ** 2
+    F = np.array([[1., 1.], [0., 1.]]); G = np.array([[1/3, 1/2], [1/2, 1.]])
+    x = np.array([z[0], 0.]); P = np.diag([R[0], 100.])
+    xs = np.zeros((T, 2)); Ps = np.zeros((T, 2, 2)); xp_ = np.zeros((T, 2)); Pp_ = np.zeros((T, 2, 2)); mus = np.zeros(T)
+    m2 = R[0]
+    for t in range(T):
+        if t:
+            xp = F @ x
+            S0 = (F @ P @ F.T)[0, 0] + q_hold / 3 + R[t]            # expected innovation variance if holding
+            e = z[t] - xp[0]
+            m2 = ema * m2 + (1 - ema) * e * e
+            mu = 1 / (1 + np.exp(-a * (np.log(m2 / S0 + 1e-9) - b)))
+            q = q_hold * (q_glide / q_hold) ** mu
+            Pp = F @ P @ F.T + q * G
+        else:
+            xp, Pp, mu = x, P, 0.
+        mus[t] = mu; xp_[t] = xp; Pp_[t] = Pp
+        S = Pp[0, 0] + R[t]; K = Pp[:, 0] / S
+        x = xp + K * (z[t] - xp[0]); P = Pp - np.outer(K, Pp[0])
+        xs[t] = x; Ps[t] = P
+    for t in range(T - 2, -1, -1):                                  # RTS
+        C = Ps[t] @ F.T @ np.linalg.inv(Pp_[t + 1])
+        xs[t] = xs[t] + C @ (xs[t + 1] - xp_[t + 1]); Ps[t] = Ps[t] + C @ (Ps[t + 1] - Pp_[t + 1]) @ C.T
+    out = (xs[:, 0] / C2).astype(np.float32)
+    return (out, mus) if return_mu else out
