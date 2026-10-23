@@ -440,3 +440,17 @@ Pending with the user:
   0.99: same as the plain hybrid, so data is the lever. Rendering all 150k Gutenberg candidates
   (`run_distill_all.sh`, manifest `distill_books_all`; prosody_codes/prosody_lm `--distill-manifest distill_books_all`).
 - K210 16 kHz decoder: val mel 1.617 @35k, 1.791 @40k (swinging).
+
+### bf16 trial (2026-10-23, GeForce 3090 at 1200 MHz, stock driver)
+- `--bf16` (autocast around dec+head) is **slower** here: K210 run 200-230 s / 200 steps fp32 -> ~281 s bf16; FiLM run
+  ~307 s -> ~286-293 s (within noise of contention). Depthwise convs gain nothing from tensor cores and pay the casts.
+- FiLM run went NaN within 200 steps of switching to bf16 (GAN losses). Reverted both runs to fp32; FiLM restored from
+  `stage2_384x16_film/snap_010000.pt` (NaN checkpoint kept as `nan_bf16_latest.pt.bad`), K210 resumed at 60k.
+- Telemetry while compute-bound: SM 100 %, memory bandwidth ~20 %, ~168 W of 420 W, no throttle flags: the clock cap
+  is the only limiter. Re-test bf16 after the user's reboot (datacenter-bf16 tweak) with `bench_bf16.sh` on an idle GPU,
+  but expect little for this model; if used, keep the discriminator/losses in fp32.
+
+### Decoder FiLM at 10k steps (voice_quality, ap 2.5-5 kHz dB; teacher / dec_tf FT20k / dec_tf FiLM10k)
+sarcasm -5.80/-4.77/-4.95, announcer -6.70/-5.78/-5.78, deadpan -5.94/-5.15/-5.11, taunt -5.94/-5.03/-5.21,
+rant -4.73/-4.81/-4.37. Per-preset spread widened (1.0 -> 1.4 dB; teacher 2.0) but the announcer gap (~0.9 dB) has
+not moved yet. Re-check at 20k/30k.
