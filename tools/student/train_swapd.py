@@ -28,6 +28,7 @@ from tools.student.notes import C2, NoteTargets, TapHead, apply_taps, note_loss,
 from tools.student.train_predictors import evaluate, regulate, shape_loss, masks
 
 CH = ('pitch', 'voicing', 'energy')
+CODE_GAIN = 10.0
 
 
 class SwapD(nn.Module):
@@ -106,13 +107,38 @@ def swap_masks(N, T, fm, rng, device, **kw):
     return crossfade(torch.from_numpy(swap_masks_np(N, T, rng, **kw)).to(device), fm)
 
 
+def frame_codes(items, codes, T):
+    """[N, T] per-frame prosody code (prosody_codes.py token codes repeated over each token's frames)"""
+    out = torch.zeros(len(items), T, dtype=torch.long)
+    for i, it in enumerate(items):
+        c = np.repeat(codes[it.utt], it.frames)
+        out[i, :len(c)] = torch.from_numpy(c[:T])
+    return out
+
+
+def token_moves(pred, it):
+    """Per-token median log-F0 on teacher-voiced frames, offset removed: mean |interval error| (cents) and the
+    student's/teacher's interval spread. The teacher vs its own 0.9x/1.1x renders: ~47 cents, 1.0."""
+    e = np.r_[0, np.cumsum(it.frames)]
+    v = it.voiced > 0
+    a, b = [], []
+    for s, t in zip(e[:-1], e[1:]):
+        m = v[s:t]
+        if m.sum() >= 2:
+            a.append(np.median(it.log_f0[s:t][m])); b.append(np.median(pred[s:t][m]))
+    if len(a) < 4:
+        return None
+    da, db = np.diff(np.array(a)), np.diff(np.array(b))
+    return np.abs(da - db).mean() * C2, db.std() / max(da.std(), 1e-6)
+
+
 class Batches(torch.utils.data.Dataset):
     """Prepared training batches for DataLoader workers (the GPU step is milliseconds for this small net;
     single-threaded collation, swap masks and note targets were the bottleneck): one length-bucketed batch per
     index, with the swap mask and (optionally) the note targets."""
 
-    def __init__(self, items, stats, batch_frames, notes, want_notes, seed):
-        self.items, self.stats, self.notes, self.want, self.seed = items, stats, notes, want_notes, seed
+    def __init__(self, items, stats, batch_frames, notes, want_notes, seed, codes=None):
+        self.items, self.stats, self.notes, self.want, self.seed, self.codes = items, stats, notes, want_notes, seed, codes
         self.idx = batches(items, batch_frames, False, np.random.default_rng(0))
         self.epoch = 0
 
@@ -127,6 +153,8 @@ class Batches(torch.utils.data.Dataset):
         b['swap'] = torch.from_numpy(swap_masks_np(len(its), T, rng))
         if self.want:
             b['note_tgt'], b['note_sid'], b['note_lv'], b['note_pairs'] = self.notes.batch(its, T, 'cpu')
+        if self.codes is not None:
+            b['codes'] = frame_codes(its, self.codes, T)
         return b
 
 
@@ -148,6 +176,8 @@ def main():
     ap.add_argument('--note', type=float, default=0.0, help='note-level loss weight (teacher plateau means + intervals, notes.note_loss)')
     ap.add_argument('--spread', type=float, default=0.0, help='move-size loss weight (notes.spread_loss)')
     ap.add_argument('--workers', type=int, default=6, help='DataLoader workers preparing batches')
+    ap.add_argument('--codes', help='prosody_codes .pkl: condition F0Net on per-word contour codes (teacher codes in training)')
+    ap.add_argument('--code-dim', type=int, default=16, help='code embedding channels into F0Net')
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
     out = Path(args.out).expanduser()
@@ -169,22 +199,48 @@ def main():
     print(f'{len(train)} train / {len(val)} val; loaded in {time.time() - t0:.0f} s', flush=True)
 
     phon = PhonemeNet(noise_dim=c1.get('noise', 0)).to(device)
-    f0net = F0Net(block=c1['block'], style_ch=STYLE_CH, dropout=c1.get('dropout', 0.0), pos_ch=POS_CH if c1.get('pos') else 0).to(device)
+    codes, code_dim = None, 0
+    if args.codes:
+        import pickle
+        from tools.student.prosody_codes import FIRST
+        cb = pickle.load(open(Path(args.codes).expanduser(), 'rb'))
+        codes = cb['token_codes']
+        if cb.get('mode') == 'level':       # word base level as a number (+ voiced-word, break flags)
+            code_dim, code_emb = 3, None
+            lv_bin, lv_range = cb['bin'], cb['range']
+        else:
+            code_dim = args.code_dim
+            code_emb = nn.Embedding(FIRST + cb['k'], code_dim).to(device)
+            nn.init.normal_(code_emb.weight, std=1.0)
+
+    def code_channels(c):
+        if code_emb is not None:
+            return code_emb(c).transpose(1, 2)
+        word = (c >= FIRST).float()
+        lvl = ((c - FIRST).float() * lv_bin - lv_range) / 600 * word
+        # x CODE_GAIN: these channels' input weights start at zero in a low-LR fine-tune; under Adam a k-times
+        # larger input is a k-times faster weight (at gain 1 the oracle levels were still unused after an epoch)
+        return CODE_GAIN * torch.stack([lvl, word, (c == 0).float()], 1)
+    f0net = F0Net(block=c1['block'], style_ch=STYLE_CH, dropout=c1.get('dropout', 0.0),
+                  pos_ch=(POS_CH if c1.get('pos') else 0) + code_dim).to(device)
     film = dict(film_f0=(len(f0net.blocks), f0net.inp.out_channels), film_dur=(len(phon.dur), phon.dur_in.out_channels)) if c1.get('film') else {}
     sproj = StyleProj(**film).to(device)
+    w = ck['f0']['inp.weight']
+    if w.shape[1] < f0net.inp.in_channels:       # code channels start at zero weight: the run starts at stage 1
+        ck['f0']['inp.weight'] = torch.cat([w, w.new_zeros(w.shape[0], f0net.inp.in_channels - w.shape[1], w.shape[2])], 1)
     phon.load_state_dict(ck['phoneme']); f0net.load_state_dict(ck['f0']); sproj.load_state_dict(ck['style_proj'])
     phon.eval(); sproj.eval()
     for p in list(phon.parameters()) + list(sproj.parameters()):
         p.requires_grad_(False)
     d = SwapD(f0net.inp.in_channels, ch=args.d_ch).to(device)
     taps = TapHead(f0net.inp.out_channels, args.taps).to(device) if args.taps else None
-    g_params = list(f0net.parameters()) + (list(taps.parameters()) if taps else [])
+    g_params = list(f0net.parameters()) + (list(taps.parameters()) if taps else []) + (list(code_emb.parameters()) if codes is not None and code_emb is not None else [])
     opt = torch.optim.AdamW(g_params, lr=args.lr, weight_decay=c1.get('wd', 1e-4))
     notes = NoteTargets()
     d_opt = torch.optim.AdamW(d.parameters(), lr=args.d_lr, betas=(0.5, 0.9), weight_decay=1e-4)
     chw = torch.tensor([float(x) for x in args.ch_w.split(',')], device=device)[None, :, None]
     rng = np.random.default_rng(0)
-    cfg = {**c1, 'out': str(out), 'stage3': {**vars(args)}}
+    cfg = {**c1, 'out': str(out), 'stage3': {**vars(args)}, 'code_dim': code_dim, 'codes': args.codes}
     (out / 'config.json').write_text(json.dumps(cfg, indent=1))
     log = open(out / 'log.jsonl', 'a')
 
@@ -196,8 +252,10 @@ def main():
             feats, _ = phon(b['tokens'], b['tok_len'], s_phon, films.get('dur'))
             x = regulate(feats, b['frames'], b['frame_len'])
             x = torch.cat([x, style_channels(s_frame, x.shape[-1])], 1)
-            if f0net.inp.in_channels == x.shape[1] + POS_CH:
+            if f0net.inp.in_channels == x.shape[1] + POS_CH + code_dim:
                 x = torch.cat([x, position_channels(b['tokens'], b['frames'], x.shape[-1])], 1)
+        if codes is not None:
+            x = torch.cat([x, code_channels(b['codes'])], 1)
         o, h = f0net(x, films.get('f0'), hidden=True)
         lf_s = apply_taps(interp_unvoiced(o[:, 0], b['voiced'], fm), taps(h)) if taps else None
         return x, fm, o, lf_s
@@ -220,7 +278,7 @@ def main():
         for it in train + val:
             notes(it)
         print(f'note targets in {time.time() - t1:.0f} s', flush=True)
-    loader = torch.utils.data.DataLoader(Batches(train, stats, args.batch_frames, notes, want_notes, 0), batch_size=None,
+    loader = torch.utils.data.DataLoader(Batches(train, stats, args.batch_frames, notes, want_notes, 0, codes), batch_size=None,
                                          shuffle=True, num_workers=args.workers, persistent_workers=True, prefetch_factor=4)
     step_n = 0
     for epoch in range(1, args.epochs + 1):
@@ -271,14 +329,20 @@ def main():
             if step_n % 200 == 0:
                 print(f'  step {step_n}: ' + ' '.join(f'{k} {v / nb:.3f}' for k, v in tot.items()), flush=True)
         # validation: stage-1 metrics + discriminator accuracy on all-student vs teacher contours
-        v = evaluate(phon, f0net, val, stats, device, args.batch_frames, sproj)
+        if codes is None:
+            v = evaluate(phon, f0net, val, stats, device, args.batch_frames, sproj)
+        else:                          # evaluate() has no code input; token_moves below is the measure
+            v = {k: float('nan') for k in ('f0_rmse_cents', 'voicing_acc', 'energy_mae', 'f0_spread_ratio', 'en_spread_ratio')}
         phon.eval(); f0net.eval()     # evaluate() leaves both in train mode
         if taps: taps.eval()
-        vacc, vn, vnote = torch.zeros(3, device=device), 0, np.zeros(2)
+        vacc, vn, vnote, tmv = torch.zeros(3, device=device), 0, np.zeros(2), []
         with torch.no_grad():
             for idx in batches(val, args.batch_frames, False, np.random.default_rng(1)):
                 its = [val[i] for i in idx]
-                b = {k: v_.to(device) for k, v_ in collate(its, stats).items()}
+                b = collate(its, stats)
+                if codes is not None:
+                    b['codes'] = frame_codes(its, codes, b['log_f0'].shape[1])
+                b = {k: v_.to(device) for k, v_ in b.items()}
                 x, fm, o, lf_s = forward(b)
                 tgt, sid, lv, pairs = notes.batch(its, x.shape[-1], device)
                 stu, tea, m = swap_batch(b, x, fm, o, lf_s, tgt)
@@ -287,19 +351,23 @@ def main():
                 # note-level error of what the decoder gets (taps, or smooth_f0's Hann without them), in cents
                 pf = lf_s if taps else smooth_f0(torch.stack([interp_unvoiced(o[:, 0], b['voiced'], fm), o[:, 1], o[:, 2]], 1))[:, 0]
                 vnote += np.array([t.item() for t in note_loss(pf, sid, lv, pairs)]) * C2 * len(idx)
-        vacc = (vacc / vn).tolist(); vnote = (vnote / vn).tolist()
+                pn = pf.cpu().numpy()
+                tmv += [r for r in (token_moves(pn[i], it) for i, it in enumerate(its)) if r is not None]
+        vacc = (vacc / vn).tolist(); vnote = (vnote / vn).tolist(); tmv = np.mean(tmv, 0).tolist()
         if taps: taps.train()
         rec_ = {'epoch': epoch, 'sec': round(time.time() - te, 1), 'train': {k: round(x / nb, 4) for k, x in tot.items()},
                 'val': {**{k: round(x, 4) for k, x in v.items()}, **{f'dacc_{c}': round(a, 4) for c, a in zip(CH, vacc)},
-                        'note_level_cents': round(vnote[0], 1), 'note_interval_cents': round(vnote[1], 1)}}
+                        'note_level_cents': round(vnote[0], 1), 'note_interval_cents': round(vnote[1], 1),
+                        'token_interval_cents': round(tmv[0], 1), 'token_move_size': round(tmv[1], 3)}}
         log.write(json.dumps(rec_) + '\n'); log.flush()
         print(f"epoch {epoch}: f0 {v['f0_rmse_cents']:.0f}c voicing {v['voicing_acc']:.3f} energy {v['energy_mae']:.3f} "
               f"spread f0 {v['f0_spread_ratio']:.2f} en {v['en_spread_ratio']:.2f} | val D acc "
               + ' '.join(f'{c} {a:.3f}' for c, a in zip(CH, vacc))
-              + f" | notes: level {vnote[0]:.1f}c interval {vnote[1]:.1f}c ({rec_['sec']} s)", flush=True)
+              + f" | notes: level {vnote[0]:.1f}c interval {vnote[1]:.1f}c | token moves {tmv[0]:.0f}c size {tmv[1]:.2f} ({rec_['sec']} s)", flush=True)
         torch.save({'phoneme': phon.state_dict(), 'f0': f0net.state_dict(), 'style_proj': sproj.state_dict(),
                     'config': cfg, 'epoch': epoch, 'val': rec_['val'], 'swapd': d.state_dict(),
-                    'taps': taps.state_dict() if taps else None}, out / f'epoch_{epoch:02d}.pt')
+                    'taps': taps.state_dict() if taps else None,
+                    'code_emb': code_emb.state_dict() if codes is not None and code_emb is not None else None}, out / f'epoch_{epoch:02d}.pt')
 
 
 if __name__ == '__main__':

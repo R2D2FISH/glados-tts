@@ -1,0 +1,262 @@
+"""Tiny RWKV over words: picks each word's pitch contour code (prosody_codes.py), conditioned on its own previous
+picks, so the student commits to one deliberate pattern instead of averaging the teacher's alternatives.
+
+One step per segment (word or separator). Input per step: the frozen stage-1 PhonemeNet features averaged over the
+segment's tokens (the bidirectional LSTM in there supplies whole-sentence look-ahead), the preset's frame style,
+log segment length and a word flag, plus the previous step's code. RWKV-4 style blocks (token shift; time-mix with
+a per-channel exponentially decaying WKV recurrence, numerically stable form; squared-ReLU channel-mix). Fixed-size
+state, a few small matrix-vector products per word: runs on the K210's CPU. Loss: cross-entropy on word segments,
+previous codes teacher-forced; decoding is greedy (or low temperature).
+
+    python -m tools.student.prosody_lm --out ~/hdd/machine-learning/tts/student/prosody_lm \
+        --codes ~/hdd/machine-learning/tts/student/codes_k64.pkl
+"""
+import argparse
+import json
+import pickle
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from tools.student.data import load_split
+from tools.student.k210_f0net import load as load_stage1
+from tools.student.prosody_codes import FIRST, segments
+
+
+class TimeMix(nn.Module):
+    def __init__(self, d):
+        super().__init__()
+        self.mix_k, self.mix_v, self.mix_r = (nn.Parameter(torch.full((d,), 0.5)) for _ in range(3))
+        self.decay = nn.Parameter(torch.linspace(-3, 1, d))      # w = -exp(decay): per-channel memory length
+        self.first = nn.Parameter(torch.zeros(d))                # u: bonus for the current step
+        self.k, self.v, self.r, self.o = (nn.Linear(d, d, bias=False) for _ in range(4))
+
+    def forward(self, x):                                        # [N, T, d]
+        xx = F.pad(x, (0, 0, 1, -1))                             # token shift: previous step
+        k = self.k(x * self.mix_k + xx * (1 - self.mix_k))
+        v = self.v(x * self.mix_v + xx * (1 - self.mix_v))
+        r = torch.sigmoid(self.r(x * self.mix_r + xx * (1 - self.mix_r)))
+        w, u = -torch.exp(self.decay), self.first
+        N, T, d = x.shape
+        aa = x.new_zeros(N, d); bb = x.new_zeros(N, d); pp = x.new_full((N, d), -1e30)
+        out = []
+        for t in range(T):
+            kt, vt = k[:, t], v[:, t]
+            ww = u + kt
+            p = torch.maximum(pp, ww)
+            e1, e2 = torch.exp(pp - p), torch.exp(ww - p)
+            out.append((e1 * aa + e2 * vt) / (e1 * bb + e2))
+            ww = pp + w
+            p = torch.maximum(ww, kt)
+            e1, e2 = torch.exp(ww - p), torch.exp(kt - p)
+            aa, bb, pp = e1 * aa + e2 * vt, e1 * bb + e2, p
+        return self.o(r * torch.stack(out, 1))
+
+
+class ChannelMix(nn.Module):
+    def __init__(self, d, hidden):
+        super().__init__()
+        self.mix_k, self.mix_r = nn.Parameter(torch.full((d,), 0.5)), nn.Parameter(torch.full((d,), 0.5))
+        self.k, self.v, self.r = nn.Linear(d, hidden, bias=False), nn.Linear(hidden, d, bias=False), nn.Linear(d, d, bias=False)
+
+    def forward(self, x):
+        xx = F.pad(x, (0, 0, 1, -1))
+        k = torch.relu(self.k(x * self.mix_k + xx * (1 - self.mix_k))) ** 2
+        return torch.sigmoid(self.r(x * self.mix_r + xx * (1 - self.mix_r))) * self.v(k)
+
+
+class Block(nn.Module):
+    def __init__(self, d, hidden):
+        super().__init__()
+        self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d)
+        self.att, self.ffn = TimeMix(d), ChannelMix(d, hidden)
+
+    def forward(self, x):
+        x = x + self.att(self.ln1(x))
+        return x + self.ffn(self.ln2(x))
+
+
+class ProsodyLM(nn.Module):
+    def __init__(self, in_dim, n_codes, d=128, layers=2, hidden=256, code_dim=32, ar=True, dropout=0.1, prefill=True):
+        super().__init__()
+        self.n_codes, self.ar, self.prefill = n_codes, ar, prefill
+        self.code = nn.Embedding(n_codes + 2, code_dim)           # + BOS, + PROMPT (prefill steps)
+        self.inp = nn.Linear(in_dim + code_dim, d)
+        self.ln0 = nn.LayerNorm(d)
+        self.blocks = nn.ModuleList(Block(d, hidden) for _ in range(layers))
+        self.ln_out = nn.LayerNorm(d)
+        self.head = nn.Linear(d, n_codes)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, feats, prev, lens=None):                   # [N, T, in_dim], [N, T] previous codes (BOS first)
+        """With prefill (default), the state first reads every segment of the sentence (PROMPT in the code slot),
+        then decodes from word 1: the plan for the whole sentence (how it ends: question, exclamation, a list
+        resolving) is in the state before the first pick. The freshest part of the state is the sentence end."""
+        f = self.drop(feats)
+        c = self.code(prev) if self.ar else self.code(torch.full_like(prev, self.n_codes))
+        x = self.inp(torch.cat([f, c], -1))
+        if self.prefill:
+            N, T, _ = x.shape
+            lens = lens if lens is not None else [T] * N
+            xp = self.inp(torch.cat([f, self.code(torch.full_like(prev, self.n_codes + 1))], -1))
+            full = x.new_zeros(N, 2 * T, x.shape[-1])
+            for i, n in enumerate(lens):                         # [prefill_1..n, decode_1..T] per sample
+                full[i, :n] = xp[i, :n]
+                full[i, n:n + T] = x[i]
+            x = full
+        x = self.ln0(x)
+        for b in self.blocks:
+            x = b(x)
+        if self.prefill:
+            x = torch.stack([x[i, n:n + T] for i, n in enumerate(lens)])
+        return self.head(self.ln_out(x))
+
+    @torch.no_grad()
+    def decode(self, feats, temperature=0.0, gen=None, lens=None):
+        """Greedy (or sampled) left to right; recomputes the causal pass each step (T ~ 30 words): fine offline.
+        Output t depends only on the prefill and decode steps <= t, so later placeholder codes don't leak."""
+        N, T, _ = feats.shape
+        prev = torch.full((N, T), self.n_codes, dtype=torch.long, device=feats.device)
+        out = torch.zeros(N, T, dtype=torch.long, device=feats.device)
+        for t in range(T):
+            lo = self(feats, prev, lens)[:, t]
+            c = lo.argmax(-1) if temperature <= 0 else torch.multinomial(torch.softmax(lo / temperature, -1), 1, generator=gen)[:, 0]
+            out[:, t] = c
+            if t + 1 < T:
+                prev[:, t + 1] = c
+        return out
+
+
+@torch.no_grad()
+def segment_features(items, phon, sproj, device, batch=64):
+    """utt -> (feats [S, 192 + 16 + 2] float32, segs). PhonemeNet features averaged per segment, the preset's
+    frame style, log segment length (frames), word flag."""
+    out = {}
+    order = sorted(range(len(items)), key=lambda i: len(items[i].tokens))
+    for s in range(0, len(order), batch):
+        its = [items[i] for i in order[s:s + batch]]
+        L = max(len(it.tokens) for it in its)
+        tok = torch.zeros(len(its), L, dtype=torch.long)
+        for i, it in enumerate(its):
+            tok[i, :len(it.tokens)] = torch.from_numpy(it.tokens)
+        st = torch.from_numpy(np.stack([it.style for it in its])).to(device)
+        s_phon, s_frame = sproj(st)
+        feats, _ = phon(tok.to(device), torch.tensor([len(it.tokens) for it in its]), s_phon, sproj.films(st).get('dur'))
+        feats, s_frame = feats.cpu().numpy(), s_frame.cpu().numpy()
+        for i, it in enumerate(its):
+            segs = segments(it.tokens)
+            e = np.r_[0, np.cumsum(it.frames)]
+            rows = [np.r_[feats[i, :, a:b].mean(1), s_frame[i], np.log(max(e[b] - e[a], 1)) / 3, float(word)]
+                    for a, b, word in segs]
+            out[it.utt] = (np.stack(rows).astype(np.float32), segs)
+    return out
+
+
+def make_batch(utts, F_, codes, device):
+    T = max(len(F_[u][1]) for u in utts)
+    D = next(iter(F_.values()))[0].shape[1]
+    x = torch.zeros(len(utts), T, D); y = torch.full((len(utts), T), -100, dtype=torch.long)
+    for i, u in enumerate(utts):
+        f, segs = F_[u]
+        x[i, :len(f)] = torch.from_numpy(f)
+        tc = codes[u]
+        for k, (a, b, word) in enumerate(segs):
+            if word:                       # separators are always BREAK (0): not scored; shifted() feeds them as 0
+                y[i, k] = int(tc[a])
+    return x.to(device), y.to(device), [len(F_[u][1]) for u in utts]
+
+
+def shifted(y, bos):
+    prev = torch.roll(y.clamp(min=0), 1, 1)
+    prev[:, 0] = bos
+    return prev
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--codes', required=True)
+    ap.add_argument('--stage1', default='~/hdd/machine-learning/tts/student/stage1_presets_pos/best.pt')
+    ap.add_argument('--work', default='corpus_work')
+    ap.add_argument('--d', type=int, default=128)
+    ap.add_argument('--layers', type=int, default=2)
+    ap.add_argument('--hidden', type=int, default=256)
+    ap.add_argument('--no-prefill', action='store_true', help='start decoding with an empty state')
+    ap.add_argument('--no-ar', action='store_true', help='ignore previous codes (independent per-word classifier, for comparison)')
+    ap.add_argument('--ss', type=float, default=0.0, help='scheduled sampling: final fraction of previous codes replaced by the '
+                    "model's own (sampled) picks from a teacher-forced first pass; ramps up linearly over training")
+    ap.add_argument('--epochs', type=int, default=30)
+    ap.add_argument('--batch', type=int, default=64)
+    ap.add_argument('--lr', type=float, default=1e-3)
+    ap.add_argument('--device', default='cuda')
+    args = ap.parse_args()
+    out = Path(args.out).expanduser(); out.mkdir(parents=True, exist_ok=True)
+    dev = torch.device(args.device)
+    cb = pickle.load(open(Path(args.codes).expanduser(), 'rb'))
+    codes, n_codes = cb['token_codes'], FIRST + cb['k']
+    c1, phon, _, sproj = load_stage1(args.stage1)
+    phon, sproj = phon.to(dev).eval(), sproj.to(dev).eval()
+    w = Path(args.work); keep = Path(c1['out']) / 'keep_all.txt'
+    train = load_split(w / 'render', [w / 'manifests/presets_train.jsonl'], keep, 24000, 256)
+    val = load_split(w / 'render', [w / 'manifests/presets_eval.jsonl'], keep, 24000, 256)
+    t0 = time.time()
+    F_ = segment_features(train + val, phon, sproj, dev)
+    print(f'{len(train)} train / {len(val)} val; segment features in {time.time() - t0:.0f} s', flush=True)
+    model = ProsodyLM(F_[train[0].utt][0].shape[1], n_codes, args.d, args.layers, args.hidden, ar=not args.no_ar, prefill=not args.no_prefill).to(dev)
+    print(f'{sum(p.numel() for p in model.parameters()) / 1e3:.0f}k parameters', flush=True)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    tr_u = [it.utt for it in train]; va_u = [it.utt for it in val]
+    steps = args.epochs * ((len(tr_u) + args.batch - 1) // args.batch)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=steps, pct_start=0.05)
+    rng = np.random.default_rng(0)
+    log = open(out / 'log.jsonl', 'a')
+    (out / 'config.json').write_text(json.dumps({**vars(args), 'n_codes': n_codes, 'in_dim': F_[train[0].utt][0].shape[1]}, indent=1))
+    best = 1e9
+    for epoch in range(1, args.epochs + 1):
+        model.train(); te, tl, tn = time.time(), 0.0, 0
+        order = sorted(tr_u, key=lambda u: len(F_[u][1]))
+        bl = [order[i:i + args.batch] for i in range(0, len(order), args.batch)]
+        rng.shuffle(bl)
+        for us in bl:
+            x, y, lens = make_batch(us, F_, codes, dev)
+            prev = shifted(y, n_codes)
+            frac = args.ss * min(1.0, (epoch - 1 + tn / len(bl)) / max(1, args.epochs * 0.7))
+            if frac > 0 and model.ar:          # exposure bias: free-running picks drifted (16.7% teacher-fed vs 8.4%)
+                with torch.no_grad():
+                    own = torch.multinomial(torch.softmax(model(x, prev, lens).reshape(-1, n_codes), -1), 1).view_as(y)
+                own_prev = shifted(torch.where(y >= 0, own, y), n_codes)
+                swap = (torch.rand_like(prev, dtype=torch.float) < frac) & (prev != n_codes)
+                prev = torch.where(swap, own_prev, prev)
+            lo = model(x, prev, lens)
+            loss = F.cross_entropy(lo.reshape(-1, n_codes), y.reshape(-1), ignore_index=-100)
+            opt.zero_grad(set_to_none=True); loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step(); sched.step()
+            tl += loss.item(); tn += 1
+        model.eval(); vl, va, va5, vg, vn = 0.0, 0, 0, 0, 0
+        with torch.no_grad():
+            for i in range(0, len(va_u), args.batch):
+                us = va_u[i:i + args.batch]
+                x, y, lens = make_batch(us, F_, codes, dev)
+                lo = model(x, shifted(y, n_codes), lens)
+                m = y >= 0
+                vl += F.cross_entropy(lo[m], y[m], reduction='sum').item()
+                va += (lo.argmax(-1)[m] == y[m]).sum().item()
+                va5 += (lo.topk(5, -1).indices == y[..., None]).any(-1)[m].sum().item()
+                vg += (model.decode(x, lens=lens)[m] == y[m]).sum().item()           # free-running greedy
+                vn += m.sum().item()
+        rec = {'epoch': epoch, 'sec': round(time.time() - te, 1), 'train_ce': round(tl / tn, 4), 'val_ce': round(vl / vn, 4),
+               'val_acc': round(va / vn, 4), 'val_top5': round(va5 / vn, 4), 'val_greedy_acc': round(vg / vn, 4)}
+        log.write(json.dumps(rec) + '\n'); log.flush()
+        print(rec, flush=True)
+        state = {'model': model.state_dict(), 'config': json.loads((out / 'config.json').read_text()), 'epoch': epoch, 'val': rec}
+        torch.save(state, out / 'latest.pt')
+        if rec['val_ce'] < best:
+            best = rec['val_ce']; torch.save(state, out / 'best.pt')
+
+
+if __name__ == '__main__':
+    main()
