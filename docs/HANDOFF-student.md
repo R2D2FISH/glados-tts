@@ -454,3 +454,6 @@ Pending with the user:
 sarcasm -5.80/-4.77/-4.95, announcer -6.70/-5.78/-5.78, deadpan -5.94/-5.15/-5.11, taunt -5.94/-5.03/-5.21,
 rant -4.73/-4.81/-4.37. Per-preset spread widened (1.0 -> 1.4 dB; teacher 2.0) but the announcer gap (~0.9 dB) has
 not moved yet. Re-check at 20k/30k.
+- User note: the tweak also doubles **TF32** and speeds up **FP16** a lot. train_decoder already sets
+  `allow_tf32` for matmul and cuDNN, so the current "fp32" runs may get faster after the reboot with no code change.
+  After the reboot, bench TF32 / fp16 / bf16 (matmul_bench.py) and try fp16 autocast + GradScaler for the decoder.
