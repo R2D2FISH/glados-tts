@@ -279,3 +279,15 @@ That's later; the TTS student comes first.
   where segments of each channel are swapped between student and teacher (ELECTRA-style), as F0Net's
   adversarial loss: local feedback instead of the stage-1 whole-contour GAN that went "wiggly". Smooth both
   sides identically before the discriminator, or it learns teacher micro-jitter and teaches wiggle.
+
+### Dryness test (2026-10-22, session 4, later)
+
+The full student ("fixed" recipe) re-rendered with teacher contours warped token by token onto the student's
+durations (scratch script, not committed). Listening verdict: the take with **teacher energy only** sounds the least dry
+of the modified students, so the remaining dryness is mostly F0Net's energy contour, not decoder capacity.
+Over 60 val lines (both sides smoothed, in decoder units) the student energy is close in aggregate: std 1.058 vs 1.064,
+corr 0.98, rms error 0.21. The error sits in the quiet frames: teacher-energy bottom quartile rms 0.27-0.34 with
+bias +0.05 (the student fills in the dips), top half rms 0.08-0.12; token ends rms 0.28 vs starts 0.16; unvoiced 0.30 vs
+voiced 0.18. In other words the student smears the loudness dips at transitions and unvoiced stretches. A per-frame
+energy channel in the swap discriminator targets exactly this; the decoder fine-tune on student-style inputs may also
+absorb some of it.
