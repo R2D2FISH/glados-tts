@@ -219,6 +219,8 @@ def main():
     ap.add_argument('--no-prefill', action='store_true', help='start decoding with an empty state')
     ap.add_argument('--clip-style', action='store_true', help="diagnostic: append the clip's own teacher style vector "
                     '(not available at runtime; the student uses the preset centre) to test for a within-preset delivery latent')
+    ap.add_argument('--pred-style', action='store_true', help="append the line's PREDICTED delivery (train_swapd.utterance_styles "
+                    "'pred': ridge from mean phoneme-encoder features; runtime-available) in the --clip-style slot")
     ap.add_argument('--arch', choices=['rwkv', 'hybrid'], default='rwkv', help='hybrid: RWKV + bidirectional attention 1:1, non-autoregressive')
     ap.add_argument('--no-ar', action='store_true', help='ignore previous codes (independent per-word classifier, for comparison)')
     ap.add_argument('--ss', type=float, default=0.0, help='scheduled sampling: final fraction of previous codes replaced by the '
@@ -239,7 +241,12 @@ def main():
     val = load_split(w / 'render', [w / 'manifests/presets_eval.jsonl'], keep, 24000, 256)
     t0 = time.time()
     cs = None
-    if args.clip_style:
+    if args.pred_style:
+        from tools.student.train_swapd import utterance_styles
+        cs = utterance_styles(train, val, 'pred', phon, sproj, dev, w)
+        mu = np.mean(list(cs.values()), 0)
+        cs = {u: (v - mu) * 5 for u, v in cs.items()}
+    elif args.clip_style:
         cs = {}
         for it in train + val:
             z = np.load(w / 'render' / 'feat' / f'{it.utt}.npz')

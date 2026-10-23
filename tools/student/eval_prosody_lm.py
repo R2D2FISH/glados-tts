@@ -60,7 +60,23 @@ def main():
     phon, sproj = phon.to(dev).eval(), sproj.to(dev).eval()
     w = Path(cfg0['work'])
     val = load_split(w / 'render', [w / 'manifests/presets_eval.jsonl'], Path(c1['out']) / 'keep_all.txt', 24000, 256)
+    cs = None
+    cfgs = [torch.load(Path(c).expanduser(), map_location='cpu', weights_only=False)['config'] for c in args.ckpts]
+    if any(c.get('pred_style') for c in cfgs):
+        from tools.student.train_swapd import utterance_styles
+        trn = load_split(w / 'render', [w / 'manifests/presets_train.jsonl'], Path(c1['out']) / 'keep_all.txt', 24000, 256)
+        ps = utterance_styles(trn, val, 'pred', phon, sproj, dev, w)
+        mu = np.mean(list(ps.values()), 0)
+        F_ps = segment_features(val, phon, sproj, dev, clip_style={u: (v - mu) * 5 for u, v in ps.items()})
+    if any(c.get('clip_style') for c in cfgs):
+        allv = load_split(w / 'render', [w / 'manifests/presets_train.jsonl', w / 'manifests/presets_eval.jsonl'],
+                          Path(c1['out']) / 'keep_all.txt', 24000, 256)
+        cs = {it.utt: np.r_[np.load(w / 'render' / 'feat' / f'{it.utt}.npz')['style_ref'],
+                            np.load(w / 'render' / 'feat' / f'{it.utt}.npz')['style_s']].astype(np.float32) for it in allv}
+        mu = np.mean(list(cs.values()), 0)
+        cs = {u: (v - mu) * 5 for u, v in cs.items()}
     F_ = segment_features(val, phon, sproj, dev)
+    F_cs = segment_features(val, phon, sproj, dev, clip_style=cs) if cs is not None else None
     us = [it.utt for it in val]
     cents = lambda c: (c - FIRST).float() * b - R
     for path in args.ckpts:
@@ -73,7 +89,7 @@ def main():
         g = torch.Generator(device=dev).manual_seed(0)
         with torch.no_grad():
             for i in range(0, len(us), 64):
-                x, y, lens = make_batch(us[i:i + 64], F_, codes, dev)
+                x, y, lens = make_batch(us[i:i + 64], F_ps if cfg.get('pred_style') else F_cs if cfg.get('clip_style') else F_, codes, dev)
                 p = m.decode(x, args.temperature, g, lens)
                 for j in range(len(lens)):
                     ok = (y[j] >= FIRST) & (p[j] >= FIRST)

@@ -346,3 +346,15 @@ Listening page v7 compares pitch variants through the FT 10k decoder.
   practice: even lam 0.05 moved a third of words (and replicate agreement rises trivially, renders share the text).
   codes_level50_shape8.pkl; F0Net oracle with level + shape running (stage3_levelshape_oracle).
 - Decoder FT on student energy: val mel 1.615 @20k (best), 1.644 @25k.
+
+### The within-preset delivery latent (2026-10-22, session 4, late)
+
+Presets are deterministic in text (fixed centre + noise seed), but the teacher's prosodic style half is 0.7 x a
+diffusion sample conditioned on BERT(text): it varies per line (~27% of its norm within a preset) and the student
+(preset centre only) never sees it. Diagnostic: the hybrid melody model given the clip's own style: val CE 2.36 ->
+1.84, pattern corr 0.85 -> 0.90, direction 0.74 -> 0.78, offset-removed 87 -> 63 c (teacher vs itself: 0.92 / 0.82 /
+65 c). It is predictable from the student's own features: ridge from the line's mean phoneme-encoder features +
+preset, held-out R2 0.75 (top PCs 0.96, 0.91). train_swapd --style-source {clip,pred} feeds a per-line style into
+F0Net's FiLM / style channels through a trainable copy of StyleProj (the encoder, and so the decoder's input, keeps
+the preset centre); prosody_lm --pred-style uses the predicted delivery. Prosody-only distillation of 60k Gutenberg
+lines (render --prosody-only) queued; it also gives 60k more (text, style) pairs for the delivery predictor.
