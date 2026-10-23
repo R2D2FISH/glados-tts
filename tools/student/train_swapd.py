@@ -24,6 +24,7 @@ import torch.nn.functional as F
 from tools.student.adv import LF0_MEAN, LF0_STD
 from tools.student.data import Stats, batches, collate, load_split, use_preset_centroids
 from tools.student.model import POS_CH, STYLE_CH, F0Net, PhonemeNet, StyleProj, position_channels, smooth_f0, style_channels
+from tools.student.notes import C2, NoteTargets, TapHead, apply_taps, note_loss, spread_loss
 from tools.student.train_predictors import evaluate, regulate, shape_loss, masks
 
 CH = ('pitch', 'voicing', 'energy')
@@ -62,7 +63,7 @@ def interp_unvoiced(lf0, voiced, fm):
     return torch.where(anyv, out, torch.full_like(lf0, 5.0))
 
 
-def decoder_contours(lf0, vlogit, en, voiced, fm, hard_soft=True):
+def decoder_contours(lf0, vlogit, en, voiced, fm, hard_soft=True, lf_smoothed=None):
     """Decoder-input recipe (train_decoder.teacher_f0e / model.decoder_f0e), differentiable:
     log-F0 interpolated over the teacher's unvoiced frames, voicing as a +-4 logit (straight-through for the
     student), energy; smooth_f0; normalised for the discriminator. -> [N, 3, T]"""
@@ -73,13 +74,14 @@ def decoder_contours(lf0, vlogit, en, voiced, fm, hard_soft=True):
     else:
         v = vlogit
     x = smooth_f0(torch.stack([lf, v, en], 1))
-    x = torch.stack([(x[:, 0] - LF0_MEAN) / LF0_STD, x[:, 1] / 4, x[:, 2]], 1)
+    p = x[:, 0] if lf_smoothed is None else lf_smoothed          # learned taps / note_smooth replace the Hann
+    x = torch.stack([(p - LF0_MEAN) / LF0_STD, x[:, 1] / 4, x[:, 2]], 1)
     return x * fm[:, None]
 
 
-def swap_masks(N, T, fm, rng, device, p_all=0.25, seg=(6, 48)):
-    """[N, 3, T] in [0, 1]: 1 where the student's channel is used. Per sample and channel: all student
-    (p_all), else alternating segments of random length; 3-frame crossfades at the seams."""
+def swap_masks_np(N, T, rng, p_all=0.25, seg=(6, 48)):
+    """[N, 3, T] 0/1: 1 where the student's channel is used. Per sample and channel: all student (p_all), else
+    alternating segments of random length."""
     m = np.zeros((N, 3, T), np.float32)
     for i in range(N):
         for c in range(3):
@@ -91,9 +93,41 @@ def swap_masks(N, T, fm, rng, device, p_all=0.25, seg=(6, 48)):
                 L = int(rng.integers(seg[0], seg[1] + 1))
                 m[i, c, t:t + L] = s
                 t, s = t + L, not s
-    m = torch.from_numpy(m).to(device)
+    return m
+
+
+def crossfade(m, fm):
+    """3-frame crossfades at the seams, padding masked"""
     m = F.avg_pool1d(F.pad(m, (1, 1), mode='replicate'), 3, 1)
     return m * fm[:, None]
+
+
+def swap_masks(N, T, fm, rng, device, **kw):
+    return crossfade(torch.from_numpy(swap_masks_np(N, T, rng, **kw)).to(device), fm)
+
+
+class Batches(torch.utils.data.Dataset):
+    """Prepared training batches for DataLoader workers (the GPU step is milliseconds for this small net;
+    single-threaded collation, swap masks and note targets were the bottleneck): one length-bucketed batch per
+    index, with the swap mask and (optionally) the note targets."""
+
+    def __init__(self, items, stats, batch_frames, notes, want_notes, seed):
+        self.items, self.stats, self.notes, self.want, self.seed = items, stats, notes, want_notes, seed
+        self.idx = batches(items, batch_frames, False, np.random.default_rng(0))
+        self.epoch = 0
+
+    def __len__(self):
+        return len(self.idx)
+
+    def __getitem__(self, k):
+        its = [self.items[i] for i in self.idx[k]]
+        b = collate(its, self.stats)
+        T = b['log_f0'].shape[1]
+        rng = np.random.default_rng((self.seed, k, torch.utils.data.get_worker_info().seed % 2 ** 32 if torch.utils.data.get_worker_info() else 0))
+        b['swap'] = torch.from_numpy(swap_masks_np(len(its), T, rng))
+        if self.want:
+            b['note_tgt'], b['note_sid'], b['note_lv'], b['note_pairs'] = self.notes.batch(its, T, 'cpu')
+        return b
 
 
 def main():
@@ -110,6 +144,10 @@ def main():
     ap.add_argument('--ch-w', default='1,1,1', help='per-channel generator weights pitch,voicing,energy')
     ap.add_argument('--rec', type=float, default=1.0, help='weight of the stage-1 L1 losses')
     ap.add_argument('--d-warmup', type=int, default=300, help='discriminator-only steps before the generator term')
+    ap.add_argument('--taps', type=int, default=0, help='learned per-frame smoothing kernel (notes.TapHead), K taps; 0 = smooth_f0 Hann')
+    ap.add_argument('--note', type=float, default=0.0, help='note-level loss weight (teacher plateau means + intervals, notes.note_loss)')
+    ap.add_argument('--spread', type=float, default=0.0, help='move-size loss weight (notes.spread_loss)')
+    ap.add_argument('--workers', type=int, default=6, help='DataLoader workers preparing batches')
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
     out = Path(args.out).expanduser()
@@ -139,7 +177,10 @@ def main():
     for p in list(phon.parameters()) + list(sproj.parameters()):
         p.requires_grad_(False)
     d = SwapD(f0net.inp.in_channels, ch=args.d_ch).to(device)
-    opt = torch.optim.AdamW(f0net.parameters(), lr=args.lr, weight_decay=c1.get('wd', 1e-4))
+    taps = TapHead(f0net.inp.out_channels, args.taps).to(device) if args.taps else None
+    g_params = list(f0net.parameters()) + (list(taps.parameters()) if taps else [])
+    opt = torch.optim.AdamW(g_params, lr=args.lr, weight_decay=c1.get('wd', 1e-4))
+    notes = NoteTargets()
     d_opt = torch.optim.AdamW(d.parameters(), lr=args.d_lr, betas=(0.5, 0.9), weight_decay=1e-4)
     chw = torch.tensor([float(x) for x in args.ch_w.split(',')], device=device)[None, :, None]
     rng = np.random.default_rng(0)
@@ -157,13 +198,15 @@ def main():
             x = torch.cat([x, style_channels(s_frame, x.shape[-1])], 1)
             if f0net.inp.in_channels == x.shape[1] + POS_CH:
                 x = torch.cat([x, position_channels(b['tokens'], b['frames'], x.shape[-1])], 1)
-        o = f0net(x, films.get('f0'))
-        return x, fm, o
+        o, h = f0net(x, films.get('f0'), hidden=True)
+        lf_s = apply_taps(interp_unvoiced(o[:, 0], b['voiced'], fm), taps(h)) if taps else None
+        return x, fm, o, lf_s
 
-    def swap_batch(b, x, fm, o):
-        stu = decoder_contours(o[:, 0], o[:, 1], o[:, 2], b['voiced'], fm)
-        tea = decoder_contours(b['log_f0'], torch.where(b['voiced'] > 0.5, 4.0, -4.0), b['energy'], b['voiced'], fm, False)
-        m = swap_masks(x.shape[0], x.shape[-1], fm, rng, device)
+    def swap_batch(b, x, fm, o, lf_s=None, tgt=None, m=None):
+        stu = decoder_contours(o[:, 0], o[:, 1], o[:, 2], b['voiced'], fm, lf_smoothed=lf_s)
+        tea = decoder_contours(b['log_f0'], torch.where(b['voiced'] > 0.5, 4.0, -4.0), b['energy'], b['voiced'], fm, False,
+                               lf_smoothed=tgt if lf_s is not None else None)
+        m = swap_masks(x.shape[0], x.shape[-1], fm, rng, device) if m is None else crossfade(m, fm)
         return stu, tea, m
 
     def d_stats(logit, m, fm):
@@ -171,20 +214,37 @@ def main():
         acc = (((logit > 0).float() == hard).float() * fm[:, None]).sum((0, 2)) / fm.sum()
         return acc
 
+    want_notes = bool(taps or args.note or args.spread)
+    if want_notes:                 # fill the cache before the workers fork (they inherit it)
+        t1 = time.time()
+        for it in train + val:
+            notes(it)
+        print(f'note targets in {time.time() - t1:.0f} s', flush=True)
+    loader = torch.utils.data.DataLoader(Batches(train, stats, args.batch_frames, notes, want_notes, 0), batch_size=None,
+                                         shuffle=True, num_workers=args.workers, persistent_workers=True, prefetch_factor=4)
     step_n = 0
     for epoch in range(1, args.epochs + 1):
         te, tot, nb = time.time(), {}, 0
         f0net.train()
-        for idx in batches(train, args.batch_frames, True, rng):
-            b = {k: v.to(device) for k, v in collate([train[i] for i in idx], stats).items()}
-            x, fm, o = forward(b)
+        for b in loader:
+            b = {k: v.to(device, non_blocking=True) for k, v in b.items()}
+            x, fm, o, lf_s = forward(b)
             lf0, vlogit, en = o[:, 0], o[:, 1], o[:, 2]
             vm = b['voiced'] * fm
-            rec = ((lf0 - b['log_f0']).abs() * vm).sum() / vm.sum().clamp(min=1) \
-                + ((en - b['energy']).abs() * fm).sum() / fm.sum() \
-                + 3.0 * shape_loss(lf0, b['log_f0'], vm)
+            tgt, sid, lv, pairs = (b['note_tgt'], b['note_sid'], b['note_lv'], b['note_pairs']) if want_notes else (None,) * 4
+            if taps:      # the smoothed output is what the decoder gets: fit it to the note_smoothed teacher
+                rec = ((lf_s - tgt).abs() * vm).sum() / vm.sum().clamp(min=1) + 3.0 * shape_loss(lf_s, tgt, vm) \
+                    + 0.2 * ((lf0 - b['log_f0']).abs() * vm).sum() / vm.sum().clamp(min=1)
+            else:
+                rec = ((lf0 - b['log_f0']).abs() * vm).sum() / vm.sum().clamp(min=1) + 3.0 * shape_loss(lf0, b['log_f0'], vm)
+            rec = rec + ((en - b['energy']).abs() * fm).sum() / fm.sum()
+            if args.note:
+                nl, ni = note_loss(lf_s if taps else lf0, sid, lv, pairs)
+                rec = rec + args.note * (nl + ni)
+            if args.spread:
+                rec = rec + args.spread * spread_loss(lf_s if taps else lf0, tgt, vm)
             vloss = (F.binary_cross_entropy_with_logits(vlogit, b['voiced'], reduction='none') * fm).sum() / fm.sum()
-            stu, tea, m = swap_batch(b, x, fm, o)
+            stu, tea, m = swap_batch(b, x, fm, o, lf_s, tgt, b['swap'])
             mix = m * stu + (1 - m) * tea
             mask = fm[:, None]
             # discriminator: which frames of each channel are the student's
@@ -193,7 +253,7 @@ def main():
             d_opt.zero_grad(set_to_none=True); dl.backward(); d_opt.step()
             # generator: the student's frames should read as the teacher's
             loss = args.rec * rec + vloss
-            if step_n >= args.d_warmup:
+            if step_n >= args.d_warmup and args.adv > 0:
                 gl_ = d(mix, x, mask)
                 g = (F.binary_cross_entropy_with_logits(gl_, torch.zeros_like(gl_), reduction='none') * m * chw).sum() / m.sum().clamp(min=1)
                 loss = loss + args.adv * g
@@ -201,7 +261,7 @@ def main():
                 g = torch.zeros(())
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(f0net.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(g_params, 1.0)
             opt.step()
             acc = d_stats(dl_.detach(), m, fm)
             for k, v in {'rec': rec.item(), 'voicing': vloss.item(), 'd': dl.item(), 'g': float(g),
@@ -213,23 +273,33 @@ def main():
         # validation: stage-1 metrics + discriminator accuracy on all-student vs teacher contours
         v = evaluate(phon, f0net, val, stats, device, args.batch_frames, sproj)
         phon.eval(); f0net.eval()     # evaluate() leaves both in train mode
-        vacc, vn = torch.zeros(3, device=device), 0
+        if taps: taps.eval()
+        vacc, vn, vnote = torch.zeros(3, device=device), 0, np.zeros(2)
         with torch.no_grad():
             for idx in batches(val, args.batch_frames, False, np.random.default_rng(1)):
-                b = {k: v_.to(device) for k, v_ in collate([val[i] for i in idx], stats).items()}
-                x, fm, o = forward(b)
-                stu, tea, m = swap_batch(b, x, fm, o)
+                its = [val[i] for i in idx]
+                b = {k: v_.to(device) for k, v_ in collate(its, stats).items()}
+                x, fm, o, lf_s = forward(b)
+                tgt, sid, lv, pairs = notes.batch(its, x.shape[-1], device)
+                stu, tea, m = swap_batch(b, x, fm, o, lf_s, tgt)
                 lo = d(m * stu + (1 - m) * tea, x, fm[:, None])
                 vacc += d_stats(lo, m, fm) * len(idx); vn += len(idx)
-        vacc = (vacc / vn).tolist()
+                # note-level error of what the decoder gets (taps, or smooth_f0's Hann without them), in cents
+                pf = lf_s if taps else smooth_f0(torch.stack([interp_unvoiced(o[:, 0], b['voiced'], fm), o[:, 1], o[:, 2]], 1))[:, 0]
+                vnote += np.array([t.item() for t in note_loss(pf, sid, lv, pairs)]) * C2 * len(idx)
+        vacc = (vacc / vn).tolist(); vnote = (vnote / vn).tolist()
+        if taps: taps.train()
         rec_ = {'epoch': epoch, 'sec': round(time.time() - te, 1), 'train': {k: round(x / nb, 4) for k, x in tot.items()},
-                'val': {**{k: round(x, 4) for k, x in v.items()}, **{f'dacc_{c}': round(a, 4) for c, a in zip(CH, vacc)}}}
+                'val': {**{k: round(x, 4) for k, x in v.items()}, **{f'dacc_{c}': round(a, 4) for c, a in zip(CH, vacc)},
+                        'note_level_cents': round(vnote[0], 1), 'note_interval_cents': round(vnote[1], 1)}}
         log.write(json.dumps(rec_) + '\n'); log.flush()
         print(f"epoch {epoch}: f0 {v['f0_rmse_cents']:.0f}c voicing {v['voicing_acc']:.3f} energy {v['energy_mae']:.3f} "
               f"spread f0 {v['f0_spread_ratio']:.2f} en {v['en_spread_ratio']:.2f} | val D acc "
-              + ' '.join(f'{c} {a:.3f}' for c, a in zip(CH, vacc)) + f" ({rec_['sec']} s)", flush=True)
+              + ' '.join(f'{c} {a:.3f}' for c, a in zip(CH, vacc))
+              + f" | notes: level {vnote[0]:.1f}c interval {vnote[1]:.1f}c ({rec_['sec']} s)", flush=True)
         torch.save({'phoneme': phon.state_dict(), 'f0': f0net.state_dict(), 'style_proj': sproj.state_dict(),
-                    'config': cfg, 'epoch': epoch, 'val': rec_['val'], 'swapd': d.state_dict()}, out / f'epoch_{epoch:02d}.pt')
+                    'config': cfg, 'epoch': epoch, 'val': rec_['val'], 'swapd': d.state_dict(),
+                    'taps': taps.state_dict() if taps else None}, out / f'epoch_{epoch:02d}.pt')
 
 
 if __name__ == '__main__':

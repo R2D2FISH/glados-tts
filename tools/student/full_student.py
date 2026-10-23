@@ -20,11 +20,12 @@ from tools.student import data as sdata
 from tools.student.data import student_frames
 from tools.student.k210_f0net import load as load_stage1
 from tools.student.model import POS_CH, DecoderNet, SpectralHead, decoder_f0e, position_channels, smooth_f0, style_channels
+from tools.student.notes import TapHead, apply_taps, interp_np, note_smooth
 from tools.student.train_decoder import synth
 
 
 @torch.no_grad()
-def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device, prep=True, cents=45.0):
+def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device, prep=True, cents=45.0, taps=None, pitch='hann'):
     """tokens (int ids), style (preset centre) -> waveform float [-1, 1], and the predicted durations"""
     tok = torch.as_tensor(tokens, dtype=torch.long, device=device)[None]
     st = torch.as_tensor(style, device=device)[None]
@@ -37,8 +38,16 @@ def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device, 
     f0_in = torch.cat([aligned, style_channels(s_frame, aligned.shape[-1])], 1)
     if f0net.inp.in_channels == f0_in.shape[1] + POS_CH:
         f0_in = torch.cat([f0_in, position_channels(tok, frames[None], f0_in.shape[-1])], 1)
-    raw = f0net(f0_in, films.get('f0'))
+    raw, h = f0net(f0_in, films.get('f0'), hidden=True)
     f0e = decoder_f0e(raw, cents) if prep else smooth_f0(raw)
+    if taps is not None or pitch == 'adaptive':      # replace the Hann on log-F0 (notes.py)
+        r = raw[0].float().cpu().numpy()
+        lf = torch.from_numpy(interp_np(r[0], r[1]) + cents * np.log(2) / 1200).float().to(device)[None]
+        f0e = f0e.clone()
+        if taps is not None:
+            f0e[0, 0] = apply_taps(lf, taps(h))[0]
+        else:
+            f0e[0, 0] = torch.from_numpy(note_smooth(lf[0].cpu().numpy())).to(device)
     T = aligned.shape[-1]
     y = synth(dec, head, aligned, f0e, hop, (T - 1) * hop)[0]
     return y.clamp(-1, 1).cpu().numpy(), dur
@@ -54,6 +63,7 @@ def main():
     ap.add_argument('--out')
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--stage1', help="stage-1-format checkpoint (default: the decoder config's)")
+    ap.add_argument('--pitch', choices=['hann', 'adaptive'], default='hann', help='log-F0 smoothing without learned taps')
     ap.add_argument('--raw', action='store_true', help='F0Net straight into smooth_f0 (before decoder_f0e)')
     ap.add_argument('--cents', type=float, default=45.0, help='pitch offset (decoder_f0e): the 384x16 decoder renders ~30-45 cents flat')
     args = ap.parse_args()
@@ -62,6 +72,12 @@ def main():
     cfg = ck['config']
     _, phon, f0net, sproj = load_stage1(args.stage1 or cfg['stage1'])                       # sets the preset centroids
     phon, f0net, sproj = phon.to(device), f0net.to(device), sproj.to(device)
+    s1 = torch.load(Path(args.stage1 or cfg['stage1']).expanduser(), map_location='cpu', weights_only=False)
+    taps = None
+    if s1.get('taps'):
+        taps = TapHead(f0net.inp.out_channels, s1['taps']['proj.bias'].shape[0]).to(device).eval()
+        taps.load_state_dict(s1['taps'])
+        print('learned taps:', taps.k)
     dec = DecoderNet(ch=cfg['ch'], blocks=cfg['blocks']).to(device)
     head = SpectralHead(ch=cfg['ch']).to(device)
     dec.load_state_dict(ck['dec']); head.load_state_dict(ck['head'])
@@ -75,7 +91,7 @@ def main():
         r = rows[u]
         z = np.load(Path(args.render) / 'feat' / f'{u}.npz')
         y, dur = full_student(phon, f0net, sproj, dec, head, z['tokens'].astype(np.int64), sdata.CENTROIDS[r['style']],
-                              cfg['sr'], cfg['hop'], device, not args.raw, args.cents)
+                              cfg['sr'], cfg['hop'], device, not args.raw, args.cents, taps, args.pitch)
         wavfile.write(out / f'{u}.wav', cfg['sr'], (y * 32767).astype(np.int16))
         index.append(f"{u}\t{r['preset']}\t{r['text']}")
         print(f'{u}: {len(y) / cfg["sr"]:.2f} s ({int(dur.sum())} teacher duration frames)', flush=True)

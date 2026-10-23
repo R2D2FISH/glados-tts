@@ -312,3 +312,20 @@ steps, val on student energy (step 0: val mel 1.815, vs 1.690 on teacher energy)
 (`stage3_swapd_strong`, D 256 wide, lr 1e-3, energy weight 2).
 Strong-D run stopped after 2 epochs: val D energy accuracy still at the prior (0.613), pitch D accuracy 0.88 and
 pitch spread stuck at 0.70 (the D wins on pitch, the generator gets no usable signal). Energy is not a GAN problem.
+
+### Notes, glides and move size (2026-10-22, session 4, evening)
+
+User's observation: GLaDOS's pitch moves in discrete notes joined by glissandi; treat it as motion control.
+Measured (`tools/student/notes.py` docstring has the numbers): the teacher's F0 is ~2/3 plateaus (+-20 c, median
+85 ms) with ~50 ms glides; levels are NOT on a semitone grid. smooth_f0's Hann costs the teacher little (rise 53 ->
+64 ms); the problem is F0Net undershooting: only ~half its note moves reach 90%. And the teacher's notes are loose:
+the same line at 0.9x/1.1x speed changes per-token pitch moves by ~47 c (offset-removed per-token pitch ~70 c),
+so the L1 average shrinks moves to 0.65 of the teacher's.
+
+Per-token metrics on the contour the decoder gets (tokpitch, 432 val lines; teacher-vs-teacher ~47 c, 1.0):
+baseline 79 c / move size 0.65; taps+note loss ep3 77 c / 0.72; swap a0.3 ep1 90 c / 1.00; taps+note+spread+swap0.3
+ep2 101 c / 1.37 (overshoots; the swap D outweighs spread_loss).
+New: notes.note_smooth (adaptive bilateral smoother, jitter-calibrated), TapHead/apply_taps (learned per-frame taps,
+`train_swapd --taps`), note_loss (`--note`), spread_loss (`--spread`), DataLoader workers in train_swapd,
+full_student `--pitch adaptive` and learned taps. Decoder FT on student energy: val mel 1.672 @5k, 1.619 @10k.
+Listening page v7 compares pitch variants through the FT 10k decoder.

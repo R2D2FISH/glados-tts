@@ -243,11 +243,11 @@ class F0Net(nn.Module):
         self.blocks = nn.Sequential(*[make_block(ch, block) for _ in range(blocks)])
         self.out = nn.Conv1d(ch, F0_OUT, 1)
 
-    def forward(self, aligned, film=None):
+    def forward(self, aligned, film=None, hidden=False):
         x = self.inp(F.dropout(aligned, self.p, self.training))
         for i, blk in enumerate(self.blocks):
             x = blk(x, film[i] if film else None)
-        return self.out(x)
+        return (self.out(x), x) if hidden else self.out(x)
 
     def fold_film(self, film):
         """After deploy(): bake one preset's FiLM into the blocks (one kmodel per preset)."""
