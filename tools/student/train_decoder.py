@@ -161,8 +161,10 @@ class StudentEnergy:
         return self.cache[it.utt]
 
 
-def synth(dec, head, aligned, f0e, hop, length=None, style=None):
-    return istft_glue(head(dec(aligned, f0e, style)), hop, length=length)
+def synth(dec, head, aligned, f0e, hop, length=None, style=None, bf16=False):
+    with torch.autocast('cuda', dtype=torch.bfloat16, enabled=bf16):     # generator convs only; iSTFT stays fp32
+        h = head(dec(aligned, f0e, style))
+    return istft_glue(h.float(), hop, length=length)
 
 
 def main():
@@ -191,6 +193,7 @@ def main():
     ap.add_argument('--student-p', type=float, default=0.8, help='fraction of training clips with --student-energy')
     ap.add_argument('--dec-film', type=int, default=0, help='decoder FiLM from the preset style (hidden width; 0 = off). '
                     'With --finetune from a decoder without it, the generator optimiser starts fresh')
+    ap.add_argument('--bf16', action='store_true', help='generator forward under bf16 autocast (the discriminators already are)')
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
     out = Path(args.out).expanduser()
@@ -284,7 +287,7 @@ def main():
         st = torch.from_numpy(np.stack([it.style for it in items])).to(dev)
         for g in opt_g.param_groups + opt_d.param_groups:
             g['lr'] = args.lr * decay(step)
-        y_hat = synth(dec, head, x, f, hop, seg_len, st)[:, None]
+        y_hat = synth(dec, head, x, f, hop, seg_len, st, args.bf16)[:, None]
         gan = step >= args.gan_start
         if gan:
             opt_d.zero_grad(set_to_none=True)
