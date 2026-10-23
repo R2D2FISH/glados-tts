@@ -362,3 +362,24 @@ lines (render --prosody-only) queued; it also gives 60k more (text, style) pairs
   needs its FiLM'd layers' per-channel scale/bias refreshed per utterance (a few hundred values from the delivery
   vector, computed on the CPU) instead of folding one preset's FiLM into the weights. Either a driver call to rewrite
   a layer's BN coefficients or a FiLM slot in the layer format. Specify once listening confirms the delivery helps.
+
+### RESUME (2026-10-22, end of session 4) -- jobs running detached, decisions pending
+
+Running (nohup/setsid, logs in each out dir's train.out):
+- Prosody-only distillation render, 60k Gutenberg lines: `corpus_work/render_distill/feat` (shards 0/2, 1/2;
+  logs corpus_work/render_distill_{0,1}.log; resumable, skips done). ~15k done at restart. Next: level codes
+  (prosody_codes --mode level with the same preset medians) + retrain melody models on corpus + distill.
+- prosody_lm_level_{hybrid,rwkv}_deliv: melody models with the delivery head (user's idea: delivery read from the
+  sentence state after prefill, supervised by the teacher's per-line style; to feed F0Net FiLM with word codes).
+- stage3_style_pred: F0Net with ridge-predicted per-line style in FiLM (clip-style upper bound: words corr 0.88 /
+  dir 0.76 / offset 75 c / spread 0.81 vs baseline 0.86 / 0.75 / 84 / 0.77: FiLM alone helps a little).
+Pending with the user:
+- Listening page v12 (https://claude.ai/artifact/BWgefLpaib99afJjPDRNfE): FT 20k, word-level stretch 1.3/1.5,
+  melody models (RWKV, hybrid). Decoder FT best = step_020000.pt (val mel 1.615; 30k drifted to 1.771).
+- Next formulations proposed: (1) CRF over word levels on the hybrid encoder (joint Viterbi, no AR drift),
+  (2) nearest-neighbour melody retrieval (deliberate by construction), (3) Fujisaki-style phrase + accent commands
+  (2nd-order filtered steps = notes and glides), (4) mask-predict refinement, (5) word-sequence discriminator.
+  User: "brute forcing an architecture is a valid path"; awaiting go on (1)+(2).
+- Results so far (unseen lines, word-level pattern vs teacher; teacher vs itself 0.92 / 0.82 / 65 c / 1.03):
+  stretched baseline 0.86 / 0.75 / 89 / 1.00; hybrid 0.85 / 0.74 / 87 / 1.00; hybrid + clip delivery 0.90 /
+  0.78 / 63 / 0.99; AR drifts (0.76); scheduled sampling still drifts (0.80, spread 1.29; stopped at epoch ~13).

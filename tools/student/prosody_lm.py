@@ -338,7 +338,7 @@ def main():
                 vn += m.sum().item()
         rec = {'epoch': epoch, 'sec': round(time.time() - te, 1), 'train_ce': round(tl / tn, 4), 'val_ce': round(vl / vn, 4),
                'val_acc': round(va / vn, 4), 'val_top5': round(va5 / vn, 4), 'val_greedy_acc': round(vg / vn, 4),
-               **({'delivery_r2': round(1 - derr / dtot, 3)} if dtot else {})}
+               **({'delivery_r2': round(float(1 - derr / dtot), 3)} if dtot else {})}
         log.write(json.dumps(rec) + '\n'); log.flush()
         print(rec, flush=True)
         state = {'model': model.state_dict(), 'config': json.loads((out / 'config.json').read_text()), 'epoch': epoch, 'val': rec,
