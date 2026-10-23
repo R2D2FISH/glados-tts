@@ -47,9 +47,41 @@ def word_stretch(f0e, raw, tokens, frames, k):
     return f0e
 
 
+class Melody:
+    """prosody_lm picks a 50-cent level per word from the text (and the student's own durations); the result goes to a
+    level-conditioned F0Net (train_swapd --codes) as its code channels, the way it trained on the teacher's levels."""
+
+    def __init__(self, lm_ckpt, codebook, device, temperature=0.0):
+        from tools.student.prosody_lm import ProsodyLM
+        ck = torch.load(Path(lm_ckpt).expanduser(), map_location=device, weights_only=False)
+        c = ck['config']
+        self.lm = ProsodyLM(c['in_dim'], c['n_codes'], c['d'], c['layers'], c['hidden'], ar=not c['no_ar'],
+                            prefill=not c.get('no_prefill', False), arch=c.get('arch', 'rwkv')).to(device).eval()
+        self.lm.load_state_dict(ck['model'])
+        self.cb, self.device, self.temperature = codebook, device, temperature
+
+    def __call__(self, tokens, frames, feats, s_frame):
+        from tools.student.prosody_codes import FIRST
+        from tools.student.train_swapd import CODE_GAIN
+        segs = segments(np.asarray(tokens))
+        e = np.r_[0, np.cumsum(frames)]
+        rows = [torch.cat([feats[:, a:b].mean(1), s_frame, torch.tensor([np.log(max(e[b] - e[a], 1)) / 3, float(w)], device=feats.device)])
+                for a, b, w in segs]
+        x = torch.stack(rows)[None].float()
+        seg_codes = self.lm.decode(x, self.temperature, None, [len(segs)])[0].cpu().numpy()
+        tc = np.zeros(len(tokens), np.int64)
+        for (a, b, w), c in zip(segs, seg_codes):
+            tc[a:b] = c if w else 0
+        c = torch.from_numpy(np.repeat(tc, frames)).to(self.device)[None]
+        word = (c >= FIRST).float()
+        lvl = ((c - FIRST).float() * self.cb['bin'] - self.cb['range']) / 600 * word
+        self.last = tc
+        return CODE_GAIN * torch.stack([lvl, word, (c == 0).float()], 1)
+
+
 @torch.no_grad()
 def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device, prep=True, cents=45.0, taps=None, pitch='hann',
-                 stretch=1.0):
+                 stretch=1.0, melody=None):
     """tokens (int ids), style (preset centre) -> waveform float [-1, 1], and the predicted durations"""
     tok = torch.as_tensor(tokens, dtype=torch.long, device=device)[None]
     st = torch.as_tensor(style, device=device)[None]
@@ -60,8 +92,10 @@ def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device, 
     frames = torch.as_tensor(student_frames(dur, sr, hop), device=device)
     aligned = torch.repeat_interleave(feats[0], frames, dim=-1)[None]          # the decoder's input
     f0_in = torch.cat([aligned, style_channels(s_frame, aligned.shape[-1])], 1)
-    if f0net.inp.in_channels == f0_in.shape[1] + POS_CH:
+    if f0net.inp.in_channels == f0_in.shape[1] + POS_CH + getattr(f0net, 'code_dim', 0):
         f0_in = torch.cat([f0_in, position_channels(tok, frames[None], f0_in.shape[-1])], 1)
+    if melody is not None:
+        f0_in = torch.cat([f0_in, melody(tokens, frames.cpu().numpy(), feats[0], s_frame[0])], 1)
     raw, h = f0net(f0_in, films.get('f0'), hidden=True)
     f0e = decoder_f0e(raw, cents) if prep else smooth_f0(raw)
     if taps is not None or pitch in ('adaptive', 'fkf'):      # replace the Hann on log-F0 (notes.py)
@@ -90,6 +124,8 @@ def main():
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--stage1', help="stage-1-format checkpoint (default: the decoder config's)")
     ap.add_argument('--pitch', choices=['hann', 'adaptive', 'fkf'], default='hann', help='log-F0 smoothing without learned taps')
+    ap.add_argument('--lm', help='prosody_lm checkpoint: word melody for a level-conditioned F0Net given as --stage1')
+    ap.add_argument('--temperature', type=float, default=0.0, help='--lm decoding temperature (0 = greedy)')
     ap.add_argument('--stretch', type=float, default=1.0, help='word-level stretch around the sentence mean (word_stretch)')
     ap.add_argument('--raw', action='store_true', help='F0Net straight into smooth_f0 (before decoder_f0e)')
     ap.add_argument('--cents', type=float, default=45.0, help='pitch offset (decoder_f0e): the 384x16 decoder renders ~30-45 cents flat')
@@ -97,8 +133,15 @@ def main():
     device = torch.device(args.device)
     ck = torch.load(Path(args.decoder).expanduser(), map_location='cpu', weights_only=False)
     cfg = ck['config']
-    _, phon, f0net, sproj = load_stage1(args.stage1 or cfg['stage1'])                       # sets the preset centroids
-    phon, f0net, sproj = phon.to(device), f0net.to(device), sproj.to(device)
+    melody = None
+    if args.lm:                    # level-conditioned F0Net (--stage1) driven by a melody model
+        from tools.student.eval_f0_words import load as load_coded
+        phon, f0net, sproj, codebook, code_dim = load_coded(args.stage1, device)
+        f0net.code_dim = code_dim
+        melody = Melody(args.lm, codebook, device, args.temperature)
+    else:
+        _, phon, f0net, sproj = load_stage1(args.stage1 or cfg['stage1'])                       # sets the preset centroids
+        phon, f0net, sproj = phon.to(device), f0net.to(device), sproj.to(device)
     s1 = torch.load(Path(args.stage1 or cfg['stage1']).expanduser(), map_location='cpu', weights_only=False)
     taps = None
     if s1.get('taps'):
@@ -119,7 +162,7 @@ def main():
         z = np.load(Path(args.render) / 'feat' / f'{u}.npz')
         y, dur = full_student(phon, f0net, sproj, dec, head, z['tokens'].astype(np.int64), sdata.CENTROIDS[r['style']],
                               cfg['sr'], cfg['hop'], device, not args.raw, args.cents, taps, args.pitch,
-                              args.stretch)
+                              args.stretch, melody)
         wavfile.write(out / f'{u}.wav', cfg['sr'], (y * 32767).astype(np.int16))
         index.append(f"{u}\t{r['preset']}\t{r['text']}")
         print(f'{u}: {len(y) / cfg["sr"]:.2f} s ({int(dur.sum())} teacher duration frames)', flush=True)

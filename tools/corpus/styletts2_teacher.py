@@ -130,14 +130,15 @@ class StyleTTS2Teacher:
         return ' '.join(word_tokenize(ps))
 
     # --- synthesis
-    def synthesize(self, text, phonemes='', ref_s=None, features=False, token_scale=None, override=None):
+    def synthesize(self, text, phonemes='', ref_s=None, features=False, token_scale=None, override=None, prosody_only=False):
         """Audio at 24 kHz. features=True also returns a dict with the token ids, the
         predicted frames per token (`dur`, frames of 600 samples = 25 ms), and the
         predicted F0 and energy curves (`f0`, `energy`, one value per 300 samples, two
         per duration frame), free targets for
         students with explicit duration/pitch. token_scale: optional per-character
         duration multipliers over the phoneme string (len(phonemes) floats), e.g. to
-        slow just the Hawaiian names."""
+        slow just the Hawaiian names. prosody_only: skip the acoustic text encoder and the decoder (audio is None);
+        the features are unchanged (distilling the teacher's prosody onto more text, tools/corpus/distill_manifest.py)."""
         torch = self.torch
         ref_s = self.ref_s if ref_s is None else ref_s
         if ref_s is None:
@@ -148,7 +149,7 @@ class StyleTTS2Teacher:
         with torch.no_grad():
             lengths = torch.LongTensor([tokens.shape[-1]]).to(self.device)
             mask = torch.arange(lengths.max(), device=self.device).unsqueeze(0) + 1 > lengths.unsqueeze(1)
-            t_en = m.text_encoder(tokens, lengths, mask)
+            t_en = None if prosody_only else m.text_encoder(tokens, lengths, mask)
             bert = m.bert(tokens, attention_mask=(~mask).int())
             d_en = m.bert_encoder(bert).transpose(-1, -2)
             noise = torch.randn((1, 1, 256), generator=self.rng).to(self.device)
@@ -173,17 +174,18 @@ class StyleTTS2Teacher:
             aln = torch.repeat_interleave(torch.eye(len(dur), device=self.device), dur, dim=1).unsqueeze(0)
 
             en = d.transpose(-1, -2) @ aln
-            asr = t_en @ aln
+            asr = None if prosody_only else t_en @ aln
             if self.params.decoder.type == 'hifigan':
                 en = torch.cat([en[:, :, :1], en[:, :, :-1]], 2)
-                asr = torch.cat([asr[:, :, :1], asr[:, :, :-1]], 2)
+                if asr is not None:
+                    asr = torch.cat([asr[:, :, :1], asr[:, :, :-1]], 2)
             f0, n = m.predictor.F0Ntrain(en, s)
             if override is not None and override.get('f0') is not None:
                 L = f0.shape[-1]
                 f0 = torch.as_tensor(np.asarray(override['f0'], np.float32)[:L], device=self.device)[None]
                 n = torch.as_tensor(np.asarray(override['energy'], np.float32)[:L], device=self.device)[None]
-            out = m.decoder(asr, f0, n, ref.squeeze().unsqueeze(0))
-        audio = out.squeeze().float().cpu().numpy()[:-50]  # the model leaves a click in the last samples
+            out = None if prosody_only else m.decoder(asr, f0, n, ref.squeeze().unsqueeze(0))
+        audio = None if prosody_only else out.squeeze().float().cpu().numpy()[:-50]  # the model leaves a click in the last samples
         if not features:
             return audio
         return audio, {'tokens': tokens.squeeze(0).cpu().numpy().astype(np.int16),

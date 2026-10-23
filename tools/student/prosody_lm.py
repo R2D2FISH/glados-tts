@@ -162,7 +162,7 @@ class ProsodyLM(nn.Module):
 
 
 @torch.no_grad()
-def segment_features(items, phon, sproj, device, batch=64):
+def segment_features(items, phon, sproj, device, batch=64, clip_style=None):
     """utt -> (feats [S, 192 + 16 + 2] float32, segs). PhonemeNet features averaged per segment, the preset's
     frame style, log segment length (frames), word flag."""
     out = {}
@@ -180,7 +180,8 @@ def segment_features(items, phon, sproj, device, batch=64):
         for i, it in enumerate(its):
             segs = segments(it.tokens)
             e = np.r_[0, np.cumsum(it.frames)]
-            rows = [np.r_[feats[i, :, a:b].mean(1), s_frame[i], np.log(max(e[b] - e[a], 1)) / 3, float(word)]
+            extra = clip_style[it.utt] if clip_style is not None else np.zeros(0, np.float32)
+            rows = [np.r_[feats[i, :, a:b].mean(1), s_frame[i], np.log(max(e[b] - e[a], 1)) / 3, float(word), extra]
                     for a, b, word in segs]
             out[it.utt] = (np.stack(rows).astype(np.float32), segs)
     return out
@@ -216,6 +217,8 @@ def main():
     ap.add_argument('--layers', type=int, default=2)
     ap.add_argument('--hidden', type=int, default=256)
     ap.add_argument('--no-prefill', action='store_true', help='start decoding with an empty state')
+    ap.add_argument('--clip-style', action='store_true', help="diagnostic: append the clip's own teacher style vector "
+                    '(not available at runtime; the student uses the preset centre) to test for a within-preset delivery latent')
     ap.add_argument('--arch', choices=['rwkv', 'hybrid'], default='rwkv', help='hybrid: RWKV + bidirectional attention 1:1, non-autoregressive')
     ap.add_argument('--no-ar', action='store_true', help='ignore previous codes (independent per-word classifier, for comparison)')
     ap.add_argument('--ss', type=float, default=0.0, help='scheduled sampling: final fraction of previous codes replaced by the '
@@ -235,7 +238,15 @@ def main():
     train = load_split(w / 'render', [w / 'manifests/presets_train.jsonl'], keep, 24000, 256)
     val = load_split(w / 'render', [w / 'manifests/presets_eval.jsonl'], keep, 24000, 256)
     t0 = time.time()
-    F_ = segment_features(train + val, phon, sproj, dev)
+    cs = None
+    if args.clip_style:
+        cs = {}
+        for it in train + val:
+            z = np.load(w / 'render' / 'feat' / f'{it.utt}.npz')
+            cs[it.utt] = np.r_[z['style_ref'], z['style_s']].astype(np.float32)
+        mu = np.mean(list(cs.values()), 0)
+        cs = {u: (v - mu) * 5 for u, v in cs.items()}           # deviations from the mean, ~unit scale
+    F_ = segment_features(train + val, phon, sproj, dev, clip_style=cs)
     print(f'{len(train)} train / {len(val)} val; segment features in {time.time() - t0:.0f} s', flush=True)
     model = ProsodyLM(F_[train[0].utt][0].shape[1], n_codes, args.d, args.layers, args.hidden, ar=not args.no_ar, prefill=not args.no_prefill,
                       arch=args.arch).to(dev)
