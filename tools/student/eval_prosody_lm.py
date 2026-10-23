@@ -18,7 +18,7 @@ import torch
 from tools.student.data import load_split
 from tools.student.k210_f0net import load as load_stage1
 from tools.student.prosody_codes import FIRST
-from tools.student.prosody_lm import ProsodyLM, make_batch, segment_features
+from tools.student.prosody_lm import ProsodyLM, WordCRF, make_batch, segment_features
 
 
 def pattern(t, q, sp, corr, dirs, oerr, half_bin=25.0):
@@ -83,14 +83,26 @@ def main():
         ck = torch.load(Path(path).expanduser(), map_location=dev, weights_only=False)
         cfg = ck['config']
         m = ProsodyLM(cfg['in_dim'], cfg['n_codes'], cfg['d'], cfg['layers'], cfg['hidden'], ar=not cfg['no_ar'],
-                      prefill=not cfg.get('no_prefill', False), arch=cfg.get('arch', 'rwkv')).to(dev).eval()
+                      prefill=not cfg.get('no_prefill', False), arch=cfg.get('arch', 'rwkv'),
+                      delivery_dim=cfg.get('delivery_dim', 0)).to(dev).eval()
         m.load_state_dict(ck['model'])
+        crf = None
+        if ck.get('crf'):
+            crf = WordCRF(cfg['n_codes']).to(dev); crf.load_state_dict(ck['crf'])
         err, same, near, sp, corr, dirs, oerr = [], [], [], [], [], [], []
         g = torch.Generator(device=dev).manual_seed(0)
         with torch.no_grad():
             for i in range(0, len(us), 64):
                 x, y, lens = make_batch(us[i:i + 64], F_ps if cfg.get('pred_style') else F_cs if cfg.get('clip_style') else F_, codes, dev)
-                p = m.decode(x, args.temperature, g, lens)
+                if crf is not None:          # joint Viterbi over the words
+                    lo = m(x, torch.full_like(y, cfg['n_codes']).clamp(min=0), lens)
+                    E, _, wm, idx = crf.words(lo, y)
+                    pv = crf.viterbi(E, wm)
+                    p = torch.zeros_like(y)
+                    for i_, ix in enumerate(idx):
+                        p[i_, ix] = pv[i_, :len(ix)]
+                else:
+                    p = m.decode(x, args.temperature, g, lens)
                 for j in range(len(lens)):
                     ok = (y[j] >= FIRST) & (p[j] >= FIRST)
                     if ok.sum() < 3:

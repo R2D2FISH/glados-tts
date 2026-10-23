@@ -200,6 +200,62 @@ def segment_features(items, phon, sproj, device, batch=64, clip_style=None):
     return out
 
 
+class WordCRF(nn.Module):
+    """Linear-chain CRF over the words of a sentence (separators skipped): emissions from the (non-autoregressive)
+    model's logits, a learned code-to-code transition table, exact joint decoding by Viterbi. The coordination the
+    autoregressive model was meant to give, without feeding back its own picks (which drifted)."""
+
+    def __init__(self, n):
+        super().__init__()
+        self.trans = nn.Parameter(torch.zeros(n, n))
+        self.start, self.end = nn.Parameter(torch.zeros(n)), nn.Parameter(torch.zeros(n))
+
+    @staticmethod
+    def words(lo, y):
+        """[N, T, K] logits, [N, T] targets (-100 off words) -> packed [N, L, K], [N, L], mask [N, L], index lists"""
+        idx = [torch.nonzero(y[i] >= 0).flatten() for i in range(len(y))]
+        L = max(1, max(len(ix) for ix in idx))
+        E = lo.new_zeros(len(y), L, lo.shape[-1]); tg = y.new_zeros(len(y), L); m = torch.zeros(len(y), L, dtype=torch.bool, device=lo.device)
+        for i, ix in enumerate(idx):
+            E[i, :len(ix)] = lo[i, ix]; tg[i, :len(ix)] = y[i, ix]; m[i, :len(ix)] = True
+        return E, tg, m, idx
+
+    def nll(self, E, tg, m):
+        N, L, K = E.shape
+        score = self.start[tg[:, 0]] + E[:, 0].gather(1, tg[:, :1])[:, 0]
+        alpha = self.start[None] + E[:, 0]
+        for t in range(1, L):
+            mt = m[:, t]
+            score = score + torch.where(mt, self.trans[tg[:, t - 1], tg[:, t]] + E[:, t].gather(1, tg[:, t:t + 1])[:, 0], torch.zeros_like(score))
+            nxt = torch.logsumexp(alpha[:, :, None] + self.trans[None] + E[:, t, None, :], 1)
+            alpha = torch.where(mt[:, None], nxt, alpha)
+        last = tg.gather(1, (m.sum(1) - 1).clamp(min=0)[:, None])[:, 0]
+        score = score + self.end[last]
+        logz = torch.logsumexp(alpha + self.end[None], 1)
+        n = m.any(1)
+        return ((logz - score) * n).sum() / m.sum().clamp(min=1)
+
+    @torch.no_grad()
+    def viterbi(self, E, m):
+        N, L, K = E.shape
+        v = self.start[None] + E[:, 0]
+        back = []
+        for t in range(1, L):
+            s_ = v[:, :, None] + self.trans[None]
+            best, arg = s_.max(1)
+            nv = best + E[:, t]
+            mt = m[:, t][:, None]
+            back.append(torch.where(mt, arg, torch.arange(K, device=E.device)[None].expand(N, K)))
+            v = torch.where(mt, nv, v)
+        out = torch.zeros(N, L, dtype=torch.long, device=E.device)
+        cur = (v + self.end[None]).argmax(1)
+        out[:, L - 1] = cur
+        for t in range(L - 2, -1, -1):
+            cur = back[t].gather(1, cur[:, None])[:, 0]
+            out[:, t] = cur
+        return out
+
+
 def make_batch(utts, F_, codes, device):
     T = max(len(F_[u][1]) for u in utts)
     D = next(iter(F_.values()))[0].shape[1]
@@ -241,6 +297,7 @@ def main():
     ap.add_argument('--delivery-dim', type=int, default=0, help='delivery head: predict the top-k PCs of the line\'s '
                     'within-preset teacher style deviation from the sentence state (auxiliary loss)')
     ap.add_argument('--delivery-w', type=float, default=1.0)
+    ap.add_argument('--crf', action='store_true', help='WordCRF on top of a non-autoregressive model (use with --no-ar or --arch hybrid)')
     ap.add_argument('--epochs', type=int, default=30)
     ap.add_argument('--batch', type=int, default=64)
     ap.add_argument('--lr', type=float, default=1e-3)
@@ -288,7 +345,9 @@ def main():
                  'explained': pca.explained_variance_ratio_}
         print(f'delivery target: top {args.delivery_dim} PCs hold {pca.explained_variance_ratio_.sum():.2f} of the within-preset style variance', flush=True)
     print(f'{sum(p.numel() for p in model.parameters()) / 1e3:.0f}k parameters', flush=True)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    crf = WordCRF(n_codes).to(dev) if args.crf else None
+    params = list(model.parameters()) + (list(crf.parameters()) if crf is not None else [])
+    opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.01)
     tr_u = [it.utt for it in train]; va_u = [it.utt for it in val]
     steps = args.epochs * ((len(tr_u) + args.batch - 1) // args.batch)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=steps, pct_start=0.05)
@@ -312,12 +371,16 @@ def main():
                 swap = (torch.rand_like(prev, dtype=torch.float) < frac) & (prev != n_codes)
                 prev = torch.where(swap, own_prev, prev)
             lo, dv = model(x, prev, lens, return_delivery=True)
-            loss = F.cross_entropy(lo.reshape(-1, n_codes), y.reshape(-1), ignore_index=-100)
+            if crf is not None:
+                E, tg, wm, _ = crf.words(lo, y)
+                loss = crf.nll(E, tg, wm)
+            else:
+                loss = F.cross_entropy(lo.reshape(-1, n_codes), y.reshape(-1), ignore_index=-100)
             if dv is not None:
                 dt = torch.from_numpy(np.stack([dtarget[u] for u in us])).to(dev)
                 loss = loss + args.delivery_w * F.mse_loss(dv, dt)
             opt.zero_grad(set_to_none=True); loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step(); sched.step()
+            torch.nn.utils.clip_grad_norm_(params, 1.0); opt.step(); sched.step()
             tl += loss.item(); tn += 1
         model.eval(); vl, va, va5, vg, vn = 0.0, 0, 0, 0, 0
         derr, dtot = 0.0, 0.0
@@ -334,7 +397,12 @@ def main():
                 vl += F.cross_entropy(lo[m], y[m], reduction='sum').item()
                 va += (lo.argmax(-1)[m] == y[m]).sum().item()
                 va5 += (lo.topk(5, -1).indices == y[..., None]).any(-1)[m].sum().item()
-                vg += (model.decode(x, lens=lens)[m] == y[m]).sum().item()           # free-running greedy
+                if crf is not None:                                                  # joint Viterbi
+                    E, tg, wm, idx = crf.words(lo, y)
+                    pv = crf.viterbi(E, wm)
+                    vg += sum((pv[i, :len(ix)] == y[i, ix]).sum().item() for i, ix in enumerate(idx))
+                else:
+                    vg += (model.decode(x, lens=lens)[m] == y[m]).sum().item()           # free-running greedy
                 vn += m.sum().item()
         rec = {'epoch': epoch, 'sec': round(time.time() - te, 1), 'train_ce': round(tl / tn, 4), 'val_ce': round(vl / vn, 4),
                'val_acc': round(va / vn, 4), 'val_top5': round(va5 / vn, 4), 'val_greedy_acc': round(vg / vn, 4),
@@ -342,7 +410,7 @@ def main():
         log.write(json.dumps(rec) + '\n'); log.flush()
         print(rec, flush=True)
         state = {'model': model.state_dict(), 'config': json.loads((out / 'config.json').read_text()), 'epoch': epoch, 'val': rec,
-                 'delivery': dinfo}
+                 'delivery': dinfo, 'crf': crf.state_dict() if crf is not None else None}
         torch.save(state, out / 'latest.pt')
         if rec['val_ce'] < best:
             best = rec['val_ce']; torch.save(state, out / 'best.pt')

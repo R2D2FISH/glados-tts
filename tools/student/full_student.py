@@ -56,8 +56,13 @@ class Melody:
         ck = torch.load(Path(lm_ckpt).expanduser(), map_location=device, weights_only=False)
         c = ck['config']
         self.lm = ProsodyLM(c['in_dim'], c['n_codes'], c['d'], c['layers'], c['hidden'], ar=not c['no_ar'],
-                            prefill=not c.get('no_prefill', False), arch=c.get('arch', 'rwkv')).to(device).eval()
+                            prefill=not c.get('no_prefill', False), arch=c.get('arch', 'rwkv'),
+                            delivery_dim=c.get('delivery_dim', 0)).to(device).eval()
         self.lm.load_state_dict(ck['model'])
+        self.crf = None
+        if ck.get('crf'):
+            from tools.student.prosody_lm import WordCRF
+            self.crf = WordCRF(c['n_codes']).to(device); self.crf.load_state_dict(ck['crf'])
         self.cb, self.device, self.temperature = codebook, device, temperature
 
     def __call__(self, tokens, frames, feats, s_frame):
@@ -68,7 +73,15 @@ class Melody:
         rows = [torch.cat([feats[:, a:b].mean(1), s_frame, torch.tensor([np.log(max(e[b] - e[a], 1)) / 3, float(w)], device=feats.device)])
                 for a, b, w in segs]
         x = torch.stack(rows)[None].float()
-        seg_codes = self.lm.decode(x, self.temperature, None, [len(segs)])[0].cpu().numpy()
+        if self.crf is not None:       # joint Viterbi over the words
+            y = torch.tensor([[0 if w else -100 for _, _, w in segs]], device=x.device)
+            lo = self.lm(x, torch.full((1, len(segs)), self.lm.n_codes, dtype=torch.long, device=x.device), [len(segs)])
+            E, _, wm, idx = self.crf.words(lo, y)
+            pv = self.crf.viterbi(E, wm)[0, :len(idx[0])]
+            seg_codes = np.zeros(len(segs), np.int64)
+            seg_codes[idx[0].cpu().numpy()] = pv.cpu().numpy()
+        else:
+            seg_codes = self.lm.decode(x, self.temperature, None, [len(segs)])[0].cpu().numpy()
         tc = np.zeros(len(tokens), np.int64)
         for (a, b, w), c in zip(segs, seg_codes):
             tc[a:b] = c if w else 0
