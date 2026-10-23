@@ -66,6 +66,9 @@ def render_styletts2(manifest: Path, out: Path, checkpoint: str, config: str, re
             utt = row['utt']
             if (out / 'feat' / f'{utt}.npz').exists():
                 continue
+            if len(row['phonemes']) > 500:          # PL-BERT's 512 positions (one token per phoneme character)
+                print(f'skip {utt}: {len(row["phonemes"])} phoneme characters')
+                continue
             if 'ˈ' not in row['phonemes'] and 'ˌ' not in row['phonemes']:
                 raise SystemExit(f'{manifest}: phonemes are not espeak-style; rebuild with --alphabet espeak')
             if teacher is None:

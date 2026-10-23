@@ -98,8 +98,11 @@ class AttnBlock(nn.Module):
 
 class ProsodyLM(nn.Module):
     def __init__(self, in_dim, n_codes, d=128, layers=2, hidden=256, code_dim=32, ar=True, dropout=0.1, prefill=True,
-                 arch='rwkv'):
+                 arch='rwkv', delivery_dim=0):
         super().__init__()
+        # the sentence's delivery read from the state after prefill (the user's idea): supervised with the teacher's
+        # per-line style, then handed to F0Net's FiLM with the word codes
+        self.deliv = nn.Linear(d, delivery_dim) if delivery_dim else None
         self.arch = arch
         if arch == 'hybrid':           # non-autoregressive, whole sentence at once: RWKV and attention blocks 1:1
             ar, prefill = False, False
@@ -113,7 +116,7 @@ class ProsodyLM(nn.Module):
         self.head = nn.Linear(d, n_codes)
         self.drop = nn.Dropout(dropout)
 
-    def forward(self, feats, prev, lens=None):                   # [N, T, in_dim], [N, T] previous codes (BOS first)
+    def forward(self, feats, prev, lens=None, return_delivery=False):   # [N, T, in_dim], [N, T] previous codes (BOS first)
         """With prefill (default), the state first reads every segment of the sentence (PROMPT in the code slot),
         then decodes from word 1: the plan for the whole sentence (how it ends: question, exclamation, a list
         resolving) is in the state before the first pick. The freshest part of the state is the sentence end."""
@@ -137,9 +140,19 @@ class ProsodyLM(nn.Module):
             pad = torch.arange(T, device=x.device)[None] >= ln[:, None]
         for b in self.blocks:
             x = b(x, pad) if isinstance(b, AttnBlock) else b(x)
+        deliv = None
+        if self.deliv is not None:
+            N_ = x.shape[0]
+            L_ = lens if lens is not None else [x.shape[1]] * N_
+            if self.prefill:      # the state at the end of the prefill: it has read the whole sentence
+                pooled = torch.stack([x[i, n - 1] for i, n in enumerate(L_)])
+            else:                 # no prefill (hybrid): the mean over the sentence's segments
+                pooled = torch.stack([x[i, :n].mean(0) for i, n in enumerate(L_)])
+            deliv = self.deliv(self.ln_out(pooled))
         if self.prefill:
             x = torch.stack([x[i, n:n + T] for i, n in enumerate(lens)])
-        return self.head(self.ln_out(x))
+        lo = self.head(self.ln_out(x))
+        return (lo, deliv) if return_delivery else lo
 
     @torch.no_grad()
     def decode(self, feats, temperature=0.0, gen=None, lens=None):
@@ -225,6 +238,9 @@ def main():
     ap.add_argument('--no-ar', action='store_true', help='ignore previous codes (independent per-word classifier, for comparison)')
     ap.add_argument('--ss', type=float, default=0.0, help='scheduled sampling: final fraction of previous codes replaced by the '
                     "model's own (sampled) picks from a teacher-forced first pass; ramps up linearly over training")
+    ap.add_argument('--delivery-dim', type=int, default=0, help='delivery head: predict the top-k PCs of the line\'s '
+                    'within-preset teacher style deviation from the sentence state (auxiliary loss)')
+    ap.add_argument('--delivery-w', type=float, default=1.0)
     ap.add_argument('--epochs', type=int, default=30)
     ap.add_argument('--batch', type=int, default=64)
     ap.add_argument('--lr', type=float, default=1e-3)
@@ -256,7 +272,21 @@ def main():
     F_ = segment_features(train + val, phon, sproj, dev, clip_style=cs)
     print(f'{len(train)} train / {len(val)} val; segment features in {time.time() - t0:.0f} s', flush=True)
     model = ProsodyLM(F_[train[0].utt][0].shape[1], n_codes, args.d, args.layers, args.hidden, ar=not args.no_ar, prefill=not args.no_prefill,
-                      arch=args.arch).to(dev)
+                      arch=args.arch, delivery_dim=args.delivery_dim).to(dev)
+    dtarget, dinfo = None, None
+    if args.delivery_dim:
+        from sklearn.decomposition import PCA
+        clip = {it.utt: np.load(w / 'render' / 'feat' / f'{it.utt}.npz')['style_s'].astype(np.float32) for it in train + val}
+        pre = {u: int(u.rsplit('_p', 1)[1]) for u in clip}
+        mean_s = {p: np.mean([clip[it.utt] for it in train if pre[it.utt] == p], 0) for p in set(pre.values())}
+        dev_ = {u: clip[u] - mean_s[pre[u]] for u in clip}
+        pca = PCA(args.delivery_dim).fit(np.stack([dev_[it.utt] for it in train]))
+        Z = {u: pca.transform(v[None])[0] for u, v in dev_.items()}
+        zs = np.stack([Z[it.utt] for it in train]).std(0)
+        dtarget = {u: (z / zs).astype(np.float32) for u, z in Z.items()}
+        dinfo = {'components': pca.components_, 'mean': pca.mean_, 'z_std': zs, 'mean_s': mean_s,
+                 'explained': pca.explained_variance_ratio_}
+        print(f'delivery target: top {args.delivery_dim} PCs hold {pca.explained_variance_ratio_.sum():.2f} of the within-preset style variance', flush=True)
     print(f'{sum(p.numel() for p in model.parameters()) / 1e3:.0f}k parameters', flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     tr_u = [it.utt for it in train]; va_u = [it.utt for it in val]
@@ -281,17 +311,25 @@ def main():
                 own_prev = shifted(torch.where(y >= 0, own, y), n_codes)
                 swap = (torch.rand_like(prev, dtype=torch.float) < frac) & (prev != n_codes)
                 prev = torch.where(swap, own_prev, prev)
-            lo = model(x, prev, lens)
+            lo, dv = model(x, prev, lens, return_delivery=True)
             loss = F.cross_entropy(lo.reshape(-1, n_codes), y.reshape(-1), ignore_index=-100)
+            if dv is not None:
+                dt = torch.from_numpy(np.stack([dtarget[u] for u in us])).to(dev)
+                loss = loss + args.delivery_w * F.mse_loss(dv, dt)
             opt.zero_grad(set_to_none=True); loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step(); sched.step()
             tl += loss.item(); tn += 1
         model.eval(); vl, va, va5, vg, vn = 0.0, 0, 0, 0, 0
+        derr, dtot = 0.0, 0.0
         with torch.no_grad():
             for i in range(0, len(va_u), args.batch):
                 us = va_u[i:i + args.batch]
                 x, y, lens = make_batch(us, F_, codes, dev)
-                lo = model(x, shifted(y, n_codes), lens)
+                lo, dv = model(x, shifted(y, n_codes), lens, return_delivery=True)
+                if dv is not None:     # R2 of the reconstructed 128-d prosodic deviation (vs the ridge's 0.36)
+                    rec = (dv.cpu().numpy() * dinfo['z_std']) @ dinfo['components'] + dinfo['mean']
+                    tru = np.stack([np.load(w / 'render' / 'feat' / f'{u}.npz')['style_s'] - dinfo['mean_s'][int(u.rsplit('_p', 1)[1])] for u in us])
+                    derr += ((rec - tru) ** 2).sum(); dtot += ((tru - tru.mean(0) * 0) ** 2).sum()
                 m = y >= 0
                 vl += F.cross_entropy(lo[m], y[m], reduction='sum').item()
                 va += (lo.argmax(-1)[m] == y[m]).sum().item()
@@ -299,10 +337,12 @@ def main():
                 vg += (model.decode(x, lens=lens)[m] == y[m]).sum().item()           # free-running greedy
                 vn += m.sum().item()
         rec = {'epoch': epoch, 'sec': round(time.time() - te, 1), 'train_ce': round(tl / tn, 4), 'val_ce': round(vl / vn, 4),
-               'val_acc': round(va / vn, 4), 'val_top5': round(va5 / vn, 4), 'val_greedy_acc': round(vg / vn, 4)}
+               'val_acc': round(va / vn, 4), 'val_top5': round(va5 / vn, 4), 'val_greedy_acc': round(vg / vn, 4),
+               **({'delivery_r2': round(1 - derr / dtot, 3)} if dtot else {})}
         log.write(json.dumps(rec) + '\n'); log.flush()
         print(rec, flush=True)
-        state = {'model': model.state_dict(), 'config': json.loads((out / 'config.json').read_text()), 'epoch': epoch, 'val': rec}
+        state = {'model': model.state_dict(), 'config': json.loads((out / 'config.json').read_text()), 'epoch': epoch, 'val': rec,
+                 'delivery': dinfo}
         torch.save(state, out / 'latest.pt')
         if rec['val_ce'] < best:
             best = rec['val_ce']; torch.save(state, out / 'best.pt')

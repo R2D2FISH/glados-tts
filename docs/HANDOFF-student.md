@@ -358,3 +358,7 @@ preset, held-out R2 0.75 (top PCs 0.96, 0.91). train_swapd --style-source {clip,
 F0Net's FiLM / style channels through a trainable copy of StyleProj (the encoder, and so the decoder's input, keeps
 the preset centre); prosody_lm --pred-style uses the predicted delivery. Prosody-only distillation of 60k Gutenberg
 lines (render --prosody-only) queued; it also gives 60k more (text, style) pairs for the delivery predictor.
+- Device note (user, 2026-10-22: we own the KPU driver and its format isn't fixed): per-sentence FiLM for F0Net
+  needs its FiLM'd layers' per-channel scale/bias refreshed per utterance (a few hundred values from the delivery
+  vector, computed on the CPU) instead of folding one preset's FiLM into the weights. Either a driver call to rewrite
+  a layer's BN coefficients or a FiLM slot in the layer format. Specify once listening confirms the delivery helps.
