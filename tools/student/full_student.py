@@ -21,11 +21,35 @@ from tools.student.data import student_frames
 from tools.student.k210_f0net import load as load_stage1
 from tools.student.model import POS_CH, DecoderNet, SpectralHead, decoder_f0e, position_channels, smooth_f0, style_channels
 from tools.student.notes import TapHead, apply_taps, fuzzy_kf, interp_np, note_smooth
+from tools.student.prosody_codes import segments
 from tools.student.train_decoder import synth
 
 
+def word_stretch(f0e, raw, tokens, frames, k):
+    """Move each word's log-F0 so its level (median over its voiced frames) sits k times further from the sentence's
+    mean word level; shapes inside words are kept. The L1-trained F0Net hedges the sentence pattern (word-level moves
+    0.77 of the teacher's, correlation 0.86); x1.3 restores full-size moves at the same correlation
+    (eval_f0_words --stretch). A deterministic CPU post-process."""
+    f0e = f0e.clone()
+    lf = f0e[0, 0]
+    v = (raw[0, 1] > 0).cpu().numpy()
+    e = np.r_[0, np.cumsum(frames)]
+    words = []
+    for a, b, word in segments(np.asarray(tokens)):
+        s, t = e[a], e[b]
+        if word and v[s:t].sum() >= 3:
+            words.append((s, t, float(lf[s:t][torch.from_numpy(v[s:t]).to(lf.device)].median())))
+    if len(words) < 2:
+        return f0e
+    m = np.mean([w[2] for w in words])
+    for s, t, lv in words:
+        lf[s:t] += (k - 1) * (lv - m)
+    return f0e
+
+
 @torch.no_grad()
-def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device, prep=True, cents=45.0, taps=None, pitch='hann'):
+def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device, prep=True, cents=45.0, taps=None, pitch='hann',
+                 stretch=1.0):
     """tokens (int ids), style (preset centre) -> waveform float [-1, 1], and the predicted durations"""
     tok = torch.as_tensor(tokens, dtype=torch.long, device=device)[None]
     st = torch.as_tensor(style, device=device)[None]
@@ -48,6 +72,8 @@ def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device, 
             f0e[0, 0] = apply_taps(lf, taps(h))[0]
         else:
             f0e[0, 0] = torch.from_numpy((note_smooth if pitch == 'adaptive' else fuzzy_kf)(lf[0].cpu().numpy())).to(device)
+    if stretch != 1.0:
+        f0e = word_stretch(f0e, raw, tokens, frames.cpu().numpy(), stretch)
     T = aligned.shape[-1]
     y = synth(dec, head, aligned, f0e, hop, (T - 1) * hop)[0]
     return y.clamp(-1, 1).cpu().numpy(), dur
@@ -64,6 +90,7 @@ def main():
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--stage1', help="stage-1-format checkpoint (default: the decoder config's)")
     ap.add_argument('--pitch', choices=['hann', 'adaptive', 'fkf'], default='hann', help='log-F0 smoothing without learned taps')
+    ap.add_argument('--stretch', type=float, default=1.0, help='word-level stretch around the sentence mean (word_stretch)')
     ap.add_argument('--raw', action='store_true', help='F0Net straight into smooth_f0 (before decoder_f0e)')
     ap.add_argument('--cents', type=float, default=45.0, help='pitch offset (decoder_f0e): the 384x16 decoder renders ~30-45 cents flat')
     args = ap.parse_args()
@@ -91,7 +118,8 @@ def main():
         r = rows[u]
         z = np.load(Path(args.render) / 'feat' / f'{u}.npz')
         y, dur = full_student(phon, f0net, sproj, dec, head, z['tokens'].astype(np.int64), sdata.CENTROIDS[r['style']],
-                              cfg['sr'], cfg['hop'], device, not args.raw, args.cents, taps, args.pitch)
+                              cfg['sr'], cfg['hop'], device, not args.raw, args.cents, taps, args.pitch,
+                              args.stretch)
         wavfile.write(out / f'{u}.wav', cfg['sr'], (y * 32767).astype(np.int16))
         index.append(f"{u}\t{r['preset']}\t{r['text']}")
         print(f'{u}: {len(y) / cfg["sr"]:.2f} s ({int(dur.sum())} teacher duration frames)', flush=True)
