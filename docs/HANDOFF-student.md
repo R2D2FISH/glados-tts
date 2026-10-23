@@ -383,3 +383,14 @@ Pending with the user:
 - Results so far (unseen lines, word-level pattern vs teacher; teacher vs itself 0.92 / 0.82 / 65 c / 1.03):
   stretched baseline 0.86 / 0.75 / 89 / 1.00; hybrid 0.85 / 0.74 / 87 / 1.00; hybrid + clip delivery 0.90 /
   0.78 / 63 / 0.99; AR drifts (0.76); scheduled sampling still drifts (0.80, spread 1.29; stopped at epoch ~13).
+
+**Update (end of session 4, GPU handed back to the user):**
+- Distillation render STOPPED at 23,976 / 60,000 lines (resumable; rerun the same render command for shards 0/2 and
+  1/2 with `--prosody-only`, it skips done files). Then: level codes for them (prosody_codes --mode level, same
+  preset medians; needs the distill manifest added to its inputs), retrain melody models on corpus + distill.
+- prosody_lm_level_hybrid_deliv (delivery head) done: pattern 0.86 / 0.73 / 87 c / 0.96, delivery R2 0.356 (= ridge):
+  no gain on codes; data-limited. prosody_lm_level_rwkv_deliv stopped at epoch 6 (no resume; retrain if wanted).
+- prosody_lm_level_hybrid_crf (hybrid + WordCRF + delivery, trained on CPU, ~71 s/epoch): was finishing at handoff;
+  score with `python -m tools.student.eval_prosody_lm <dir>/best.pt --device cpu`.
+- melody_retrieval baseline: corr 0.50 / direction 0.54 (retrieved melodies put moves on the wrong words): dropped.
+- The user allows overnight GPU batches; ask before starting anything on the GPU (Strata shares it).
