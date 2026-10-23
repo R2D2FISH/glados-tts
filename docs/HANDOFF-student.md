@@ -310,3 +310,5 @@ quality off it; predicted energy -> averaged timbre -> "dry". Fix on the decoder
 voicing kept, so it does not learn to ignore its pitch input). Running: `stage2_384x16_ft_energy`, lr 5e-5, 30k
 steps, val on student energy (step 0: val mel 1.815, vs 1.690 on teacher energy). Queued: strong-D swap run
 (`stage3_swapd_strong`, D 256 wide, lr 1e-3, energy weight 2).
+Strong-D run stopped after 2 epochs: val D energy accuracy still at the prior (0.613), pitch D accuracy 0.88 and
+pitch spread stuck at 0.70 (the D wins on pitch, the generator gets no usable signal). Energy is not a GAN problem.
