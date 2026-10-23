@@ -169,14 +169,16 @@ def spread_loss(lf, tgt, vm, lags=SPREAD_LAGS):
     return loss / len(lags)
 
 
-def fuzzy_kf(lf, q_hold=0.3, q_glide=1000.0, a=6.0, b=0.0, r0=6.0, k=1.5, ema=0.0, win=15, return_mu=False):
+def fuzzy_kf(lf, q_hold=30.0, q_glide=1000.0, a=6.0, b=0.0, r0=6.0, k=1.5, ema=0.0, win=15, return_mu=False):
     """Fuzzy adaptive Kalman smoother on [T] log-F0 (unvoiced interpolated) -> [T]. State [pitch, velocity] in
     cents, constant-velocity model, white-noise acceleration q. Per frame, degree of mismatch DoM = (EMA of)
     innovation^2 / the innovation variance expected while holding; fuzzy 'glide' membership
     mu = sigmoid(a * (log DoM - b)); q = q_hold * (q_glide / q_hold) ** mu. Measurement noise from the local jitter
     (r0 floor). Forward filter then Rauch-Tung-Striebel backward pass, so no lag. Teacher (60 eval lines): in-note
     jitter 6.4 -> 0.4 cents with glide rise (53 ms) and note completion (99%) unchanged; F0Net with int8 steps
-    -> 0.1 cents. A few dozen float ops per frame on the CPU."""
+    -> 0.1 cents. q_hold sets how much in-note movement survives: 0.3 -> 0.4 cents sounded over-autotuned
+    (listening, 2026-10-22); 30 -> 2.4 cents (default); 100 -> 3.5 cents (the Hann's level). Glides are the same
+    at every setting. A few dozen float ops per frame on the CPU."""
     z = np.asarray(lf, float) * C2; T = len(z)
     jit = median_filter(np.abs(np.diff(z, 2, prepend=z[0], append=z[-1])), size=win, mode='nearest')
     R = np.maximum(r0, k * jit) ** 2
