@@ -301,6 +301,7 @@ def main():
     ap.add_argument('--epochs', type=int, default=30)
     ap.add_argument('--batch', type=int, default=64)
     ap.add_argument('--lr', type=float, default=1e-3)
+    ap.add_argument('--distill-manifest', default='distill_books', help='manifest name for --distill')
     ap.add_argument('--distill', action='store_true', help='add the prosody-only distillation lines (render_distill) to '
                     'the training set (needs codes made with prosody_codes --distill); validation is unchanged')
     ap.add_argument('--device', default='cuda')
@@ -317,7 +318,7 @@ def main():
     feat_dir = {it.utt: w / 'render' / 'feat' for it in train + val}
     if args.distill:
         assert not (args.clip_style or args.pred_style), '--distill: per-line style inputs not wired for distillation lines'
-        extra = [it for it in load_split(w / 'render_distill', [w / 'manifests/distill_books.jsonl'], None, 24000, 256) if it.utt in codes]
+        extra = [it for it in load_split(w / 'render_distill', [w / 'manifests' / f'{args.distill_manifest}.jsonl'], None, 24000, 256) if it.utt in codes]
         feat_dir.update({it.utt: w / 'render_distill' / 'feat' for it in extra})
         print(f'+ {len(extra)} distillation lines', flush=True)
         train = train + extra

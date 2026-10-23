@@ -122,7 +122,7 @@ def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device, 
     if stretch != 1.0:
         f0e = word_stretch(f0e, raw, tokens, frames.cpu().numpy(), stretch)
     T = aligned.shape[-1]
-    y = synth(dec, head, aligned, f0e, hop, (T - 1) * hop)[0]
+    y = synth(dec, head, aligned, f0e, hop, (T - 1) * hop, st)[0]
     return y.clamp(-1, 1).cpu().numpy(), dur
 
 
@@ -161,7 +161,7 @@ def main():
         taps = TapHead(f0net.inp.out_channels, s1['taps']['proj.bias'].shape[0]).to(device).eval()
         taps.load_state_dict(s1['taps'])
         print('learned taps:', taps.k)
-    dec = DecoderNet(ch=cfg['ch'], blocks=cfg['blocks']).to(device)
+    dec = DecoderNet(ch=cfg['ch'], blocks=cfg['blocks'], film=cfg.get('dec_film', 0)).to(device)
     head = SpectralHead(ch=cfg['ch']).to(device)
     dec.load_state_dict(ck['dec']); head.load_state_dict(ck['head'])
     dec.eval(); head.eval()

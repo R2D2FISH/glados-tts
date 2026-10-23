@@ -262,19 +262,45 @@ class DecoderNet(nn.Module):
     """Aligned features + smoothed F0/energy -> features. Accelerator; ends at the
     last int8 feature layer (the spectral projection is SpectralHead, on the CPU)."""
 
-    def __init__(self, in_dim=192, ch=256, blocks=12, block='rep', updown=False):
+    def __init__(self, in_dim=192, ch=256, blocks=12, block='rep', updown=False, film=0):
         super().__init__()
         self.inp = nn.Conv1d(in_dim + F0_OUT, ch, 1)
         half = blocks // 2
         self.a = nn.Sequential(*[make_block(ch, block) for _ in range(half)])
         self.down = nn.Conv1d(ch, ch, 3, stride=2, padding=1) if updown else None
         self.b = nn.Sequential(*[make_block(ch, block) for _ in range(blocks - half)])
+        # film = hidden width: per-block FiLM (4 tensors per RepDW block) from the 256-d preset style, zero-init so a
+        # fine-tune starts at the plain decoder. Folds into the blocks per preset (fold_film), like F0Net's.
+        self.film = None
+        if film:
+            self.film = nn.Sequential(nn.Linear(STYLE_DIM, film), nn.ReLU(), nn.Linear(film, blocks * 4 * ch))
+            nn.init.zeros_(self.film[2].weight); nn.init.zeros_(self.film[2].bias)
 
-    def forward(self, aligned, f0e):
-        x = self.a(self.inp(torch.cat([aligned, f0e], 1)))
+    def films(self, style):
+        """style [N, 256] -> per-block (g1, b1, g2, b2), each [N, ch, 1]"""
+        n_blk, ch = len(self.a) + len(self.b), self.inp.out_channels
+        v = self.film(style).view(-1, n_blk, 4, ch, 1)
+        return [tuple(1 + v[:, b, i] if i % 2 == 0 else v[:, b, i] for i in range(4)) for b in range(n_blk)]
+
+    def forward(self, aligned, f0e, style=None):
+        x = self.inp(torch.cat([aligned, f0e], 1))
+        fl = self.films(style) if self.film is not None and style is not None else [None] * (len(self.a) + len(self.b))
+        for blk, f in zip(self.a, fl[:len(self.a)]):
+            x = blk(x, f)
         if self.down is not None:
-            return x + F.interpolate(self.b(self.down(x)), scale_factor=2, mode='nearest')[..., :x.shape[-1]]
-        return self.b(x)
+            y = self.down(x)
+            for blk, f in zip(self.b, fl[len(self.a):]):
+                y = blk(y, f)
+            return x + F.interpolate(y, scale_factor=2, mode='nearest')[..., :x.shape[-1]]
+        for blk, f in zip(self.b, fl[len(self.a):]):
+            x = blk(x, f)
+        return x
+
+    def fold_film(self, style):
+        """After deploy(): bake one preset's FiLM into the blocks (one kmodel per preset)."""
+        for blk, f in zip(list(self.a) + list(self.b), self.films(style)):
+            blk.fold_film(f)
+        self.film = None
 
     def receptive_field(self):
         if self.down is None:

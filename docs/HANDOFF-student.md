@@ -422,3 +422,21 @@ Pending with the user:
   shocking."** But the announcer preset (`_p1`, cluster 2) "doesn't sound quite like Portal 1 GLaDOS". Asked whether
   the teacher's announcer takes miss it too (preset problem -> a dedicated P1 preset from the real P1 lines' style
   centre, maybe quantized word levels / short glides) or only the student's.
+- **User: the P1 gap is the student's, decoder side: "a bit more grit ... P1 has less body and a purer tone".**
+  `tools/student/voice_quality.py` (WORLD: D4C band aperiodicity, envelope tilt, H1-H2; teacher / decoder on teacher
+  features / full student, 20 eval lines per preset, out `voice_quality_ft20k/`): the student equals the decoder on
+  teacher features, so it is the decoder. It adds ~0.9 dB aperiodicity at 2.5-5 kHz on every preset and halves the
+  teacher's per-preset spread (teacher -4.73 .. -6.70 dB, decoder -4.77 .. -5.78); announcer is the teacher's purest,
+  so it loses most. Cause: the decoder never saw the preset (only encoder features + contours).
+- **Decoder FiLM** (`DecoderNet(film=hidden)`, `train_decoder --dec-film 128`): per-block FiLM from the 256-d preset
+  style, zero-init (bit-identical at step 0), `fold_film` per preset exact (4e-6). Run `stage2_384x16_film`
+  (`run_ft_film.sh`: from merged_g20k_d30k, lr 5e-5, 30k steps, student energy 0.8); step-0 val mel 1.615.
+  Re-run voice_quality on it to check the announcer's 2.5-5 kHz aperiodicity moves toward -6.7.
+- User asked about feeding the decoder the per-line (delivery) style like F0Net: the teacher's acoustic style half is
+  constant per preset (within-preset std exactly 0; StyleTTS2's decoder sees only that half), so per-line delivery
+  reaches the teacher's audio only through dur/F0/energy, which the decoder already gets. Preset FiLM carries what the
+  teacher's decoder has; per-line FiLM is a cheap follow-up (needs per-utterance KPU coefficient refresh on device).
+- Melody variants on 88k lines: CRF+delivery 0.87 / 0.74 / 82 c / 0.93; big (d256, 4 layers) 0.88 / 0.75 / 81 c /
+  0.99: same as the plain hybrid, so data is the lever. Rendering all 150k Gutenberg candidates
+  (`run_distill_all.sh`, manifest `distill_books_all`; prosody_codes/prosody_lm `--distill-manifest distill_books_all`).
+- K210 16 kHz decoder: val mel 1.617 @35k, 1.791 @40k (swinging).

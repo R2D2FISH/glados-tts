@@ -161,8 +161,8 @@ class StudentEnergy:
         return self.cache[it.utt]
 
 
-def synth(dec, head, aligned, f0e, hop, length=None):
-    return istft_glue(head(dec(aligned, f0e)), hop, length=length)
+def synth(dec, head, aligned, f0e, hop, length=None, style=None):
+    return istft_glue(head(dec(aligned, f0e, style)), hop, length=length)
 
 
 def main():
@@ -189,6 +189,8 @@ def main():
     ap.add_argument('--finetune', help='start from this stage-2 latest.pt (decoder, head, discriminators, optimisers); step counts from 0')
     ap.add_argument('--student-energy', help="stage-1-format checkpoint: feed its F0Net's energy instead of the teacher's (pitch/voicing stay the teacher's)")
     ap.add_argument('--student-p', type=float, default=0.8, help='fraction of training clips with --student-energy')
+    ap.add_argument('--dec-film', type=int, default=0, help='decoder FiLM from the preset style (hidden width; 0 = off). '
+                    'With --finetune from a decoder without it, the generator optimiser starts fresh')
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
     out = Path(args.out).expanduser()
@@ -210,7 +212,7 @@ def main():
     f0e_cache = {}
 
     enc = Encoder(phon, sproj, dev)
-    dec = DecoderNet(ch=args.ch, blocks=args.blocks).to(dev)
+    dec = DecoderNet(ch=args.ch, blocks=args.blocks, film=args.dec_film).to(dev)
     head = SpectralHead(ch=args.ch).to(dev)
     disc = Discriminators().to(dev)
     mel = MelLoss(args.sr).to(dev)
@@ -224,8 +226,11 @@ def main():
         print(f'resumed at step {step}', flush=True)
     elif args.finetune:
         ck = torch.load(Path(args.finetune).expanduser(), map_location=dev, weights_only=False)
-        dec.load_state_dict(ck['dec']); head.load_state_dict(ck['head']); disc.load_state_dict(ck['disc'])
-        opt_g.load_state_dict(ck['opt_g']); opt_d.load_state_dict(ck['opt_d'])
+        missing, _ = dec.load_state_dict(ck['dec'], strict=False)
+        assert all(k.startswith('film.') for k in missing), missing
+        head.load_state_dict(ck['head']); disc.load_state_dict(ck['disc']); opt_d.load_state_dict(ck['opt_d'])
+        if not missing:
+            opt_g.load_state_dict(ck['opt_g'])
         print(f"fine-tuning from {args.finetune} (step {ck['step']})", flush=True)
     elif args.expand:
         ck = torch.load(Path(args.expand).expanduser(), map_location=dev, weights_only=False)
@@ -276,9 +281,10 @@ def main():
             y[:len(chunk)] = chunk / 32768.0
             ys.append(torch.from_numpy(y))
         x, f, y = torch.stack(xs), torch.stack(fs).to(dev), torch.stack(ys).to(dev)[:, None]
+        st = torch.from_numpy(np.stack([it.style for it in items])).to(dev)
         for g in opt_g.param_groups + opt_d.param_groups:
             g['lr'] = args.lr * decay(step)
-        y_hat = synth(dec, head, x, f, hop, seg_len)[:, None]
+        y_hat = synth(dec, head, x, f, hop, seg_len, st)[:, None]
         gan = step >= args.gan_start
         if gan:
             opt_d.zero_grad(set_to_none=True)
@@ -327,7 +333,7 @@ def validate(dec, head, enc, val, f0e_of, audio, mel, args, out, step, log, n=40
     for i, it in enumerate(picks):
         a = enc([it])[0][None]
         T = a.shape[-1]
-        y_hat = synth(dec, head, a, f0e_of(it)[None].to(a.device), hop, (T - 1) * hop)[0]
+        y_hat = synth(dec, head, a, f0e_of(it)[None].to(a.device), hop, (T - 1) * hop, torch.from_numpy(it.style)[None].to(a.device))[0]
         w = audio[it.utt][half:half + (T - 1) * hop] / 32768.0
         y = torch.zeros_like(y_hat); y[:len(w)] = torch.from_numpy(np.asarray(w, np.float32))
         losses.append(float(mel(y_hat[None], y[None])))
