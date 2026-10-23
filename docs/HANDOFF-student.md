@@ -291,3 +291,22 @@ bias +0.05 (the student fills in the dips), top half rms 0.08-0.12; token ends r
 voiced 0.18. In other words the student smears the loudness dips at transitions and unvoiced stretches. A per-frame
 energy channel in the swap discriminator targets exactly this; the decoder fine-tune on student-style inputs may also
 absorb some of it.
+
+### Stage 3a: swap discriminator, and why energy needs the decoder instead (2026-10-22, session 4)
+
+`tools/student/train_swapd.py` fine-tunes F0Net only (PhonemeNet/StyleProj frozen) against a per-channel,
+per-frame discriminator over the decoder-input contours (teacher-voiced interpolation, straight-through hard
+voicing, smooth_f0) where each channel is a patchwork of teacher and student segments (25% all-student).
+Runs (6 epochs, ~3 min each), val vs stage-1 best (f0 206c, spread 0.74, energy MAE 0.101):
+- adv 0.3: f0 212c, spread 0.92, energy 0.094 (`stage3_swapd_a03`)
+- adv 1.0: ep3 220c/0.98, ep6 230c/0.99 (`stage3_swapd_a10`)
+The D only learns pitch: voicing/energy accuracy sits at the label prior (~0.62). A D-only probe on the frozen
+baseline: AUC pitch 0.90-0.99, voicing ~0.5, energy 0.50 (128 wide, lr 2e-4) / 0.63 and rising (256, lr 1e-3).
+The student's energy error is about the same at teacher and student durations (rms 0.196 vs 0.211, decoder
+units, 60 lines), so not a timing problem. Reading: the teacher's measured energy carries detail of its actual
+recording (breath/sibilant level) that no predictor from text has, and the stage-2 decoder learned to read voice
+quality off it; predicted energy -> averaged timbre -> "dry". Fix on the decoder side:
+`train_decoder.py --finetune <stage2 latest.pt> --student-energy <stage-1 ckpt> --student-p 0.8` (teacher pitch and
+voicing kept, so it does not learn to ignore its pitch input). Running: `stage2_384x16_ft_energy`, lr 5e-5, 30k
+steps, val on student energy (step 0: val mel 1.815, vs 1.690 on teacher energy). Queued: strong-D swap run
+(`stage3_swapd_strong`, D 256 wide, lr 1e-3, energy weight 2).

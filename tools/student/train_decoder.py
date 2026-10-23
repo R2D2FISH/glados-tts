@@ -23,7 +23,7 @@ from scipy.io import wavfile
 
 from tools.student.data import Stats, load_split, use_preset_centroids
 from tools.student.disc import Discriminators, MelLoss, d_loss, fm_loss, g_loss
-from tools.student.model import DecoderNet, PhonemeNet, SpectralHead, StyleProj, istft_glue, smooth_f0
+from tools.student.model import POS_CH, DecoderNet, PhonemeNet, SpectralHead, StyleProj, istft_glue, position_channels, smooth_f0, style_channels
 from tools.student.k210_f0net import load as load_stage1
 
 
@@ -132,6 +132,35 @@ def expand_from(ck, dec, head):
     print(f'expanded {n_old} -> {len(blocks)} blocks: ' + ' '.join(s or 'NEW' for s in slots), flush=True)
 
 
+class StudentEnergy:
+    """Frozen stage-1 F0Net at teacher durations -> its standardized energy contour per utterance ([T], cached).
+    --finetune feeds this instead of the teacher's measured energy: the measured contour carries detail of the
+    teacher's actual recording (how loud this breath or sibilant was) that no predictor has, and the decoder had
+    learned to read voice quality off it, so with predicted energy it sounded dry (2026-10-22 listening test)."""
+
+    def __init__(self, ckpt, device):
+        _, self.phon, self.f0net, self.sproj = load_stage1(ckpt)
+        for m in (self.phon, self.f0net, self.sproj):
+            m.to(device)
+        self.device, self.cache = device, {}
+
+    @torch.no_grad()
+    def __call__(self, it):
+        if it.utt not in self.cache:
+            tok = torch.from_numpy(it.tokens).long()[None].to(self.device)
+            st = torch.from_numpy(it.style)[None].to(self.device)
+            s_phon, s_frame = self.sproj(st)
+            films = self.sproj.films(st)
+            feats, _ = self.phon(tok, torch.tensor([tok.shape[1]]), s_phon, films.get('dur'))
+            frames = torch.from_numpy(it.frames).to(self.device)
+            x = torch.repeat_interleave(feats[0], frames, dim=-1)[None]
+            x = torch.cat([x, style_channels(s_frame, x.shape[-1])], 1)
+            if self.f0net.inp.in_channels == x.shape[1] + POS_CH:
+                x = torch.cat([x, position_channels(tok, frames[None], x.shape[-1])], 1)
+            self.cache[it.utt] = self.f0net(x, films.get('f0'))[0, 2].float().cpu()
+        return self.cache[it.utt]
+
+
 def synth(dec, head, aligned, f0e, hop, length=None):
     return istft_glue(head(dec(aligned, f0e)), hop, length=length)
 
@@ -157,6 +186,9 @@ def main():
     ap.add_argument('--fm-w', type=float, default=2.0)
     ap.add_argument('--val-every', type=int, default=5000)
     ap.add_argument('--expand', help='warm start from a smaller stage-2 latest.pt (decoder widened/deepened, discriminators reused)')
+    ap.add_argument('--finetune', help='start from this stage-2 latest.pt (decoder, head, discriminators, optimisers); step counts from 0')
+    ap.add_argument('--student-energy', help="stage-1-format checkpoint: feed its F0Net's energy instead of the teacher's (pitch/voicing stay the teacher's)")
+    ap.add_argument('--student-p', type=float, default=0.8, help='fraction of training clips with --student-energy')
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
     out = Path(args.out).expanduser()
@@ -190,6 +222,11 @@ def main():
         dec.load_state_dict(ck['dec']); head.load_state_dict(ck['head']); disc.load_state_dict(ck['disc'])
         opt_g.load_state_dict(ck['opt_g']); opt_d.load_state_dict(ck['opt_d']); step = ck['step']
         print(f'resumed at step {step}', flush=True)
+    elif args.finetune:
+        ck = torch.load(Path(args.finetune).expanduser(), map_location=dev, weights_only=False)
+        dec.load_state_dict(ck['dec']); head.load_state_dict(ck['head']); disc.load_state_dict(ck['disc'])
+        opt_g.load_state_dict(ck['opt_g']); opt_d.load_state_dict(ck['opt_d'])
+        print(f"fine-tuning from {args.finetune} (step {ck['step']})", flush=True)
     elif args.expand:
         ck = torch.load(Path(args.expand).expanduser(), map_location=dev, weights_only=False)
         expand_from(ck, dec, head)
@@ -206,6 +243,23 @@ def main():
             f0e_cache[it.utt] = teacher_f0e(it, stats)
         return f0e_cache[it.utt]
 
+    stu_e = StudentEnergy(args.student_energy, dev) if args.student_energy else None
+
+    def f0e_train(it):
+        f = f0e_of(it)
+        if stu_e is None or rng.random() >= args.student_p:
+            return f
+        f = f.clone(); f[2] = stu_e(it)
+        return f
+
+    def f0e_val(it):                                     # what the device feeds (with --student-energy)
+        if stu_e is None:
+            return f0e_of(it)
+        f = f0e_of(it).clone(); f[2] = stu_e(it)
+        return f
+
+    if args.finetune and step == 0:                     # the starting point on the same validation inputs
+        validate(dec, head, enc, val, f0e_val, audio, mel, args, out, 0, log)
     while step < args.steps:
         items = [train[i] for i in rng.integers(len(train), size=args.batch)]
         aligned = enc(items)
@@ -214,7 +268,7 @@ def main():
             T = a.shape[-1]
             s = int(rng.integers(T - seg + 1))
             xs.append(a[:, s:s + seg])
-            fs.append(f0e_of(it)[:, s:s + seg])
+            fs.append(f0e_train(it)[:, s:s + seg])
             w = audio[it.utt]
             a0 = s * hop + half
             y = np.zeros(seg_len, np.float32)
@@ -252,7 +306,7 @@ def main():
             log.write(json.dumps(rec) + '\n'); log.flush()
             acc, t0 = {}, time.time()
         if step % args.val_every == 0 or step == args.steps:
-            validate(dec, head, enc, val, f0e_of, audio, mel, args, out, step, log)
+            validate(dec, head, enc, val, f0e_val, audio, mel, args, out, step, log)
             state = {'dec': dec.state_dict(), 'head': head.state_dict(), 'disc': disc.state_dict(),
                      'opt_g': opt_g.state_dict(), 'opt_d': opt_d.state_dict(), 'step': step,
                      'config': vars(args), 'stats': cfg1['stats']}

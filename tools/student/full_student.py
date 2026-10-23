@@ -53,13 +53,14 @@ def main():
     ap.add_argument('--n', type=int, default=6)
     ap.add_argument('--out')
     ap.add_argument('--device', default='cuda')
+    ap.add_argument('--stage1', help="stage-1-format checkpoint (default: the decoder config's)")
     ap.add_argument('--raw', action='store_true', help='F0Net straight into smooth_f0 (before decoder_f0e)')
     ap.add_argument('--cents', type=float, default=45.0, help='pitch offset (decoder_f0e): the 384x16 decoder renders ~30-45 cents flat')
     args = ap.parse_args()
     device = torch.device(args.device)
     ck = torch.load(Path(args.decoder).expanduser(), map_location='cpu', weights_only=False)
     cfg = ck['config']
-    _, phon, f0net, sproj = load_stage1(cfg['stage1'])                       # sets the preset centroids
+    _, phon, f0net, sproj = load_stage1(args.stage1 or cfg['stage1'])                       # sets the preset centroids
     phon, f0net, sproj = phon.to(device), f0net.to(device), sproj.to(device)
     dec = DecoderNet(ch=cfg['ch'], blocks=cfg['blocks']).to(device)
     head = SpectralHead(ch=cfg['ch']).to(device)
