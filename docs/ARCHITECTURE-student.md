@@ -255,7 +255,7 @@ teacher's durations, plus the teacher's F0 and voicing prepared exactly as at ru
 - **Autoregressive melody models** drift when free-running (corr 0.76); scheduled sampling didn't fix it.
   Nearest-neighbour melody retrieval put moves on the wrong words (corr 0.50).
 - **Per-line delivery:** the teacher's per-line style variation is real (given the clip's own style, the melody
-  model reaches corr 0.90), but it is only weakly predictable from text (R2 0.41), and prose distillation lines
+  model reaches corr 0.90), but it is only weakly predictable from text (ridge from averaged PhonemeNet features: R2 ~0.36 on the 128-d within-preset deviation), and prose distillation lines
   don't help predict it. Not used at runtime yet.
 - **Decoder preset FiLM for grit:** the excess noise is the same on every preset, so per-preset scaling can't
   remove it; this pointed to the phase mechanism (3.9).
@@ -316,13 +316,13 @@ student:  phonemes + preset -> TCN (dilated convs) -> latent ~ d[:512]          
   | --- | --- | --- | --- | --- |
   | PhonemeNet (today) | 2.228 | 0.89 | 0.77 | 76 c |
   | PL-BERT `d_en` (text only) | ~2.17 | 0.91 | 0.79 | 70 c |
-  | PL-BERT + the line's style s | ~1.5 | | | |
+  | PL-BERT + the line's style s | 1.480 | | | |
   | prosody encoder `d` (text + style) | 0.909 | 0.98 | 0.91 | 26 c |
   | teacher vs itself | | 0.92 | 0.82 | 65 c |
 
   Text context alone is worth ~0.05 nats; **the per-sentence style s is worth ~0.6**. `d` is partly circular (the
   teacher's pitch is computed from it). s is a deterministic function of (text, preset): every render uses its
-  preset's fixed noise seed. So the main job is a sentence encoder that predicts s from text; the ridge's R2 ~0.36-0.41
+  preset's fixed noise seed. So the main job is a sentence encoder that predicts s from text; the ridge (linear, on the line's averaged PhonemeNet features) gets R2 ~0.36
   read averaged PhonemeNet features.
 - **Sentence encoder, not a phoneme-level TCN:** sentence structure is word-scale (20-40 words), where attention is
   cheap and exact (well under 1M MACs, the K210's CPU is enough). The melody model's hybrid already is a word-level
