@@ -89,9 +89,11 @@ class Melody:
             if self.lm.n_dcodes:
                 if self.dcode_force is not None:
                     dc = torch.tensor([self.dcode_force], device=x.device)
+                    self.dcode_logits = None
                 else:
                     g = torch.Generator(device=x.device).manual_seed(int(np.asarray(tokens).sum() * 7919 + len(tokens)))
                     dc = self.lm.pick_dcode(x, [len(segs)], self.dcode_temp, g, self.fine_temp)
+                    self.dcode_logits = self.lm.last_dcode_logits.clone()     # from text alone, before any coded pass
                 self.last_dcode = int(dc[0])
             seg_codes = self.lm.decode(x, self.temperature, None, [len(segs)], dcode=dc)[0].cpu().numpy()
         tc = np.zeros(len(tokens), np.int64)
