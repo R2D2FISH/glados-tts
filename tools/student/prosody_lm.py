@@ -392,6 +392,13 @@ def main():
                     "and would otherwise define the coordinates the corpus lines are scored in)")
     ap.add_argument('--distill-until', type=int, default=0, help='use the distillation lines for epochs 1..N only, then '
                     'the corpus alone (the prose as training wheels; 0 = every epoch)')
+    ap.add_argument('--adaptive-mix', action='store_true', help='per-domain (corpus / prose) and per-term (melody / style) '
+                    'loss weights steered by held-out regression: every --mix-every steps each domain is scored on its own '
+                    'steering set (1000 lines held out of training, not the reported val), and w ~ exp(eta * (L - best L) / '
+                    'best L), mean 1 per term: a domain that starts slipping gets weight until it recovers (group-DRO / '
+                    'DoReMi-like; the user\'s "modulate the split to equalize the losses", 2026-10-24)')
+    ap.add_argument('--mix-every', type=int, default=1000)
+    ap.add_argument('--mix-eta', type=float, default=4.0)
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
     out = Path(args.out).expanduser(); out.mkdir(parents=True, exist_ok=True)
@@ -413,11 +420,21 @@ def main():
         if args.prose_val:
             extra = sorted(extra, key=lambda it: it.utt)       # utt ids are hashes: a fixed, unbiased split
             pval, extra = extra[:args.prose_val], extra[args.prose_val:]
+        psteer = []
+        if args.adaptive_mix:
+            psteer, extra = extra[:1000], extra[1000:]
         print(f'+ {len(extra)} distillation lines' + (f', {len(pval)} held out as prose val' if pval else ''), flush=True)
         train = train + extra
     else:
-        pval = []
-    corpus_u = {it.utt for it in train if feat_dir[it.utt].parent.name == 'render'}
+        pval, psteer = [], []
+    csteer = []
+    if args.adaptive_mix:
+        assert args.distill, '--adaptive-mix balances corpus and distillation lines'
+        cor = sorted([it for it in train if feat_dir[it.utt].parent.name == 'render'], key=lambda it: it.utt)
+        csteer = cor[:1000]
+        cs_u = {it.utt for it in csteer}
+        train = [it for it in train if it.utt not in cs_u]
+    corpus_u = {it.utt for it in train + csteer if feat_dir[it.utt].parent.name == 'render'}
     t0 = time.time()
     cs = None
     if args.pred_style:
@@ -432,7 +449,7 @@ def main():
             cs[it.utt] = np.r_[z['style_ref'], z['style_s']].astype(np.float32)
         mu = np.mean(list(cs.values()), 0)
         cs = {u: (v - mu) * 5 for u, v in cs.items()}           # deviations from the mean, ~unit scale
-    F_ = segment_features(train + val + pval, phon, sproj, dev, clip_style=cs,
+    F_ = segment_features(train + val + pval + psteer + csteer, phon, sproj, dev, clip_style=cs,
                           ext=(args.ext_feats, args.ext_key) if args.ext_feats else None)
     print(f'{len(train)} train / {len(val)} val; segment features in {time.time() - t0:.0f} s', flush=True)
     model = ProsodyLM(F_[train[0].utt][0].shape[1], n_codes, args.d, args.layers, args.hidden, ar=not args.no_ar, prefill=not args.no_prefill,
@@ -440,7 +457,7 @@ def main():
     dtarget, dinfo = None, None
     if args.delivery_dim:
         from sklearn.decomposition import PCA
-        clip = {it.utt: np.load(feat_dir[it.utt] / f'{it.utt}.npz')['style_s'].astype(np.float32) for it in train + val + pval}
+        clip = {it.utt: np.load(feat_dir[it.utt] / f'{it.utt}.npz')['style_s'].astype(np.float32) for it in train + val + pval + psteer + csteer}
         pre = {u: int(u.rsplit('_p', 1)[1]) for u in clip}
         fit = [it for it in train if it.utt in corpus_u] if args.style_fit == 'corpus' else train
         mean_s = {p: np.mean([clip[it.utt] for it in fit if pre[it.utt] == p], 0) for p in set(pre.values())}
@@ -465,10 +482,39 @@ def main():
     log = open(out / 'log.jsonl', 'a')
     (out / 'config.json').write_text(json.dumps({**vars(args), 'n_codes': n_codes, 'n_peak': n_peak, 'in_dim': F_[train[0].utt][0].shape[1]}, indent=1))
     best = 1e9
+    W = {'m': {'c': 1.0, 'p': 1.0}, 's': {'c': 1.0, 'p': 1.0}}          # --adaptive-mix weights (term, domain)
+    W_best = {(t, d): float('inf') for t in 'ms' for d in 'cp'}
+    steer = {'c': [it.utt for it in csteer], 'p': [it.utt for it in psteer]}
+    gstep = 0
+
+    def steer_losses(uu):
+        """-> (melody CE incl. the peak head, style MSE in target units) on a steering set"""
+        lm, ls, n, nb = 0.0, 0.0, 0, 0
+        with torch.no_grad():
+            for i in range(0, len(uu), args.batch):
+                us = uu[i:i + args.batch]
+                x, y, lens, *yp = make_batch(us, F_, codes, dev, peaks)
+                lo, dv, pk = model(x, shifted(y, n_codes), lens, return_peak=True)
+                m = y >= 0
+                c = F.cross_entropy(lo[m], y[m], reduction='sum').item()
+                if pk is not None:
+                    mp = yp[0] >= 0
+                    c += F.cross_entropy(pk[mp], yp[0][mp], reduction='sum').item()
+                lm += c; n += m.sum().item()
+                if dv is not None:
+                    ls += F.mse_loss(dv, torch.from_numpy(np.stack([dtarget[u] for u in us])).to(dev)).item(); nb += 1
+        return lm / max(n, 1), ls / max(nb, 1)
+
     for epoch in range(1, args.epochs + 1):
         model.train(); te, tl, tn = time.time(), 0.0, 0
         order = sorted(ep_u(epoch), key=lambda u: len(F_[u][1]))
-        bl = [order[i:i + args.batch] for i in range(0, len(order), args.batch)]
+        if args.adaptive_mix:              # single-domain batches, so the per-domain weights apply cleanly
+            bl = []
+            for dom in (True, False):
+                o = [u for u in order if (u in corpus_u) == dom]
+                bl += [o[i:i + args.batch] for i in range(0, len(o), args.batch)]
+        else:
+            bl = [order[i:i + args.batch] for i in range(0, len(order), args.batch)]
         rng.shuffle(bl)
         for us in bl:
             x, y, lens, *yp = make_batch(us, F_, codes, dev, peaks)
@@ -488,12 +534,30 @@ def main():
                 loss = F.cross_entropy(lo.reshape(-1, n_codes), y.reshape(-1), ignore_index=-100)
             if pk is not None:
                 loss = loss + F.cross_entropy(pk.reshape(-1, n_peak), yp[0].reshape(-1), ignore_index=-100)
+            dom = 'c' if us[0] in corpus_u else 'p'
+            if args.adaptive_mix:
+                loss = W['m'][dom] * loss
             if dv is not None:
                 dt = torch.from_numpy(np.stack([dtarget[u] for u in us])).to(dev)
-                loss = loss + args.delivery_w * F.mse_loss(dv, dt)
+                loss = loss + (W['s'][dom] if args.adaptive_mix else 1.0) * args.delivery_w * F.mse_loss(dv, dt)
             opt.zero_grad(set_to_none=True); loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0); opt.step(); sched.step()
             tl += loss.item(); tn += 1
+            gstep += 1
+            if args.adaptive_mix and gstep % args.mix_every == 0:
+                model.eval()
+                L = {d: steer_losses(steer[d]) for d in 'cp'}
+                model.train()
+                for ti, t in enumerate('ms'):
+                    if t == 's' and dtarget is None:
+                        continue
+                    for d in 'cp':
+                        W_best[t, d] = min(W_best[t, d], L[d][ti])
+                    raw = {d: float(np.exp(args.mix_eta * (L[d][ti] - W_best[t, d]) / max(W_best[t, d], 1e-6))) for d in 'cp'}
+                    mu = sum(raw.values()) / 2
+                    W[t] = {d: float(np.clip(raw[d] / mu, 0.2, 5.0)) for d in 'cp'}
+                log.write(json.dumps({'step': gstep, 'epoch': epoch, 'steer': {d: [round(v, 4) for v in L[d]] for d in 'cp'},
+                                      'mix': {t: {d: round(v, 3) for d, v in W[t].items()} for t in W}}) + '\n'); log.flush()
         model.eval()
 
         def evaluate(uu):
