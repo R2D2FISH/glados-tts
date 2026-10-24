@@ -147,11 +147,12 @@ class RelAttnBlock(AttnBlock):
 
 class ProsodyLM(nn.Module):
     def __init__(self, in_dim, n_codes, d=128, layers=2, hidden=256, code_dim=32, ar=True, dropout=0.1, prefill=True,
-                 arch='rwkv', delivery_dim=0, n_peak=0):
+                 arch='rwkv', delivery_dim=0, n_peak=0, deliv_dropout=0.0):
         super().__init__()
         # the sentence's delivery read from the state after prefill (the user's idea): supervised with the teacher's
         # per-line style, then handed to F0Net's FiLM with the word codes
         self.deliv = nn.Linear(d, delivery_dim) if delivery_dim else None
+        self.deliv_drop = nn.Dropout(deliv_dropout)     # the style target is unique per line: easy to memorize
         self.arch = arch
         if arch in ('hybrid', 'hybrid_bi', 'attn_rel'):    # non-autoregressive, whole sentence at once
             ar, prefill = False, False
@@ -208,7 +209,7 @@ class ProsodyLM(nn.Module):
                 pooled = torch.stack([x[i, n - 1] for i, n in enumerate(L_)])
             else:                 # no prefill (hybrid): the mean over the sentence's segments
                 pooled = torch.stack([x[i, :n].mean(0) for i, n in enumerate(L_)])
-            deliv = self.deliv(self.ln_out(pooled))
+            deliv = self.deliv(self.deliv_drop(self.ln_out(pooled)))
         if self.prefill:
             x = torch.stack([x[i, n:n + T] for i, n in enumerate(lens)])
         h = self.ln_out(x)
@@ -398,6 +399,10 @@ def main():
                     'best L), mean 1 per term: a domain that starts slipping gets weight until it recovers (group-DRO / '
                     'DoReMi-like; the user\'s "modulate the split to equalize the losses", 2026-10-24)')
     ap.add_argument('--mix-every', type=int, default=1000)
+    ap.add_argument('--mix-global', action='store_true', help='--adaptive-mix second lever: when both domains regress on '
+                    'a term together (shared overfitting, which redistributing between domains cannot fix), scale the whole '
+                    'term by exp(-eta * mean regression), floor 0.1; it recovers as the regression does')
+    ap.add_argument('--deliv-dropout', type=float, default=0.0, help='dropout before the delivery (style) head')
     ap.add_argument('--mix-eta', type=float, default=4.0)
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
@@ -453,7 +458,7 @@ def main():
                           ext=(args.ext_feats, args.ext_key) if args.ext_feats else None)
     print(f'{len(train)} train / {len(val)} val; segment features in {time.time() - t0:.0f} s', flush=True)
     model = ProsodyLM(F_[train[0].utt][0].shape[1], n_codes, args.d, args.layers, args.hidden, ar=not args.no_ar, prefill=not args.no_prefill,
-                      arch=args.arch, delivery_dim=args.delivery_dim, n_peak=n_peak).to(dev)
+                      arch=args.arch, delivery_dim=args.delivery_dim, n_peak=n_peak, deliv_dropout=args.deliv_dropout).to(dev)
     dtarget, dinfo = None, None
     if args.delivery_dim:
         from sklearn.decomposition import PCA
@@ -476,13 +481,20 @@ def main():
     tr_u = [it.utt for it in train]; va_u = [it.utt for it in val]; pv_u = [it.utt for it in pval]
     tr_c = [u for u in tr_u if u in corpus_u]
     ep_u = lambda e: tr_c if args.distill_until and e > args.distill_until else tr_u
-    steps = sum((len(ep_u(e)) + args.batch - 1) // args.batch for e in range(1, args.epochs + 1))
+    nb = lambda n: (n + args.batch - 1) // args.batch
+    if args.adaptive_mix:      # single-domain batches: one partial batch per domain
+        steps = sum(nb(len([u for u in ep_u(e) if u in corpus_u])) + nb(len([u for u in ep_u(e) if u not in corpus_u]))
+                    for e in range(1, args.epochs + 1))
+    else:
+        steps = sum(nb(len(ep_u(e))) for e in range(1, args.epochs + 1))
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=steps, pct_start=0.05)
     rng = np.random.default_rng(0)
     log = open(out / 'log.jsonl', 'a')
     (out / 'config.json').write_text(json.dumps({**vars(args), 'n_codes': n_codes, 'n_peak': n_peak, 'in_dim': F_[train[0].utt][0].shape[1]}, indent=1))
     best = 1e9
     W = {'m': {'c': 1.0, 'p': 1.0}, 's': {'c': 1.0, 'p': 1.0}}          # --adaptive-mix weights (term, domain)
+    G = {'m': 1.0, 's': 1.0}                                               # --mix-global: whole-term scale
+    best_style = -1e9
     W_best = {(t, d): float('inf') for t in 'ms' for d in 'cp'}
     steer = {'c': [it.utt for it in csteer], 'p': [it.utt for it in psteer]}
     gstep = 0
@@ -536,10 +548,10 @@ def main():
                 loss = loss + F.cross_entropy(pk.reshape(-1, n_peak), yp[0].reshape(-1), ignore_index=-100)
             dom = 'c' if us[0] in corpus_u else 'p'
             if args.adaptive_mix:
-                loss = W['m'][dom] * loss
+                loss = W['m'][dom] * G['m'] * loss
             if dv is not None:
                 dt = torch.from_numpy(np.stack([dtarget[u] for u in us])).to(dev)
-                loss = loss + (W['s'][dom] if args.adaptive_mix else 1.0) * args.delivery_w * F.mse_loss(dv, dt)
+                loss = loss + (W['s'][dom] * G['s'] if args.adaptive_mix else 1.0) * args.delivery_w * F.mse_loss(dv, dt)
             opt.zero_grad(set_to_none=True); loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0); opt.step(); sched.step()
             tl += loss.item(); tn += 1
@@ -556,8 +568,12 @@ def main():
                     raw = {d: float(np.exp(args.mix_eta * (L[d][ti] - W_best[t, d]) / max(W_best[t, d], 1e-6))) for d in 'cp'}
                     mu = sum(raw.values()) / 2
                     W[t] = {d: float(np.clip(raw[d] / mu, 0.2, 5.0)) for d in 'cp'}
+                    if args.mix_global:
+                        reg = np.mean([(L[d][ti] - W_best[t, d]) / max(W_best[t, d], 1e-6) for d in 'cp'])
+                        G[t] = float(np.clip(np.exp(-args.mix_eta * reg), 0.1, 1.0))
                 log.write(json.dumps({'step': gstep, 'epoch': epoch, 'steer': {d: [round(v, 4) for v in L[d]] for d in 'cp'},
-                                      'mix': {t: {d: round(v, 3) for d, v in W[t].items()} for t in W}}) + '\n'); log.flush()
+                                      'mix': {t: {d: round(v, 3) for d, v in W[t].items()} for t in W},
+                                      **({'global': {t: round(v, 3) for t, v in G.items()}} if args.mix_global else {})}) + '\n'); log.flush()
         model.eval()
 
         def evaluate(uu):
@@ -600,6 +616,8 @@ def main():
         state = {'model': model.state_dict(), 'config': json.loads((out / 'config.json').read_text()), 'epoch': epoch, 'val': rec,
                  'delivery': dinfo, 'crf': crf.state_dict() if crf is not None else None}
         torch.save(state, out / 'latest.pt')
+        if rec.get('delivery_r2', -1e9) > best_style:      # the style head peaks earlier than the codes: its own best
+            best_style = rec['delivery_r2']; torch.save(state, out / 'best_style.pt')
         if rec['val_ce'] < best:
             best = rec['val_ce']; torch.save(state, out / 'best.pt')
 
