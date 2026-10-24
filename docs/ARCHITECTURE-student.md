@@ -322,8 +322,7 @@ student:  phonemes + preset -> TCN (dilated convs) -> latent ~ d[:512]          
 
   Text context alone is worth ~0.05 nats; **the per-sentence style s is worth ~0.6**. `d` is partly circular (the
   teacher's pitch is computed from it). s is a deterministic function of (text, preset): every render uses its
-  preset's fixed noise seed. So the main job is a sentence encoder that predicts s from text; the ridge (linear, on the line's averaged PhonemeNet features) gets R2 ~0.36
-  read averaged PhonemeNet features.
+  preset's fixed noise seed. So the main job is a sentence encoder that predicts s from text; the ridge (linear, on the line's averaged PhonemeNet features) gets R2 ~0.36.
 - **Sentence encoder, not a phoneme-level TCN:** sentence structure is word-scale (20-40 words), where attention is
   cheap and exact (well under 1M MACs, the K210's CPU is enough). The melody model's hybrid already is a word-level
   encoder; it becomes the shared one (an s head, per-word context broadcast to durations and F0Net). Its attention
