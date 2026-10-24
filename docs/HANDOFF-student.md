@@ -467,3 +467,18 @@ not moved yet. Re-check at 20k/30k.
   log-magnitude STFT loss, to penalise noise between harmonics.
 - 90k extra distill lines rendered (render_distill now 150,239). codes_level50_distill_all: 3.10M voiced words, 49 bins,
   0 clipped. run_melody_distill_all.sh trains hybrid + hybrid big on 178,159 lines.
+
+### Harmonic-plus-noise head (`--hn`, session 5)
+- Diagnosis: both StyleTTS2 decoders (Modules/istftnet.py, hifigan.py) get an F0-driven harmonic source (SineGen);
+  the student's SpectralHead invents (cos, sin) phase per frame at hop 256, and frame-to-frame phase error is noise
+  between harmonics: the uniform ~0.8 dB aperiodicity excess.
+- model.harmonic_source: band-limited sum of all harmonics (closed form, 3 sines/sample) from the decoder's F0 input.
+  model.hn_glue: Y = M (sqrt(h) r S/|S| + sqrt(1-h) u), h = (1 - sigmoid(gate)) * |S|/(|S|+1); S = STFT of the source,
+  r = head's phase correction, u = random phasors. SpectralHead(hn_sr=sr) has 4 x bins outputs; load_plain() starts it
+  from a plain head (phase correction identity, gate sigmoid(-2)).
+- Checks (CPU): teacher magnitudes + source phase give ap_2.5-5k -9.8..-11.8 dB vs the teacher audio's ~-7.4 (random
+  phase -3.5), so the source sits on the teacher's harmonics. FT20k decoder + hn head before training: ap -7.90 vs
+  -6.36 plain, mel 1.89 vs 1.54 (head untrained).
+- run_hn.sh (30k, lr 1e-4, from merged_g20k_d30k, no FiLM) starts after the FiLM run via after_film_hn.sh, with
+  voice_quality at 5k/10k into voice_quality_hn{5,10}k.
+- Device: excitation = 3 sines/sample + one FFT per frame + random phasors, on the CPU (Pi) / CPU + FFT unit (K210).

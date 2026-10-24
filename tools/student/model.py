@@ -309,15 +309,28 @@ class DecoderNet(nn.Module):
 
 
 class SpectralHead(nn.Module):
-    """Float 1x1 projection to log-magnitude + raw (cos, sin) pairs. CPU, never int8."""
+    """Float 1x1 projection to log-magnitude + raw (cos, sin) pairs. CPU, never int8.
+    hn_sr > 0: harmonic-plus-noise head (hn_glue): the (cos, sin) pair is a phase correction on top of an
+    F0-driven harmonic source, plus a per-bin aperiodicity gate logit."""
 
-    def __init__(self, ch=256, bins=N_BINS):
+    def __init__(self, ch=256, bins=N_BINS, hn_sr=0):
         super().__init__()
-        self.bins = bins
-        self.proj = nn.Conv1d(ch, bins * 3, 1)
+        self.bins, self.hn_sr = bins, hn_sr
+        self.proj = nn.Conv1d(ch, bins * (4 if hn_sr else 3), 1)
 
     def forward(self, feats):
         return self.proj(feats)
+
+    @torch.no_grad()
+    def load_plain(self, sd, gate_bias=-2.0):
+        """Start an hn head from a plain head's state: log-magnitude rows copied, phase correction = identity
+        (cos 1, sin 0), gate at sigmoid(gate_bias) aperiodicity."""
+        b = self.bins
+        w, bias = self.proj.weight, self.proj.bias
+        w.zero_(); bias.zero_()
+        w[:b] = sd['proj.weight'][:b]; bias[:b] = sd['proj.bias'][:b]
+        bias[b:2 * b] = 1.0
+        bias[3 * b:] = gate_bias
 
 
 # ---------------------------------------------------------------------------
@@ -376,6 +389,51 @@ def istft_glue(head, hop, bins=N_BINS, length=None):
     if bins != N_BINS:     # fewer bins on the K210 if the float head is too slow: zero-fill the top
         spec = F.pad(spec, (0, 0, 0, N_BINS - bins))
     return torch.istft(spec, N_FFT, hop_length=hop, window=torch.hann_window(N_FFT, device=head.device), length=length)
+
+
+@torch.no_grad()
+def harmonic_source(f0e, hop, sr, length, f0_floor=50.0):
+    """Decoder F0 input [N, 3, T] (log-F0, voicing logit, energy) -> band-limited harmonic excitation [N, length]:
+    every harmonic of F0 below 0.95 Nyquist at unit amplitude, times voicing; StyleTTS2's decoders get the same
+    kind of source (SineGen). Closed form sum_{k=1..K} sin(k phi) = sin(K phi/2) sin((K+1) phi/2) / sin(phi/2),
+    3 sines per sample. Sample n sits at frame position n / hop (istft's centred frames)."""
+    T = f0e.shape[-1]
+    n = (T - 1) * hop + 1
+    f0 = F.interpolate(torch.exp(f0e[:, :1].double()).clamp(min=f0_floor), size=n, mode='linear', align_corners=True)[:, 0]
+    v = F.interpolate(torch.sigmoid(f0e[:, 1:2].double()), size=n, mode='linear', align_corners=True)[:, 0]
+    phi = torch.remainder(2 * math.pi * torch.cumsum(f0 / sr, -1), 2 * math.pi)
+    K = torch.floor(0.95 * sr / 2 / f0).clamp(min=1)
+    den = torch.sin(phi / 2)
+    ok = den.abs() > 1e-6
+    e = torch.where(ok, torch.sin(K * phi / 2) * torch.sin((K + 1) * phi / 2) / torch.where(ok, den, 1.0), 0.0)
+    e = (e * v).float()
+    length = n - 1 if length is None else length
+    return F.pad(e, (0, max(0, length - n)))[:, :length]
+
+
+def hn_glue(head, f0e, hop, sr, bins=N_BINS, length=None, generator=None):
+    """Harmonic-plus-noise iSTFT. Per bin: magnitude M, phase correction r (unit), aperiodicity a = sigmoid(gate);
+    source S = STFT of harmonic_source on the same frames, presence c = |S| / (|S| + 1) (about 0 in unvoiced frames
+    and far from every harmonic). Harmonic share h = (1 - a) c;
+        Y = M (sqrt(h) r S/|S| + sqrt(1 - h) u),  u = random unit phasors (fresh noise phase per bin and frame).
+    Unvoiced frames come out as pure noise at magnitude M; voiced harmonics keep the source's frame-to-frame phase
+    coherence instead of the head inventing it."""
+    logmag, cos, sin, gate = head.split(bins, dim=1)
+    T = head.shape[-1]
+    win = torch.hann_window(N_FFT, device=head.device)
+    e = harmonic_source(f0e, hop, sr, (T - 1) * hop)
+    S = torch.stft(e, N_FFT, hop_length=hop, window=win, return_complex=True)[:, :bins, :T]
+    mag = S.abs()
+    c = mag / (mag + 1.0)
+    h = ((1 - torch.sigmoid(gate)) * c).clamp(1e-4, 1 - 1e-4)
+    norm = torch.sqrt(cos ** 2 + sin ** 2).clamp(min=1e-6)
+    r = torch.complex(cos / norm, sin / norm)
+    ph = torch.rand(head.shape[0], bins, T, device=head.device, generator=generator) * (2 * math.pi)
+    u = torch.complex(torch.cos(ph), torch.sin(ph))
+    spec = torch.exp(logmag.clamp(max=8)) * (torch.sqrt(h) * r * S / mag.clamp(min=1e-6) + torch.sqrt(1 - h) * u)
+    if bins != N_BINS:
+        spec = F.pad(spec, (0, 0, 0, N_BINS - bins))
+    return torch.istft(spec, N_FFT, hop_length=hop, window=win, length=length)
 
 
 class Student(nn.Module):

@@ -23,7 +23,7 @@ from scipy.io import wavfile
 
 from tools.student.data import Stats, load_split, use_preset_centroids
 from tools.student.disc import Discriminators, MelLoss, d_loss, fm_loss, g_loss
-from tools.student.model import POS_CH, DecoderNet, PhonemeNet, SpectralHead, StyleProj, istft_glue, position_channels, smooth_f0, style_channels
+from tools.student.model import POS_CH, DecoderNet, PhonemeNet, SpectralHead, StyleProj, hn_glue, istft_glue, position_channels, smooth_f0, style_channels
 from tools.student.k210_f0net import load as load_stage1
 
 
@@ -164,6 +164,9 @@ class StudentEnergy:
 def synth(dec, head, aligned, f0e, hop, length=None, style=None, bf16=False):
     with torch.autocast('cuda', dtype=torch.bfloat16, enabled=bf16):     # generator convs only; iSTFT stays fp32
         h = head(dec(aligned, f0e, style))
+    if head.hn_sr:                                                       # eval: the same noise phase every call
+        g = None if head.training else torch.Generator(h.device).manual_seed(0)
+        return hn_glue(h.float(), f0e, hop, head.hn_sr, length=length, generator=g)
     return istft_glue(h.float(), hop, length=length)
 
 
@@ -193,6 +196,9 @@ def main():
     ap.add_argument('--student-p', type=float, default=0.8, help='fraction of training clips with --student-energy')
     ap.add_argument('--dec-film', type=int, default=0, help='decoder FiLM from the preset style (hidden width; 0 = off). '
                     'With --finetune from a decoder without it, the generator optimiser starts fresh')
+    ap.add_argument('--hn', action='store_true', help='harmonic-plus-noise head (model.hn_glue): phase from an F0-driven '
+                    'harmonic source + per-bin aperiodicity gate. With --finetune from a plain head: magnitude rows '
+                    'copied, phase correction identity, generator optimiser fresh')
     ap.add_argument('--bf16', action='store_true', help='generator forward under bf16 autocast (the discriminators already are)')
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
@@ -216,7 +222,7 @@ def main():
 
     enc = Encoder(phon, sproj, dev)
     dec = DecoderNet(ch=args.ch, blocks=args.blocks, film=args.dec_film).to(dev)
-    head = SpectralHead(ch=args.ch).to(dev)
+    head = SpectralHead(ch=args.ch, hn_sr=args.sr if args.hn else 0).to(dev)
     disc = Discriminators().to(dev)
     mel = MelLoss(args.sr).to(dev)
     opt_g = torch.optim.AdamW(list(dec.parameters()) + list(head.parameters()), args.lr, betas=(0.8, 0.99))
@@ -231,8 +237,10 @@ def main():
         ck = torch.load(Path(args.finetune).expanduser(), map_location=dev, weights_only=False)
         missing, _ = dec.load_state_dict(ck['dec'], strict=False)
         assert all(k.startswith('film.') for k in missing), missing
-        head.load_state_dict(ck['head']); disc.load_state_dict(ck['disc']); opt_d.load_state_dict(ck['opt_d'])
-        if not missing:
+        plain_to_hn = args.hn and ck['head']['proj.weight'].shape[0] != head.proj.weight.shape[0]
+        head.load_plain(ck['head']) if plain_to_hn else head.load_state_dict(ck['head'])
+        disc.load_state_dict(ck['disc']); opt_d.load_state_dict(ck['opt_d'])
+        if not missing and not plain_to_hn:
             opt_g.load_state_dict(ck['opt_g'])
         print(f"fine-tuning from {args.finetune} (step {ck['step']})", flush=True)
     elif args.expand:
