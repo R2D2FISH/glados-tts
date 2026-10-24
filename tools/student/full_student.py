@@ -107,7 +107,7 @@ class Melody:
 
 @torch.no_grad()
 def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device, prep=True, cents=45.0, taps=None, pitch='hann',
-                 stretch=1.0, melody=None):
+                 stretch=1.0, melody=None, vthr=0.0):
     """tokens (int ids), style (preset centre) -> waveform float [-1, 1], and the predicted durations"""
     tok = torch.as_tensor(tokens, dtype=torch.long, device=device)[None]
     st = torch.as_tensor(style, device=device)[None]
@@ -123,7 +123,7 @@ def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device, 
     if melody is not None:
         f0_in = torch.cat([f0_in, melody(tokens, frames.cpu().numpy(), feats[0], s_frame[0])], 1)
     raw, h = f0net(f0_in, films.get('f0'), hidden=True)
-    f0e = decoder_f0e(raw, cents) if prep else smooth_f0(raw)
+    f0e = decoder_f0e(raw, cents, vthr) if prep else smooth_f0(raw)
     if taps is not None or pitch in ('adaptive', 'fkf'):      # replace the Hann on log-F0 (notes.py)
         r = raw[0].float().cpu().numpy()
         lf = torch.from_numpy(interp_np(r[0], r[1]) + cents * np.log(2) / 1200).float().to(device)[None]
@@ -153,6 +153,7 @@ def main():
     ap.add_argument('--lm', help='prosody_lm checkpoint: word melody for a level-conditioned F0Net given as --stage1')
     ap.add_argument('--temperature', type=float, default=0.0, help='--lm decoding temperature (0 = greedy)')
     ap.add_argument('--stretch', type=float, default=1.0, help='word-level stretch around the sentence mean (word_stretch)')
+    ap.add_argument('--vthr', type=float, default=0.0, help='voicing logit threshold (decoder_f0e)')
     ap.add_argument('--raw', action='store_true', help='F0Net straight into smooth_f0 (before decoder_f0e)')
     ap.add_argument('--cents', type=float, default=45.0, help='pitch offset (decoder_f0e): the 384x16 decoder renders ~30-45 cents flat')
     args = ap.parse_args()
@@ -188,7 +189,7 @@ def main():
         z = np.load(Path(args.render) / 'feat' / f'{u}.npz')
         y, dur = full_student(phon, f0net, sproj, dec, head, z['tokens'].astype(np.int64), sdata.CENTROIDS[r['style']],
                               cfg['sr'], cfg['hop'], device, not args.raw, args.cents, taps, args.pitch,
-                              args.stretch, melody)
+                              args.stretch, melody, args.vthr)
         wavfile.write(out / f'{u}.wav', cfg['sr'], (y * 32767).astype(np.int16))
         index.append(f"{u}\t{r['preset']}\t{r['text']}")
         print(f'{u}: {len(y) / cfg["sr"]:.2f} s ({int(dur.sum())} teacher duration frames)', flush=True)

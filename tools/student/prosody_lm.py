@@ -201,7 +201,11 @@ def segment_features(items, phon, sproj, device, batch=64, clip_style=None, ext=
             e = np.r_[0, np.cumsum(it.frames)]
             extra = clip_style[it.utt] if clip_style is not None else np.zeros(0, np.float32)
             if ext is not None:
-                tf = np.load(Path(ext[0]).expanduser() / f'{it.utt}.npz')[ext[1]].astype(np.float32)
+                z = np.load(Path(ext[0]).expanduser() / f'{it.utt}.npz')
+                if ext[1] == 'bert_s':     # PL-BERT context + the line's prosodic style (dur's last 128 channels are s itself)
+                    tf = np.concatenate([z['bert'], z['dur'][:, 512:]], 1).astype(np.float32)
+                else:
+                    tf = z[ext[1]].astype(np.float32)
                 rows = [np.r_[tf[k], s_frame[i], np.log(max(e[b] - e[a], 1)) / 3, float(word), extra]
                         for k, (a, b, word) in enumerate(segs)]
             else:
@@ -322,7 +326,7 @@ def main():
                     'the training set (needs codes made with prosody_codes --distill); validation is unchanged')
     ap.add_argument('--ext-feats', help="diagnostic: teacher_latents.py dir; the teacher's per-segment latents replace "
                     "PhonemeNet's features (an upper bound for distilling them; not available at runtime)")
-    ap.add_argument('--ext-key', default='bert', choices=['bert', 'dur'])
+    ap.add_argument('--ext-key', default='bert', choices=['bert', 'dur', 'bert_s'])
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
     out = Path(args.out).expanduser(); out.mkdir(parents=True, exist_ok=True)
