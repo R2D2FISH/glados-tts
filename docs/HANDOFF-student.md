@@ -457,3 +457,13 @@ not moved yet. Re-check at 20k/30k.
 - User note: the tweak also doubles **TF32** and speeds up **FP16** a lot. train_decoder already sets
   `allow_tf32` for matmul and cuDNN, so the current "fp32" runs may get faster after the reboot with no code change.
   After the reboot, bench TF32 / fp16 / bf16 (matmul_bench.py) and try fp16 autocast + GradScaler for the decoder.
+
+### Decoder FiLM at 20k + 150k melody retrain started
+- voice_quality FiLM 20k, ap 2.5-5 kHz dB (teacher / dec_tf): sarcasm -5.80/-4.87, announcer -6.70/-5.71,
+  deadpan -5.94/-5.34, taunt -5.94/-5.26, rant -4.73/-4.48. Announcer barely moved (-5.78 at FT20k). The excess is a
+  roughly uniform ~0.6-1.0 dB on every preset, so per-preset FiLM can't remove it; it is a decoder-wide bias (losses /
+  phase), most audible on P1 because the teacher's P1 is the purest. Listening page (teacher / FT20k / FiLM20k /
+  student): https://claude.ai/artifact/EV4opUZiAWVf8jNrEV1B1P. Candidate fix: a fine-resolution (harmonic-resolving)
+  log-magnitude STFT loss, to penalise noise between harmonics.
+- 90k extra distill lines rendered (render_distill now 150,239). codes_level50_distill_all: 3.10M voiced words, 49 bins,
+  0 clipped. run_melody_distill_all.sh trains hybrid + hybrid big on 178,159 lines.
