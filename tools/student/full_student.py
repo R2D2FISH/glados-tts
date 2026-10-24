@@ -51,19 +51,23 @@ class Melody:
     """prosody_lm picks a 50-cent level per word from the text (and the student's own durations); the result goes to a
     level-conditioned F0Net (train_swapd --codes) as its code channels, the way it trained on the teacher's levels."""
 
-    def __init__(self, lm_ckpt, codebook, device, temperature=0.0):
+    def __init__(self, lm_ckpt, codebook, device, temperature=0.0, dcode_temp=0.0, dcode=None):
         from tools.student.prosody_lm import ProsodyLM
         ck = torch.load(Path(lm_ckpt).expanduser(), map_location=device, weights_only=False)
         c = ck['config']
         self.lm = ProsodyLM(c['in_dim'], c['n_codes'], c['d'], c['layers'], c['hidden'], ar=not c['no_ar'],
                             prefill=not c.get('no_prefill', False), arch=c.get('arch', 'rwkv'),
-                            delivery_dim=c.get('delivery_dim', 0), n_peak=c.get('n_peak', 0)).to(device).eval()
+                            delivery_dim=c.get('delivery_dim', 0), n_peak=c.get('n_peak', 0),
+                            n_dcodes=c.get('n_dcodes', 0)).to(device).eval()
         self.lm.load_state_dict(ck['model'])
         self.crf = None
         if ck.get('crf'):
             from tools.student.prosody_lm import WordCRF
             self.crf = WordCRF(c['n_codes']).to(device); self.crf.load_state_dict(ck['crf'])
         self.cb, self.device, self.temperature = codebook, device, temperature
+        # delivery codes: commit to one reading per line, the top mode (dcode_temp 0) or one sampled with a seed from
+        # the text (deterministic); `dcode` forces a mode (listening tests)
+        self.dcode_temp, self.dcode_force, self.last_dcode = dcode_temp, dcode, None
 
     def __call__(self, tokens, frames, feats, s_frame):
         from tools.student.prosody_codes import FIRST
@@ -73,6 +77,7 @@ class Melody:
         rows = [torch.cat([feats[:, a:b].mean(1), s_frame, torch.tensor([np.log(max(e[b] - e[a], 1)) / 3, float(w)], device=feats.device)])
                 for a, b, w in segs]
         x = torch.stack(rows)[None].float()
+        dc = None
         if self.crf is not None:       # joint Viterbi over the words
             y = torch.tensor([[0 if w else -100 for _, _, w in segs]], device=x.device)
             lo = self.lm(x, torch.full((1, len(segs)), self.lm.n_codes, dtype=torch.long, device=x.device), [len(segs)])
@@ -81,13 +86,21 @@ class Melody:
             seg_codes = np.zeros(len(segs), np.int64)
             seg_codes[idx[0].cpu().numpy()] = pv.cpu().numpy()
         else:
-            seg_codes = self.lm.decode(x, self.temperature, None, [len(segs)])[0].cpu().numpy()
+            if self.lm.n_dcodes:
+                if self.dcode_force is not None:
+                    dc = torch.tensor([self.dcode_force], device=x.device)
+                else:
+                    g = torch.Generator(device=x.device).manual_seed(int(np.asarray(tokens).sum() * 7919 + len(tokens)))
+                    dc = self.lm.pick_dcode(x, [len(segs)], self.dcode_temp, g)
+                self.last_dcode = int(dc[0])
+            seg_codes = self.lm.decode(x, self.temperature, None, [len(segs)], dcode=dc)[0].cpu().numpy()
         tc = np.zeros(len(tokens), np.int64)
         for (a, b, w), c in zip(segs, seg_codes):
             tc[a:b] = c if w else 0
         tp = None
         if self.lm.peak is not None:   # settle_peak codebook: the word's upper-note bin, one-hot after the level channels
-            _, _, pk = self.lm(x, torch.full((1, len(segs)), self.lm.n_codes, dtype=torch.long, device=x.device), [len(segs)], return_peak=True)
+            _, _, pk = self.lm(x, torch.full((1, len(segs)), self.lm.n_codes, dtype=torch.long, device=x.device), [len(segs)], return_peak=True,
+                               dcode=dc if self.lm.n_dcodes else None)
             pk = pk[0].argmax(-1).cpu().numpy()
             tp = np.full(len(tokens), -1, np.int64)
             for (a, b, w), q in zip(segs, pk):

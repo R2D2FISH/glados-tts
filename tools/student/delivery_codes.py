@@ -1,0 +1,81 @@
+"""Discrete per-line delivery codes: the teacher's committed reading of a line, as one of K modes.
+
+The teacher's prosodic style s (a diffusion sample from a fixed per-preset noise seed, steered by PL-BERT) is worth
+~0.7 nats to the melody model (val CE 2.17 -> 1.48 given the exact s), but nothing predicts it from text beyond R2
+~0.43 (our encoders, a ridge on PL-BERT's own pooled features), and a regressed s is the mean of the readings: "a
+safe but weak bet" (the user, 2026-10-24). So, as for the word notes: commit, don't hedge. Each line's s deviation
+from its preset's mean is assigned to one of K k-means modes; the melody model is conditioned on the mode, the
+sentence encoder predicts a distribution over modes, and inference commits to one (prosody_lm --deliv-codes).
+
+Fit on the corpus lines (GLaDOS's own delivery modes; the prose sits elsewhere in style space), in the top-32 PCA
+space of the deviation; every line (prose included) gets its nearest mode. Reported: cluster sizes, the share of
+the corpus val lines' deviation the centroid explains (R2, the delivery_r2 definition), presets per mode.
+
+    python -m tools.student.delivery_codes --k 16 64 --out ~/hdd/machine-learning/tts/student/deliv_codes
+writes <out>_k<K>.pkl: {'k', 'code': {utt: int}, 'centroids' [K, 128] (deviation space), 'mean_s', 'pca'}
+"""
+import argparse
+import json
+import pickle
+import time
+from pathlib import Path
+
+import numpy as np
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--k', type=int, nargs='+', default=[16, 64])
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--work', default='corpus_work')
+    ap.add_argument('--distill-manifest', default='distill_books_all')
+    ap.add_argument('--pcs', type=int, default=32)
+    args = ap.parse_args()
+    from sklearn.cluster import KMeans
+    from sklearn.decomposition import PCA
+    w = Path(args.work)
+    utts = lambda m: [json.loads(l)['utt'] for l in open(w / 'manifests' / f'{m}.jsonl', encoding='utf-8')]
+    sets = {'train': ('render', utts('presets_train')), 'val': ('render', utts('presets_eval')),
+            'prose': ('render_distill', utts(args.distill_manifest))}
+    t0 = time.time()
+    s, dom = {}, {}
+    for name, (render, us) in sets.items():
+        for u in us:
+            f = w / render / 'feat' / f'{u}.npz'
+            if f.exists():
+                s[u] = np.load(f)['style_s'].astype(np.float32); dom[u] = name
+    print(f'{len(s)} lines ({sum(d == "train" for d in dom.values())} corpus train, {sum(d == "val" for d in dom.values())} '
+          f'val, {sum(d == "prose" for d in dom.values())} prose), {time.time() - t0:.0f} s', flush=True)
+    pre = {u: int(u.rsplit('_p', 1)[1]) for u in s}
+    tr = [u for u in s if dom[u] == 'train']
+    va = [u for u in s if dom[u] == 'val']
+    mean_s = {p: np.mean([s[u] for u in tr if pre[u] == p], 0) for p in sorted(set(pre[u] for u in tr))}
+    dev = {u: s[u] - mean_s[pre[u]] for u in s}
+    pca = PCA(args.pcs).fit(np.stack([dev[u] for u in tr]))
+    print(f'top {args.pcs} PCs hold {pca.explained_variance_ratio_.sum():.2f} of the corpus deviation variance', flush=True)
+    Z = {u: pca.transform(dev[u][None])[0] for u in s}
+    allu = list(s)
+    for K in args.k:
+        km = KMeans(K, n_init=8, random_state=0).fit(np.stack([Z[u] for u in tr]))
+        lab = km.predict(np.stack([Z[u] for u in allu]))
+        code = dict(zip(allu, lab.astype(int).tolist()))
+        cent = pca.inverse_transform(km.cluster_centers_)                     # back to the 128-d deviation
+        yva = np.stack([dev[u] for u in va])
+        r2 = 1 - ((cent[[code[u] for u in va]] - yva) ** 2).sum() / (yva ** 2).sum()
+        size = np.bincount([code[u] for u in tr], minlength=K)
+        psize = np.bincount([code[u] for u in allu if dom[u] == 'prose'], minlength=K)
+        print(f'K={K}: centroid explains R2 {r2:.3f} of the val lines\' deviation; corpus sizes min/median/max '
+              f'{size.min()}/{int(np.median(size))}/{size.max()}; prose spread over {(psize > 0).sum()} modes, '
+              f'top mode {psize.max() / psize.sum():.0%} of prose', flush=True)
+        per = np.zeros((5, K), int)
+        for u in tr:
+            per[pre[u], code[u]] += 1
+        print('  modes used per preset (>= 2% of its lines):', [int((per[p] / max(per[p].sum(), 1) >= 0.02).sum()) for p in range(5)], flush=True)
+        with open(f'{Path(args.out).expanduser()}_k{K}.pkl', 'wb') as f:
+            pickle.dump({'k': K, 'code': code, 'centroids': cent.astype(np.float32), 'mean_s': mean_s,
+                         'pca': (pca.components_, pca.mean_), 'r2_val': float(r2)}, f)
+        print(f'  -> {args.out}_k{K}.pkl', flush=True)
+
+
+if __name__ == '__main__':
+    main()

@@ -147,8 +147,14 @@ class RelAttnBlock(AttnBlock):
 
 class ProsodyLM(nn.Module):
     def __init__(self, in_dim, n_codes, d=128, layers=2, hidden=256, code_dim=32, ar=True, dropout=0.1, prefill=True,
-                 arch='rwkv', delivery_dim=0, n_peak=0, deliv_dropout=0.0):
+                 arch='rwkv', delivery_dim=0, n_peak=0, deliv_dropout=0.0, n_dcodes=0):
         super().__init__()
+        # delivery codes (delivery_codes.py): the line's committed reading, one of K modes, added to every segment
+        # (index K = none); dcode_head predicts the mode from a pass that doesn't see it
+        self.n_dcodes = n_dcodes
+        self.dcode_emb = nn.Embedding(n_dcodes + 1, d) if n_dcodes else None
+        self.dcode_head = nn.Linear(d, n_dcodes) if n_dcodes else None
+        self.last_dcode_logits = None
         # the sentence's delivery read from the state after prefill (the user's idea): supervised with the teacher's
         # per-line style, then handed to F0Net's FiLM with the word codes
         self.deliv = nn.Linear(d, delivery_dim) if delivery_dim else None
@@ -172,13 +178,16 @@ class ProsodyLM(nn.Module):
         self.peak = nn.Linear(d, n_peak) if n_peak else None
         self.drop = nn.Dropout(dropout)
 
-    def forward(self, feats, prev, lens=None, return_delivery=False, return_peak=False):   # [N, T, in_dim], [N, T] previous codes (BOS first)
+    def forward(self, feats, prev, lens=None, return_delivery=False, return_peak=False, dcode=None):   # [N, T, in_dim], [N, T] previous codes (BOS first)
         """With prefill (default), the state first reads every segment of the sentence (PROMPT in the code slot),
         then decodes from word 1: the plan for the whole sentence (how it ends: question, exclamation, a list
         resolving) is in the state before the first pick. The freshest part of the state is the sentence end."""
         f = self.drop(feats)
         c = self.code(prev) if self.ar else self.code(torch.full_like(prev, self.n_codes))
         x = self.inp(torch.cat([f, c], -1))
+        if self.dcode_emb is not None:
+            dc = dcode if dcode is not None else torch.full((x.shape[0],), self.n_dcodes, dtype=torch.long, device=x.device)
+            x = x + self.dcode_emb(dc)[:, None, :]
         if self.prefill:
             N, T, _ = x.shape
             lens = lens if lens is not None else [T] * N
@@ -201,6 +210,10 @@ class ProsodyLM(nn.Module):
                 x = b(x, lens if lens is not None else [x.shape[1]] * x.shape[0])
             else:
                 x = b(x)
+        if self.dcode_head is not None:      # (no prefill with delivery codes: the hybrid family)
+            L_ = lens if lens is not None else [x.shape[1]] * x.shape[0]
+            pooled = torch.stack([x[i, :n].mean(0) for i, n in enumerate(L_)])
+            self.last_dcode_logits = self.dcode_head(self.ln_out(pooled))
         deliv = None
         if self.deliv is not None:
             N_ = x.shape[0]
@@ -219,18 +232,28 @@ class ProsodyLM(nn.Module):
         return (lo, deliv) if return_delivery else lo
 
     @torch.no_grad()
-    def decode(self, feats, temperature=0.0, gen=None, lens=None):
+    def pick_dcode(self, feats, lens=None, temperature=0.0, gen=None):
+        """delivery code from text alone (a pass with no code): the top mode, or sampled at `temperature`"""
+        N, T, _ = feats.shape
+        self(feats, torch.full((N, T), self.n_codes, dtype=torch.long, device=feats.device), lens)
+        lo = self.last_dcode_logits
+        if temperature <= 0:
+            return lo.argmax(-1)
+        return torch.multinomial(torch.softmax(lo / temperature, -1), 1, generator=gen)[:, 0]
+
+    @torch.no_grad()
+    def decode(self, feats, temperature=0.0, gen=None, lens=None, dcode=None):
         """Greedy (or sampled) left to right; recomputes the causal pass each step (T ~ 30 words): fine offline.
         Output t depends only on the prefill and decode steps <= t, so later placeholder codes don't leak."""
         N, T, _ = feats.shape
         if not self.ar:                # no feedback: one pass
-            lo = self(feats, torch.full((N, T), self.n_codes, dtype=torch.long, device=feats.device), lens)
+            lo = self(feats, torch.full((N, T), self.n_codes, dtype=torch.long, device=feats.device), lens, dcode=dcode)
             return lo.argmax(-1) if temperature <= 0 else torch.multinomial(
                 torch.softmax(lo.reshape(N * T, -1) / temperature, -1), 1, generator=gen).view(N, T)
         prev = torch.full((N, T), self.n_codes, dtype=torch.long, device=feats.device)
         out = torch.zeros(N, T, dtype=torch.long, device=feats.device)
         for t in range(T):
-            lo = self(feats, prev, lens)[:, t]
+            lo = self(feats, prev, lens, dcode=dcode)[:, t]
             c = lo.argmax(-1) if temperature <= 0 else torch.multinomial(torch.softmax(lo / temperature, -1), 1, generator=gen)[:, 0]
             out[:, t] = c
             if t + 1 < T:
@@ -404,6 +427,11 @@ def main():
                     'term by exp(-eta * mean regression), floor 0.1; it recovers as the regression does')
     ap.add_argument('--deliv-dropout', type=float, default=0.0, help='dropout before the delivery (style) head')
     ap.add_argument('--mix-eta', type=float, default=4.0)
+    ap.add_argument('--deliv-codes', help='delivery_codes.py pkl: condition on the line\'s delivery mode (the true one in '
+                    'training, the predicted one at runtime) and predict it from text')
+    ap.add_argument('--dcode-null', type=float, default=0.3, help='share of batches run without the code: they train the '
+                    'code head (it must not see the code) and the unconditional melody')
+    ap.add_argument('--dcode-w', type=float, default=1.0)
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
     out = Path(args.out).expanduser(); out.mkdir(parents=True, exist_ok=True)
@@ -411,6 +439,8 @@ def main():
     cb = pickle.load(open(Path(args.codes).expanduser(), 'rb'))
     codes, n_codes = cb['token_codes'], FIRST + cb['k']
     peaks, n_peak = (cb['token_shapes'], cb['n_shapes']) if cb.get('peak_mode') else (None, 0)
+    dcb = pickle.load(open(Path(args.deliv_codes).expanduser(), 'rb')) if args.deliv_codes else None
+    dct = (lambda us: torch.tensor([dcb['code'][u] for u in us], device=dev)) if dcb else None
     c1, phon, _, sproj = load_stage1(args.stage1)
     phon, sproj = phon.to(dev).eval(), sproj.to(dev).eval()
     w = Path(args.work); keep = Path(c1['out']) / 'keep_all.txt'
@@ -458,7 +488,8 @@ def main():
                           ext=(args.ext_feats, args.ext_key) if args.ext_feats else None)
     print(f'{len(train)} train / {len(val)} val; segment features in {time.time() - t0:.0f} s', flush=True)
     model = ProsodyLM(F_[train[0].utt][0].shape[1], n_codes, args.d, args.layers, args.hidden, ar=not args.no_ar, prefill=not args.no_prefill,
-                      arch=args.arch, delivery_dim=args.delivery_dim, n_peak=n_peak, deliv_dropout=args.deliv_dropout).to(dev)
+                      arch=args.arch, delivery_dim=args.delivery_dim, n_peak=n_peak, deliv_dropout=args.deliv_dropout,
+                      n_dcodes=dcb['k'] if dcb else 0).to(dev)
     dtarget, dinfo = None, None
     if args.delivery_dim:
         from sklearn.decomposition import PCA
@@ -490,7 +521,7 @@ def main():
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=steps, pct_start=0.05)
     rng = np.random.default_rng(0)
     log = open(out / 'log.jsonl', 'a')
-    (out / 'config.json').write_text(json.dumps({**vars(args), 'n_codes': n_codes, 'n_peak': n_peak, 'in_dim': F_[train[0].utt][0].shape[1]}, indent=1))
+    (out / 'config.json').write_text(json.dumps({**vars(args), 'n_codes': n_codes, 'n_peak': n_peak, 'n_dcodes': dcb['k'] if dcb else 0, 'in_dim': F_[train[0].utt][0].shape[1]}, indent=1))
     best = 1e9
     W = {'m': {'c': 1.0, 'p': 1.0}, 's': {'c': 1.0, 'p': 1.0}}          # --adaptive-mix weights (term, domain)
     G = {'m': 1.0, 's': 1.0}                                               # --mix-global: whole-term scale
@@ -538,7 +569,8 @@ def main():
                 own_prev = shifted(torch.where(y >= 0, own, y), n_codes)
                 swap = (torch.rand_like(prev, dtype=torch.float) < frac) & (prev != n_codes)
                 prev = torch.where(swap, own_prev, prev)
-            lo, dv, pk = model(x, prev, lens, return_peak=True)
+            null = dcb is not None and rng.random() < args.dcode_null
+            lo, dv, pk = model(x, prev, lens, return_peak=True, dcode=None if (dcb is None or null) else dct(us))
             if crf is not None:
                 E, tg, wm, _ = crf.words(lo, y)
                 loss = crf.nll(E, tg, wm)
@@ -546,6 +578,8 @@ def main():
                 loss = F.cross_entropy(lo.reshape(-1, n_codes), y.reshape(-1), ignore_index=-100)
             if pk is not None:
                 loss = loss + F.cross_entropy(pk.reshape(-1, n_peak), yp[0].reshape(-1), ignore_index=-100)
+            if null:
+                loss = loss + args.dcode_w * F.cross_entropy(model.last_dcode_logits, dct(us))
             dom = 'c' if us[0] in corpus_u else 'p'
             if args.adaptive_mix:
                 loss = W['m'][dom] * G['m'] * loss
@@ -578,13 +612,25 @@ def main():
 
         def evaluate(uu):
             vl, va, va5, vg, vn = 0.0, 0, 0, 0, 0
+            dl_true, dl_null, dce, dacc, d5, dn = 0.0, 0.0, 0.0, 0, 0, 0
             derr, dtot = 0.0, 0.0
             pce, pacc, pn = 0.0, 0, 0
             with torch.no_grad():
                 for i in range(0, len(uu), args.batch):
                     us = uu[i:i + args.batch]
                     x, y, lens, *yp = make_batch(us, F_, codes, dev, peaks)
-                    lo, dv, pk = model(x, shifted(y, n_codes), lens, return_peak=True)
+                    dpred = None
+                    if dcb is not None:      # runtime path: the code picked from text; also the true code, and none
+                        m0 = y >= 0
+                        lo0 = model(x, shifted(y, n_codes), lens)
+                        dlo, tru = model.last_dcode_logits, dct(us)
+                        dce += F.cross_entropy(dlo, tru, reduction='sum').item(); dacc += (dlo.argmax(-1) == tru).sum().item()
+                        d5 += (dlo.topk(min(5, dlo.shape[-1]), -1).indices == tru[:, None]).any(-1).sum().item(); dn += len(us)
+                        dl_null += F.cross_entropy(lo0[m0], y[m0], reduction='sum').item()
+                        lo1 = model(x, shifted(y, n_codes), lens, dcode=tru)
+                        dl_true += F.cross_entropy(lo1[m0], y[m0], reduction='sum').item()
+                        dpred = dlo.argmax(-1)
+                    lo, dv, pk = model(x, shifted(y, n_codes), lens, return_peak=True, dcode=dpred)
                     if pk is not None:
                         mp = yp[0] >= 0
                         pce += F.cross_entropy(pk[mp], yp[0][mp], reduction='sum').item()
@@ -607,7 +653,9 @@ def main():
             return {'val_ce': round(vl / vn, 4), 'val_acc': round(va / vn, 4), 'val_top5': round(va5 / vn, 4),
                     'val_greedy_acc': round(vg / vn, 4),
                     **({'peak_ce': round(pce / pn, 4), 'peak_acc': round(pacc / pn, 4)} if pn else {}),
-                    **({'delivery_r2': round(float(1 - derr / dtot), 3)} if dtot else {})}
+                    **({'delivery_r2': round(float(1 - derr / dtot), 3)} if dtot else {}),
+                    **({'val_ce_true_dcode': round(dl_true / vn, 4), 'val_ce_no_dcode': round(dl_null / vn, 4),
+                        'dcode_ce': round(dce / dn, 4), 'dcode_acc': round(dacc / dn, 4), 'dcode_top5': round(d5 / dn, 4)} if dn else {})}
 
         rec = {'epoch': epoch, 'sec': round(time.time() - te, 1), 'train_ce': round(tl / tn, 4), **evaluate(va_u),
                **({f'prose_{k}': v for k, v in evaluate(pv_u).items()} if pv_u else {})}
