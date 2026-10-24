@@ -53,13 +53,23 @@ def load_audio(items, render: Path, sr: int, cache: Path):
     return {u: data[a:b] for u, (a, b) in idx.items()}
 
 
-def teacher_f0e(it, stats) -> torch.Tensor:
-    """[3, T]: log-F0 (unvoiced gaps interpolated), voicing logit, standardized energy; smoothed."""
+def teacher_f0e(it, stats, refined_dir=None) -> torch.Tensor:
+    """[3, T]: log-F0 (unvoiced gaps interpolated), voicing logit, standardized energy; smoothed.
+    refined_dir (refine_f0.py): log-F0 from the teacher's F0 refined on its own wav, unsmoothed, so the HN head's
+    harmonic source lines up with the target's harmonics (voicing and energy are smoothed as before)."""
     v = it.voiced > 0
     t = np.arange(len(v))
-    lf0 = np.interp(t, t[v], it.log_f0[v]) if v.any() else np.full(len(v), 5.0)
+    lf = it.log_f0
+    if refined_dir is not None:
+        f = np.load(Path(refined_dir).expanduser() / f'{it.utt}.npy')
+        f = np.pad(f, (0, max(0, len(v) - len(f))))[:len(v)]
+        lf = np.where(v & (f > 0), np.log(np.maximum(f, 1.0)), lf)
+    lf0 = np.interp(t, t[v], lf[v]) if v.any() else np.full(len(v), 5.0)
     x = np.stack([lf0, np.where(v, 4.0, -4.0), (it.energy - stats.e_mean) / stats.e_std]).astype(np.float32)
-    return smooth_f0(torch.from_numpy(x)[None])[0]
+    y = smooth_f0(torch.from_numpy(x)[None])[0]
+    if refined_dir is not None:
+        y[0] = torch.from_numpy(x[0])
+    return y
 
 
 class Encoder:
@@ -196,6 +206,7 @@ def main():
     ap.add_argument('--student-p', type=float, default=0.8, help='fraction of training clips with --student-energy')
     ap.add_argument('--dec-film', type=int, default=0, help='decoder FiLM from the preset style (hidden width; 0 = off). '
                     'With --finetune from a decoder without it, the generator optimiser starts fresh')
+    ap.add_argument('--f0-refined', help='refine_f0.py output dir: teacher log-F0 refined on its wav, unsmoothed (for --hn)')
     ap.add_argument('--hn', action='store_true', help='harmonic-plus-noise head (model.hn_glue): phase from an F0-driven '
                     'harmonic source + per-bin aperiodicity gate. With --finetune from a plain head: magnitude rows '
                     'copied, phase correction identity, generator optimiser fresh')
@@ -256,7 +267,7 @@ def main():
 
     def f0e_of(it):
         if it.utt not in f0e_cache:
-            f0e_cache[it.utt] = teacher_f0e(it, stats)
+            f0e_cache[it.utt] = teacher_f0e(it, stats, args.f0_refined)
         return f0e_cache[it.utt]
 
     stu_e = StudentEnergy(args.student_energy, dev) if args.student_energy else None

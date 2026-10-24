@@ -106,7 +106,7 @@ def main():
                 fs, w = wavfile.read(Path(args.render) / 'wav' / f"{r['utt']}.wav")
                 ys = {'teacher': (w.astype(np.float32) / 32768.0, fs)}
                 T = int(it.frames.sum())
-                y = synth(dec, head, enc([it])[0][None], teacher_f0e(it, stats)[None].to(dev), hop, (T - 1) * hop,
+                y = synth(dec, head, enc([it])[0][None], teacher_f0e(it, stats, cfg.get('f0_refined'))[None].to(dev), hop, (T - 1) * hop,
                           torch.from_numpy(it.style)[None].to(dev))[0]
                 ys['dec_tf'] = (y.clamp(-1, 1).cpu().numpy(), sr)
                 y, _ = full_student(phon, f0net, sproj, dec, head, it.tokens, sdata.CENTROIDS[r['style']], sr, hop, dev,
