@@ -206,6 +206,24 @@ after removing each line's offset):
 The large model peaks early and then memorizes, as Chinchilla-style scaling predicts at ~1.3 words per parameter
 per epoch; the small one sees ~10.
 
+**Two notes per word: grace notes (2026-10-23).** The user heard GLaDOS's "grace note" landings ("Good *news*")
+missing from every student. Measured (`ornaments.py`): the teacher starts 39% of phrase-final words >= 400 c above
+the note they settle on, then drops onto it (her clean grace notes drop in ~32 ms). A one-level code can't say there
+are two notes, and F0Net, regressing over snaps at varying times, drew ramps: 12% even given the teacher's true
+levels. The code became (settle level, upper-note bin, fast/slow drop) (`prosody_codes --mode settle_peak --snap`),
+with a second melody head for the upper note:
+
+| Phrase-final words | >= 400 c upper note | same words as the teacher | drop on her grace notes |
+| --- | --- | --- | --- |
+| teacher | 39% | | 32 ms |
+| level codes, melody model (old student) | 11% | 23% | 32 ms, drawn as glides |
+| upper-note codes, oracle F0Net | 36% | | 54 ms |
+| upper-note codes, melody model | 29% | 57% (false alarms 4%) | 32 ms |
+| + fast/slow drop, melody model | 33% | | 21 ms |
+
+By ear (the user): "the upper notes and snaps are very noticeable and are much more convincing". Snaps are
+under-picked (0.6% of words vs the teacher's 1.2%): a rare class under cross-entropy.
+
 ### 5.4 Stage 2: decoder on teacher features
 DecoderNet and the head are trained with **teacher forcing**: the frozen stage-1 PhonemeNet's features at the
 teacher's durations, plus the teacher's F0 and voicing prepared exactly as at runtime (3.7).
@@ -220,7 +238,14 @@ teacher's durations, plus the teacher's F0 and voicing prepared exactly as at ru
   had learned to read voice quality off it, so with predicted energy it sounded dry. Pitch and voicing stay the
   teacher's, so the decoder never learns to ignore its pitch input.
 - **K210 variant:** the same decoder, fine-tuned at 16 kHz / hop 128 from the 24 kHz weights (100k steps).
-- **Harmonic-plus-noise head:** fine-tuned from the 24 kHz student-energy decoder (30k steps, lr 1e-4).
+- **Harmonic-plus-noise head:** fine-tuned from the 24 kHz student-energy decoder (30k steps, lr 1e-4). The first
+  run lost its purity by 10k steps. The noise gate had closed completely, but the per-bin phase correction learned to
+  rotate harmonics frame to frame (0.6 rad/frame at 2-5 kHz): invented phase again. Cause: the conditioning F0 is
+  smoothed and half a frame late against the harmonics in the teacher's wav. Refining it on the wav itself
+  (`refine_f0.py`, pyworld stonemask) halves the rotation needed below 2 kHz. With it, the decoder on teacher
+  contours is about twice as close to the teacher's purity (+0.33 dB excess aperiodicity vs +0.71). The full
+  student isn't better yet (+0.71 vs +0.54): F0Net's smoothed contour isn't what the decoder trained on, which is
+  step 2 of 5.6.
 
 ### 5.5 What didn't work, and what it taught
 - **Whole-contour GAN on F0Net:** pitch spread reached the teacher's, but the user heard noise-driven wavers ("being
@@ -250,6 +275,47 @@ teacher's durations, plus the teacher's F0 and voicing prepared exactly as at ru
 5. **More melody data:** the model is still data-limited; another ~150k distillation lines is the obvious next
    lever.
 
+### 5.7 The latent-anchored campaign (planned, 2026-10-24)
+Listening to the grace-note students, the user observed how deliberate every component of the teacher is, and that
+"the entire structure needs contextual cues in some abstract latent format from the teacher". Each student module
+learned the teacher's *outputs* at an interface (durations, contours, word codes), never the reasons for them. Those
+live upstream, in PL-BERT's reading of the sentence and the per-line delivery style. The teacher's F0 predictor
+doesn't read phonemes; it reads `d`, a per-token contextual latent that already includes the line's style:
+
+```
+teacher:  phonemes -> PL-BERT -> bert_encoder (d_en) -> prosody text encoder (+ style s) -> d -> durations, F0/energy
+student:  phonemes + preset -> TCN (dilated convs) -> latent ~ d[:512]            (hint)
+                               + global branch      -> utterance vector ~ s       (hint), FiLM into every TCN layer
+          latent -> durations, melody model (picks the codes), F0Net (draws the contour)
+```
+
+- **Why a TCN:** convolutions are what the KPU runs. Kernel 3 with doubling dilations reaches 2^(L+1) - 1 tokens:
+  8 layers (511) covers a p99 line (238-269 tokens). Its effective reach is much shorter than that (phrase
+  level), so a global branch (mean-pool, MLP, FiLM) carries the sentence plan at constant cost. The KPU has no
+  native dilation (to verify); a dilation-d layer can probably be a re-layout to d interleaved columns plus a plain
+  3x1 conv.
+- **Codes stay.** The latent is the context; the codes are the commitments. F0Net regressing a contour straight
+  from a perfect latent would average again.
+- **The interface:** the teacher's top ~128 PCA components per token (decorrelated, and small for the device).
+- **Training (the user's design):**
+  1. *Hint pretraining:* the TCN alone, regressing the teacher's latent.
+  2. *The regulated pull:* the downstream modules (melody model, F0Net, durations) start from weights trained on
+     teacher latents and read `z = z_teacher + a (z_tcn - z_teacher)`, with `a` drawn per component and per
+     token from a Beta distribution whose mean ramps 0 -> 1 (`a` in {0, 1} is a hard channel swap, cf.
+     BERT-of-Theseus' progressive module replacing). The downstream learns to tolerate the TCN's actual error
+     direction; the hint loss pulls the TCN back toward the teacher. Neither may drift from the teacher baseline:
+     - two speeds (TCN fast, downstream 5-10x slower);
+     - an anchor batch of pure teacher latents every step, so the downstream can't learn to ignore them;
+     - constraint targets instead of fixed weights: the anchor loss within eps of its baseline, the hint error
+       falling, each with a multiplier raised by dual ascent while violated. `a` only ramps while both hold.
+  3. *Pure-TCN finish* (`a` = 1), exactly as on the device.
+- **Gate:** the upper bound in progress. The melody model reading the teacher's per-word latents (`d_en`, text
+  only; `d`, text plus delivery) instead of PhonemeNet's, against today's val CE 2.228 / corr 0.89 / 76 c. Big gain:
+  build it; text-only small but `d` large: the value is in the global (delivery) branch; neither: the gap is
+  teacher randomness.
+- **Later, if the TCN can't reach far enough:** a per-sentence syntax-graph layer (dependency or phrase-bracket
+  edges, gather-and-sum). TGCN-BERT's corpus-level graph doesn't transfer (transductive, a classifier).
+
 ## 6. How it is evaluated
 - **Word melody** (`eval_prosody_lm`): per-line correlation of word levels with the teacher's, fraction of
   word-to-word moves in the right direction, error with each line's offset removed, move spread. Ceiling: the
@@ -261,7 +327,10 @@ teacher's durations, plus the teacher's F0 and voicing prepared exactly as at ru
 - **Listening pages** for the user, who has the final say: by-ear verdicts have repeatedly overruled losses.
 
 ## 7. Open questions
-- Does the harmonic-plus-noise head hold up after training, and by ear?
+- Does the harmonic-plus-noise head hold up after training, and by ear? (Refined F0 helps on teacher contours;
+  the full student waits on the runtime-input fine-tune.)
+- How much are the teacher's text latents worth to the melody model (5.7's gate)?
+- Snaps are under-picked by the melody model: calibrate the class bias, sample, or merge the fast classes.
 - Per-line delivery on the device needs per-utterance FiLM coefficients written into the KPU layers. Worth it only
   if delivery prediction improves.
 - PhonemeNet's size on the K210 (1.1M parameters as float is ~4.4 MB of the 6 MB SRAM): int8 or fp16 weights.
