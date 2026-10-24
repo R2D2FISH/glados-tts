@@ -180,9 +180,10 @@ class ProsodyLM(nn.Module):
 
 
 @torch.no_grad()
-def segment_features(items, phon, sproj, device, batch=64, clip_style=None):
+def segment_features(items, phon, sproj, device, batch=64, clip_style=None, ext=None):
     """utt -> (feats [S, 192 + 16 + 2] float32, segs). PhonemeNet features averaged per segment, the preset's
-    frame style, log segment length (frames), word flag."""
+    frame style, log segment length (frames), word flag. ext = (dir, key): the teacher's per-segment latents
+    (teacher_latents.py) in place of PhonemeNet's features, an upper-bound diagnostic (not runtime-available)."""
     out = {}
     order = sorted(range(len(items)), key=lambda i: len(items[i].tokens))
     for s in range(0, len(order), batch):
@@ -199,8 +200,13 @@ def segment_features(items, phon, sproj, device, batch=64, clip_style=None):
             segs = segments(it.tokens)
             e = np.r_[0, np.cumsum(it.frames)]
             extra = clip_style[it.utt] if clip_style is not None else np.zeros(0, np.float32)
-            rows = [np.r_[feats[i, :, a:b].mean(1), s_frame[i], np.log(max(e[b] - e[a], 1)) / 3, float(word), extra]
-                    for a, b, word in segs]
+            if ext is not None:
+                tf = np.load(Path(ext[0]).expanduser() / f'{it.utt}.npz')[ext[1]].astype(np.float32)
+                rows = [np.r_[tf[k], s_frame[i], np.log(max(e[b] - e[a], 1)) / 3, float(word), extra]
+                        for k, (a, b, word) in enumerate(segs)]
+            else:
+                rows = [np.r_[feats[i, :, a:b].mean(1), s_frame[i], np.log(max(e[b] - e[a], 1)) / 3, float(word), extra]
+                        for a, b, word in segs]
             out[it.utt] = (np.stack(rows).astype(np.float32), segs)
     return out
 
@@ -314,6 +320,9 @@ def main():
     ap.add_argument('--distill-manifest', default='distill_books', help='manifest name for --distill')
     ap.add_argument('--distill', action='store_true', help='add the prosody-only distillation lines (render_distill) to '
                     'the training set (needs codes made with prosody_codes --distill); validation is unchanged')
+    ap.add_argument('--ext-feats', help="diagnostic: teacher_latents.py dir; the teacher's per-segment latents replace "
+                    "PhonemeNet's features (an upper bound for distilling them; not available at runtime)")
+    ap.add_argument('--ext-key', default='bert', choices=['bert', 'dur'])
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
     out = Path(args.out).expanduser(); out.mkdir(parents=True, exist_ok=True)
@@ -347,7 +356,8 @@ def main():
             cs[it.utt] = np.r_[z['style_ref'], z['style_s']].astype(np.float32)
         mu = np.mean(list(cs.values()), 0)
         cs = {u: (v - mu) * 5 for u, v in cs.items()}           # deviations from the mean, ~unit scale
-    F_ = segment_features(train + val, phon, sproj, dev, clip_style=cs)
+    F_ = segment_features(train + val, phon, sproj, dev, clip_style=cs,
+                          ext=(args.ext_feats, args.ext_key) if args.ext_feats else None)
     print(f'{len(train)} train / {len(val)} val; segment features in {time.time() - t0:.0f} s', flush=True)
     model = ProsodyLM(F_[train[0].utt][0].shape[1], n_codes, args.d, args.layers, args.hidden, ar=not args.no_ar, prefill=not args.no_prefill,
                       arch=args.arch, delivery_dim=args.delivery_dim, n_peak=n_peak).to(dev)

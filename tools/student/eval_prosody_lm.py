@@ -76,6 +76,7 @@ def main():
         mu = np.mean(list(cs.values()), 0)
         cs = {u: (v - mu) * 5 for u, v in cs.items()}
     F_ = segment_features(val, phon, sproj, dev)
+    F_ext = {k: segment_features(val, phon, sproj, dev, ext=k) for k in {(c['ext_feats'], c['ext_key']) for c in cfgs if c.get('ext_feats')}}
     F_cs = segment_features(val, phon, sproj, dev, clip_style=cs) if cs is not None else None
     us = [it.utt for it in val]
     cents = lambda c: (c - FIRST).float() * b - R
@@ -93,7 +94,8 @@ def main():
         g = torch.Generator(device=dev).manual_seed(0)
         with torch.no_grad():
             for i in range(0, len(us), 64):
-                x, y, lens = make_batch(us[i:i + 64], F_ps if cfg.get('pred_style') else F_cs if cfg.get('clip_style') else F_, codes, dev)
+                x, y, lens = make_batch(us[i:i + 64], F_ps if cfg.get('pred_style') else F_cs if cfg.get('clip_style') else
+                                     F_ext[(cfg['ext_feats'], cfg['ext_key'])] if cfg.get('ext_feats') else F_, codes, dev)
                 if crf is not None:          # joint Viterbi over the words
                     lo = m(x, torch.full_like(y, cfg['n_codes']).clamp(min=0), lens)
                     E, _, wm, idx = crf.words(lo, y)
