@@ -309,10 +309,42 @@ student:  phonemes + preset -> TCN (dilated convs) -> latent ~ d[:512]          
      - constraint targets instead of fixed weights: the anchor loss within eps of its baseline, the hint error
        falling, each with a multiplier raised by dual ascent while violated. `a` only ramps while both hold.
   3. *Pure-TCN finish* (`a` = 1), exactly as on the device.
-- **Gate:** the upper bound in progress. The melody model reading the teacher's per-word latents (`d_en`, text
-  only; `d`, text plus delivery) instead of PhonemeNet's, against today's val CE 2.228 / corr 0.89 / 76 c. Big gain:
-  build it; text-only small but `d` large: the value is in the global (delivery) branch; neither: the gap is
-  teacher randomness.
+- **Gate result (2026-10-24):** the melody model (level codes) reading the teacher's per-word latents instead of
+  PhonemeNet's:
+
+  | Melody input | val CE | corr | direction | error |
+  | --- | --- | --- | --- | --- |
+  | PhonemeNet (today) | 2.228 | 0.89 | 0.77 | 76 c |
+  | PL-BERT `d_en` (text only) | ~2.17 | 0.91 | 0.79 | 70 c |
+  | PL-BERT + the line's style s | ~1.5 | | | |
+  | prosody encoder `d` (text + style) | 0.909 | 0.98 | 0.91 | 26 c |
+  | teacher vs itself | | 0.92 | 0.82 | 65 c |
+
+  Text context alone is worth ~0.05 nats; **the per-sentence style s is worth ~0.6**. `d` is partly circular (the
+  teacher's pitch is computed from it). s is a deterministic function of (text, preset): every render uses its
+  preset's fixed noise seed. So the main job is a sentence encoder that predicts s from text; the ridge's R2 ~0.36-0.41
+  read averaged PhonemeNet features.
+- **Sentence encoder, not a phoneme-level TCN:** sentence structure is word-scale (20-40 words), where attention is
+  cheap and exact (well under 1M MACs, the K210's CPU is enough). The melody model's hybrid already is a word-level
+  encoder; it becomes the shared one (an s head, per-word context broadcast to durations and F0Net). Its attention
+  has no positional encoding, so word order comes only from the forward RWKV, and a word knows its distance from the
+  start but not from the end, where the phrase-final figures live. A/B on s prediction (held-out R2) and melody CE,
+  same data and snap codes, a 32-PC delivery head:
+  1. hybrid (326k parameters);
+  2. hybrid + a backward RWKV pass (392k; if it wins narrowly, also a widened hybrid at equal size);
+  3. attention + relative position bias, no recurrence (310k): the conventional tiny transformer, as the control.
+- **Then (agreed 2026-10-24), in order:**
+  1. The winning sentence encoder, predicting s and feeding the melody model, durations and F0Net.
+  2. **Learned word codes** (a VQ codebook) in place of the hand-designed level / upper note / snap. Our codes plus
+     F0Net already draw the teacher's word levels nearly exactly given the right codes (0.97 / 0.87 / 40 c), but
+     within-word shape sits at ~69 c either way: the gestures the hand codes don't name. Objective: reconstruction
+     (F0Net redraws the contour from the code) plus predictability (a text-conditioned prior trained with the
+     codebook), with the code count capped where render-to-render agreement holds (the shape study: kappa < 0.5
+     past ~8 shapes). Without the predictability term the codes would include gestures the teacher doesn't make
+     consistently.
+  3. **Gumbel-softmax** (straight-through, temperature annealed to hard early) as the training mechanism for 2 and
+     for the joint campaign: the F0 and duration losses train the code choices and the sentence encoder. Inference
+     always commits to one code: a probability-weighted code brings back the hedge that made F0Net ramp.
 - **Later, if the TCN can't reach far enough:** a per-sentence syntax-graph layer (dependency or phrase-bracket
   edges, gather-and-sum). TGCN-BERT's corpus-level graph doesn't transfer (transductive, a classifier).
 
