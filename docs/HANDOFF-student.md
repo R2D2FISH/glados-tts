@@ -482,3 +482,7 @@ not moved yet. Re-check at 20k/30k.
 - run_hn.sh (30k, lr 1e-4, from merged_g20k_d30k, no FiLM) starts after the FiLM run via after_film_hn.sh, with
   voice_quality at 5k/10k into voice_quality_hn{5,10}k.
 - Device: excitation = 3 sines/sample + one FFT per frame + random phasors, on the CPU (Pi) / CPU + FFT unit (K210).
+- Melody on corpus + 150k distill lines (eval_prosody_lm, pattern corr / direction / offset-removed err / spread):
+  hybrid_distill_all (epoch 16, val CE 2.228) 0.89 / 0.77 / 76 c / 0.98; big (epoch 8, 2.221, then overfit; stopped at
+  epoch 13) 0.88 / 0.77 / 78 c / 1.00; 60k hybrid_distill 0.87 / 0.76 / 81 c / 0.96. Data still the lever; size isn't.
+  Use prosody_lm_level_hybrid_distill_all/best.pt.
