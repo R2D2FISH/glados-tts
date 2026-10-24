@@ -37,6 +37,7 @@ from tools.student.notes import C2, fuzzy_kf, interp_np
 
 NPTS, MIN_VOICED = 8, 3
 PEAK_BIN, N_PEAK = 150.0, 6
+SNAP_FRAMES = 6        # --snap: a peak that falls to within 20% of its height above the settle level in <= this many frames (64 ms)
 RANGE = 1200.0
 BREAK, UNVOICED, FIRST = 0, 1, 2
 
@@ -94,7 +95,7 @@ def word_levels(it, preset_median):
     return segs, lv
 
 
-def settle_peaks(it, preset_median):
+def settle_peaks(it, preset_median, snap=False):
     """-> segs, settle level [S] (cents vs the preset median, nan for separators / unvoiced words), peak bin [S] (-1 there)"""
     segs = segments(it.tokens)
     v = it.voiced > 0
@@ -113,8 +114,14 @@ def settle_peaks(it, preset_median):
         n = len(x)
         settle = np.median(x[n // 2:])
         lv[k] = (settle - preset_median) * C2
-        up = (x[:max(1, int(0.6 * n))].max() - settle) * C2
+        head = x[:max(1, int(0.6 * n))]
+        up = (head.max() - settle) * C2
         pk[k] = int(np.clip(np.floor(up / PEAK_BIN), 0, N_PEAK - 1))
+        if snap and pk[k] > 0:         # classes N_PEAK.. 2 N_PEAK-2: the same peak bins 1.., falling fast (a snap, "Good news")
+            pi = int(np.argmax(head))
+            below = np.flatnonzero((x[pi:] - settle) * C2 < 0.2 * up)
+            if len(below) and below[0] <= SNAP_FRAMES:
+                pk[k] += N_PEAK - 1
     return segs, lv, pk
 
 
@@ -151,6 +158,7 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--k', type=int, default=64)
     ap.add_argument('--mode', choices=['shape', 'level', 'settle_peak'], default='shape')
+    ap.add_argument('--snap', action='store_true', help='settle_peak: split each peak bin into slow / fast fall (SNAP_FRAMES)')
     ap.add_argument('--bin', type=float, default=50.0, help='level mode: bin width in cents')
     ap.add_argument('--work', default='corpus_work')
     ap.add_argument('--keep', default='~/hdd/machine-learning/tts/student/stage1_presets_pos/keep_all.txt')
@@ -177,7 +185,7 @@ def main():
         codes, lvs, peaks, pks = {}, [], {}, []
         for it in train + val + extra:
             if args.mode == 'settle_peak':
-                segs, lv, pk = settle_peaks(it, pm[preset_of(it.utt)])
+                segs, lv, pk = settle_peaks(it, pm[preset_of(it.utt)], args.snap)
                 tp = np.full(len(it.tokens), -1, np.int64)
                 for (a, b, _), q in zip(segs, pk):
                     tp[a:b] = q
@@ -193,9 +201,11 @@ def main():
               f'clipped {np.mean(np.abs(allv) > RANGE):.4f}; {n} bins of {args.bin:.0f} c', flush=True)
         out = Path(args.out).expanduser()
         if args.mode == 'settle_peak':
-            print('peak bins (x %.0f c):' % PEAK_BIN, np.bincount(np.concatenate(pks), minlength=N_PEAK) / sum(map(len, pks)), flush=True)
+            n_pk = 2 * N_PEAK - 1 if args.snap else N_PEAK
+            print('peak bins (x %.0f c%s):' % (PEAK_BIN, '; then the same bins 1.. falling fast' if args.snap else ''),
+                  (np.bincount(np.concatenate(pks), minlength=n_pk) / sum(map(len, pks))).round(4), flush=True)
             with open(out.with_suffix('.pkl'), 'wb') as f:
-                pickle.dump({'mode': 'level_shape', 'peak_mode': True, 'peak_bin': PEAK_BIN, 'n_shapes': N_PEAK, 'token_shapes': peaks,
+                pickle.dump({'mode': 'level_shape', 'peak_mode': True, 'peak_bin': PEAK_BIN, 'n_shapes': n_pk, 'snap': args.snap, 'token_shapes': peaks,
                              'k': n, 'bin': args.bin, 'range': RANGE, 'preset_median': pm, 'token_codes': codes}, f)
             print('->', out.with_suffix('.pkl'))
             return

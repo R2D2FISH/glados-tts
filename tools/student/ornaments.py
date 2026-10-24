@@ -16,6 +16,7 @@ frames, hold B; least squares over (s, L). Labels:
 Scores the teacher's contour and F0Net's own output (teacher durations and voicing) on the held-out lines.
 
     python -m tools.student.ornaments ~/hdd/machine-learning/tts/student/stage3_level_oracle/epoch_04.pt
+    python -m tools.student.ornaments <coded F0Net> --lm <prosody_lm best.pt>    # codes from the melody model instead
 """
 import argparse
 from collections import Counter, defaultdict
@@ -108,22 +109,43 @@ def _is_space(tokens, segs, k):
     return True
 
 
+@torch.no_grad()
+def predict_lm(it, phon, f0, sp, melody, device):
+    """eval_f0_words.predict with the code channels from the melody model (full_student.Melody)"""
+    from tools.student.model import position_channels, style_channels
+    tok = torch.from_numpy(it.tokens).long()[None].to(device)
+    st = torch.from_numpy(it.style)[None].to(device)
+    s_phon, s_frame = sp(st); films = sp.films(st)
+    feats, _ = phon(tok, torch.tensor([tok.shape[1]]), s_phon, films.get('dur'))
+    fr = torch.from_numpy(it.frames).to(device)
+    x = torch.repeat_interleave(feats[0], fr, dim=-1)[None]
+    T = x.shape[-1]
+    x = torch.cat([x, style_channels(s_frame, T), position_channels(tok, fr[None], T),
+                   melody(it.tokens, it.frames, feats[0], s_frame[0])], 1)
+    return f0(x, films.get('f0'))[0, 0].float().cpu().numpy()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('ckpt')
     ap.add_argument('--work', default='corpus_work')
+    ap.add_argument('--lm', help="prosody_lm checkpoint: F0Net's codes from the melody model (teacher durations), not the teacher")
     ap.add_argument('--show', nargs='*', default=['01fd86839066_a100_p0', '39e41fbee359_a100_p2'])
     args = ap.parse_args()
     dev = torch.device('cpu')
     torch.set_num_threads(8)
     phon, f0, sp, cb, code_dim = load(args.ckpt, dev)
+    melody = None
+    if args.lm:
+        from tools.student.full_student import Melody
+        melody = Melody(args.lm, cb, dev)
     w = Path(args.work)
     val = load_split(w / 'render', [w / 'manifests/presets_eval.jsonl'],
                      Path('~/hdd/machine-learning/tts/student/stage1_presets_pos/keep_all.txt').expanduser(), 24000, 256)
     T, P, by_final = [], [], []
     by = defaultdict(Counter)
     for it in val:
-        lf_p = predict(it, phon, f0, sp, cb, code_dim, dev)
+        lf_p = predict(it, phon, f0, sp, cb, code_dim, dev) if melody is None else predict_lm(it, phon, f0, sp, melody, dev)
         wt, wp = words(it, it.log_f0), words(it, lf_p)
         pre = int(it.utt.rsplit('_p', 1)[1])
         for (k, final, kt, ft), (_, _, kp, fp) in zip(wt, wp):
