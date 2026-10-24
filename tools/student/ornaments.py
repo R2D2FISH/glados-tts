@@ -192,6 +192,10 @@ def main():
           f'{np.median(fall_t[big]) * 10.7:.0f} ms, climb into it {np.median([f["rise"] for (_, f), b in zip(T, big) if b]):.0f} c | '
           f'F0Net {np.median(up_p[big]):.0f} c, fall {np.median(fall_p[big]) * 10.7:.0f} ms, F0Net >= 250 c on {np.mean(up_p[big] >= 250):.0%} of them')
     fin = np.array([f for f in by_final])
+    hit = fin & (up_t >= 400)
+    calm = fin & (up_t < 150)
+    print(f'  same words? phrase-final teacher >= 400 c (n={hit.sum()}): F0Net >= 250 c on {np.mean(up_p[hit] >= 250):.0%}, >= 400 c on '
+          f'{np.mean(up_p[hit] >= 400):.0%} | phrase-final teacher < 150 c (n={calm.sum()}): F0Net >= 400 c on {np.mean(up_p[calm] >= 400):.0%} (false alarms)')
     for name, m in (('phrase-final', fin), ('mid-phrase', ~fin)):
         print(f'  {name:12s} words (n={m.sum()}): median overshoot teacher {np.median(up_t[m]):.0f} c / F0Net {np.median(up_p[m]):.0f} c; '
               f'>= 250 c teacher {np.mean(up_t[m] >= 250):.0%} / F0Net {np.mean(up_p[m] >= 250):.0%}; '
