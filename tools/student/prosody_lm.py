@@ -385,6 +385,13 @@ def main():
     ap.add_argument('--ext-feats', help="diagnostic: teacher_latents.py dir; the teacher's per-segment latents replace "
                     "PhonemeNet's features (an upper bound for distilling them; not available at runtime)")
     ap.add_argument('--ext-key', default='bert', choices=['bert', 'dur', 'bert_s'])
+    ap.add_argument('--prose-val', type=int, default=0, help='hold out this many distillation lines (fixed by utt id) '
+                    'as a second validation set: how well the teacher\'s prose readings are learned, beside the corpus val')
+    ap.add_argument('--style-fit', choices=['all', 'corpus'], default='all', help="delivery head: fit the preset means and "
+                    "PCA of the style target on all training lines or on the corpus only (the prose is ~85%% of the lines "
+                    "and would otherwise define the coordinates the corpus lines are scored in)")
+    ap.add_argument('--distill-until', type=int, default=0, help='use the distillation lines for epochs 1..N only, then '
+                    'the corpus alone (the prose as training wheels; 0 = every epoch)')
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
     out = Path(args.out).expanduser(); out.mkdir(parents=True, exist_ok=True)
@@ -402,8 +409,15 @@ def main():
         assert not (args.clip_style or args.pred_style), '--distill: per-line style inputs not wired for distillation lines'
         extra = [it for it in load_split(w / 'render_distill', [w / 'manifests' / f'{args.distill_manifest}.jsonl'], None, 24000, 256) if it.utt in codes]
         feat_dir.update({it.utt: w / 'render_distill' / 'feat' for it in extra})
-        print(f'+ {len(extra)} distillation lines', flush=True)
+        pval = []
+        if args.prose_val:
+            extra = sorted(extra, key=lambda it: it.utt)       # utt ids are hashes: a fixed, unbiased split
+            pval, extra = extra[:args.prose_val], extra[args.prose_val:]
+        print(f'+ {len(extra)} distillation lines' + (f', {len(pval)} held out as prose val' if pval else ''), flush=True)
         train = train + extra
+    else:
+        pval = []
+    corpus_u = {it.utt for it in train if feat_dir[it.utt].parent.name == 'render'}
     t0 = time.time()
     cs = None
     if args.pred_style:
@@ -418,7 +432,7 @@ def main():
             cs[it.utt] = np.r_[z['style_ref'], z['style_s']].astype(np.float32)
         mu = np.mean(list(cs.values()), 0)
         cs = {u: (v - mu) * 5 for u, v in cs.items()}           # deviations from the mean, ~unit scale
-    F_ = segment_features(train + val, phon, sproj, dev, clip_style=cs,
+    F_ = segment_features(train + val + pval, phon, sproj, dev, clip_style=cs,
                           ext=(args.ext_feats, args.ext_key) if args.ext_feats else None)
     print(f'{len(train)} train / {len(val)} val; segment features in {time.time() - t0:.0f} s', flush=True)
     model = ProsodyLM(F_[train[0].utt][0].shape[1], n_codes, args.d, args.layers, args.hidden, ar=not args.no_ar, prefill=not args.no_prefill,
@@ -426,13 +440,14 @@ def main():
     dtarget, dinfo = None, None
     if args.delivery_dim:
         from sklearn.decomposition import PCA
-        clip = {it.utt: np.load(feat_dir[it.utt] / f'{it.utt}.npz')['style_s'].astype(np.float32) for it in train + val}
+        clip = {it.utt: np.load(feat_dir[it.utt] / f'{it.utt}.npz')['style_s'].astype(np.float32) for it in train + val + pval}
         pre = {u: int(u.rsplit('_p', 1)[1]) for u in clip}
-        mean_s = {p: np.mean([clip[it.utt] for it in train if pre[it.utt] == p], 0) for p in set(pre.values())}
+        fit = [it for it in train if it.utt in corpus_u] if args.style_fit == 'corpus' else train
+        mean_s = {p: np.mean([clip[it.utt] for it in fit if pre[it.utt] == p], 0) for p in set(pre.values())}
         dev_ = {u: clip[u] - mean_s[pre[u]] for u in clip}
-        pca = PCA(args.delivery_dim).fit(np.stack([dev_[it.utt] for it in train]))
+        pca = PCA(args.delivery_dim).fit(np.stack([dev_[it.utt] for it in fit]))
         Z = {u: pca.transform(v[None])[0] for u, v in dev_.items()}
-        zs = np.stack([Z[it.utt] for it in train]).std(0)
+        zs = np.stack([Z[it.utt] for it in fit]).std(0)
         dtarget = {u: (z / zs).astype(np.float32) for u, z in Z.items()}
         dinfo = {'components': pca.components_, 'mean': pca.mean_, 'z_std': zs, 'mean_s': mean_s,
                  'explained': pca.explained_variance_ratio_}
@@ -441,8 +456,10 @@ def main():
     crf = WordCRF(n_codes).to(dev) if args.crf else None
     params = list(model.parameters()) + (list(crf.parameters()) if crf is not None else [])
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.01)
-    tr_u = [it.utt for it in train]; va_u = [it.utt for it in val]
-    steps = args.epochs * ((len(tr_u) + args.batch - 1) // args.batch)
+    tr_u = [it.utt for it in train]; va_u = [it.utt for it in val]; pv_u = [it.utt for it in pval]
+    tr_c = [u for u in tr_u if u in corpus_u]
+    ep_u = lambda e: tr_c if args.distill_until and e > args.distill_until else tr_u
+    steps = sum((len(ep_u(e)) + args.batch - 1) // args.batch for e in range(1, args.epochs + 1))
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=steps, pct_start=0.05)
     rng = np.random.default_rng(0)
     log = open(out / 'log.jsonl', 'a')
@@ -450,7 +467,7 @@ def main():
     best = 1e9
     for epoch in range(1, args.epochs + 1):
         model.train(); te, tl, tn = time.time(), 0.0, 0
-        order = sorted(tr_u, key=lambda u: len(F_[u][1]))
+        order = sorted(ep_u(epoch), key=lambda u: len(F_[u][1]))
         bl = [order[i:i + args.batch] for i in range(0, len(order), args.batch)]
         rng.shuffle(bl)
         for us in bl:
@@ -477,37 +494,43 @@ def main():
             opt.zero_grad(set_to_none=True); loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0); opt.step(); sched.step()
             tl += loss.item(); tn += 1
-        model.eval(); vl, va, va5, vg, vn = 0.0, 0, 0, 0, 0
-        derr, dtot = 0.0, 0.0
-        pce, pacc, pn = 0.0, 0, 0
-        with torch.no_grad():
-            for i in range(0, len(va_u), args.batch):
-                us = va_u[i:i + args.batch]
-                x, y, lens, *yp = make_batch(us, F_, codes, dev, peaks)
-                lo, dv, pk = model(x, shifted(y, n_codes), lens, return_peak=True)
-                if pk is not None:
-                    mp = yp[0] >= 0
-                    pce += F.cross_entropy(pk[mp], yp[0][mp], reduction='sum').item()
-                    pacc += (pk.argmax(-1)[mp] == yp[0][mp]).sum().item(); pn += mp.sum().item()
-                if dv is not None:     # R2 of the reconstructed 128-d prosodic deviation (vs the ridge's 0.36)
-                    rec = (dv.cpu().numpy() * dinfo['z_std']) @ dinfo['components'] + dinfo['mean']
-                    tru = np.stack([np.load(w / 'render' / 'feat' / f'{u}.npz')['style_s'] - dinfo['mean_s'][int(u.rsplit('_p', 1)[1])] for u in us])
-                    derr += ((rec - tru) ** 2).sum(); dtot += ((tru - tru.mean(0) * 0) ** 2).sum()
-                m = y >= 0
-                vl += F.cross_entropy(lo[m], y[m], reduction='sum').item()
-                va += (lo.argmax(-1)[m] == y[m]).sum().item()
-                va5 += (lo.topk(5, -1).indices == y[..., None]).any(-1)[m].sum().item()
-                if crf is not None:                                                  # joint Viterbi
-                    E, tg, wm, idx = crf.words(lo, y)
-                    pv = crf.viterbi(E, wm)
-                    vg += sum((pv[i, :len(ix)] == y[i, ix]).sum().item() for i, ix in enumerate(idx))
-                else:
-                    vg += (model.decode(x, lens=lens)[m] == y[m]).sum().item()           # free-running greedy
-                vn += m.sum().item()
-        rec = {'epoch': epoch, 'sec': round(time.time() - te, 1), 'train_ce': round(tl / tn, 4), 'val_ce': round(vl / vn, 4),
-               'val_acc': round(va / vn, 4), 'val_top5': round(va5 / vn, 4), 'val_greedy_acc': round(vg / vn, 4),
-               **({'peak_ce': round(pce / pn, 4), 'peak_acc': round(pacc / pn, 4)} if pn else {}),
-               **({'delivery_r2': round(float(1 - derr / dtot), 3)} if dtot else {})}
+        model.eval()
+
+        def evaluate(uu):
+            vl, va, va5, vg, vn = 0.0, 0, 0, 0, 0
+            derr, dtot = 0.0, 0.0
+            pce, pacc, pn = 0.0, 0, 0
+            with torch.no_grad():
+                for i in range(0, len(uu), args.batch):
+                    us = uu[i:i + args.batch]
+                    x, y, lens, *yp = make_batch(us, F_, codes, dev, peaks)
+                    lo, dv, pk = model(x, shifted(y, n_codes), lens, return_peak=True)
+                    if pk is not None:
+                        mp = yp[0] >= 0
+                        pce += F.cross_entropy(pk[mp], yp[0][mp], reduction='sum').item()
+                        pacc += (pk.argmax(-1)[mp] == yp[0][mp]).sum().item(); pn += mp.sum().item()
+                    if dv is not None:     # R2 of the reconstructed 128-d deviation vs the preset mean (ridge ~0.36)
+                        rec_ = (dv.cpu().numpy() * dinfo['z_std']) @ dinfo['components'] + dinfo['mean']
+                        tru = np.stack([clip[u] - dinfo['mean_s'][int(u.rsplit('_p', 1)[1])] for u in us])
+                        derr += ((rec_ - tru) ** 2).sum(); dtot += (tru ** 2).sum()
+                    m = y >= 0
+                    vl += F.cross_entropy(lo[m], y[m], reduction='sum').item()
+                    va += (lo.argmax(-1)[m] == y[m]).sum().item()
+                    va5 += (lo.topk(5, -1).indices == y[..., None]).any(-1)[m].sum().item()
+                    if crf is not None:                                                  # joint Viterbi
+                        E, tg, wm, idx = crf.words(lo, y)
+                        pv = crf.viterbi(E, wm)
+                        vg += sum((pv[i, :len(ix)] == y[i, ix]).sum().item() for i, ix in enumerate(idx))
+                    else:
+                        vg += (model.decode(x, lens=lens)[m] == y[m]).sum().item()           # free-running greedy
+                    vn += m.sum().item()
+            return {'val_ce': round(vl / vn, 4), 'val_acc': round(va / vn, 4), 'val_top5': round(va5 / vn, 4),
+                    'val_greedy_acc': round(vg / vn, 4),
+                    **({'peak_ce': round(pce / pn, 4), 'peak_acc': round(pacc / pn, 4)} if pn else {}),
+                    **({'delivery_r2': round(float(1 - derr / dtot), 3)} if dtot else {})}
+
+        rec = {'epoch': epoch, 'sec': round(time.time() - te, 1), 'train_ce': round(tl / tn, 4), **evaluate(va_u),
+               **({f'prose_{k}': v for k, v in evaluate(pv_u).items()} if pv_u else {})}
         log.write(json.dumps(rec) + '\n'); log.flush()
         print(rec, flush=True)
         state = {'model': model.state_dict(), 'config': json.loads((out / 'config.json').read_text()), 'epoch': epoch, 'val': rec,
