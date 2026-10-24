@@ -80,6 +80,30 @@ class Block(nn.Module):
         return x + self.ffn(self.ln2(x))
 
 
+def rev(x, lens):
+    """reverse each sample's first lens[i] steps, padding stays at the end: [N, T, d]"""
+    N, T, _ = x.shape
+    t = torch.arange(T, device=x.device)[None].expand(N, T)
+    ln = torch.as_tensor(lens, device=x.device)[:, None]
+    idx = torch.where(t < ln, ln - 1 - t, t)
+    return x.gather(1, idx[..., None].expand_as(x))
+
+
+class BiBlock(Block):
+    """RWKV block with a second, backward time-mix (hybrid_bi): the forward recurrence tells each word how far it is
+    from the sentence start, the backward one how far from the end (where the phrase-final figures live); attention
+    in this model has no positional encoding, so order comes only from these."""
+
+    def __init__(self, d, hidden):
+        super().__init__(d, hidden)
+        self.att_b = TimeMix(d)
+
+    def forward(self, x, lens):
+        h = self.ln1(x)
+        x = x + self.att(h) + rev(self.att_b(rev(h, lens)), lens)
+        return x + self.ffn(self.ln2(x))
+
+
 class AttnBlock(nn.Module):
     """Bidirectional self-attention over the sentence's segments (HART, arXiv 2610.12883: interleaving attention with
     RWKV lets every position query the history directly instead of through the recurrent state's decay)."""
@@ -96,6 +120,31 @@ class AttnBlock(nn.Module):
         return x + self.ffn(self.ln2(x))
 
 
+class RelAttnBlock(AttnBlock):
+    """attn_rel, the conventional control: self-attention with a learned per-head bias on the clipped relative
+    distance (T5-style, +-REL words) supplying order, no recurrence"""
+    REL = 16
+
+    def __init__(self, d, hidden, heads=4):
+        super().__init__(d, hidden, heads)
+        self.heads = heads
+        self.bias = nn.Parameter(torch.zeros(heads, 2 * self.REL + 1))
+
+    def forward(self, x, pad=None):
+        N, T, _ = x.shape
+        r = torch.arange(T, device=x.device)
+        rel = (r[None] - r[:, None]).clamp(-self.REL, self.REL) + self.REL
+        mask = self.bias[:, rel]                                            # [heads, T, T]
+        if pad is not None:
+            mask = mask[None] + torch.where(pad, float('-inf'), 0.0)[:, None, None, :]
+            mask = mask.reshape(N * self.heads, T, T)
+        else:
+            mask = mask[None].expand(N, -1, -1, -1).reshape(N * self.heads, T, T)
+        h = self.ln1(x)
+        x = x + self.att(h, h, h, attn_mask=mask, need_weights=False)[0]
+        return x + self.ffn(self.ln2(x))
+
+
 class ProsodyLM(nn.Module):
     def __init__(self, in_dim, n_codes, d=128, layers=2, hidden=256, code_dim=32, ar=True, dropout=0.1, prefill=True,
                  arch='rwkv', delivery_dim=0, n_peak=0):
@@ -104,14 +153,18 @@ class ProsodyLM(nn.Module):
         # per-line style, then handed to F0Net's FiLM with the word codes
         self.deliv = nn.Linear(d, delivery_dim) if delivery_dim else None
         self.arch = arch
-        if arch == 'hybrid':           # non-autoregressive, whole sentence at once: RWKV and attention blocks 1:1
+        if arch in ('hybrid', 'hybrid_bi', 'attn_rel'):    # non-autoregressive, whole sentence at once
             ar, prefill = False, False
         self.n_codes, self.ar, self.prefill = n_codes, ar, prefill
         self.code = nn.Embedding(n_codes + 2, code_dim)           # + BOS, + PROMPT (prefill steps)
         self.inp = nn.Linear(in_dim + code_dim, d)
         self.ln0 = nn.LayerNorm(d)
-        self.blocks = nn.ModuleList((AttnBlock(d, hidden) if arch == 'hybrid' and i % 2 else Block(d, hidden))
-                                    for i in range(layers))
+        # hybrid: RWKV and attention 1:1; hybrid_bi: the RWKV blocks also run backward; attn_rel: attention only,
+        # with relative position bias (the conventional tiny transformer)
+        mk = {'hybrid': lambda i: AttnBlock(d, hidden) if i % 2 else Block(d, hidden),
+              'hybrid_bi': lambda i: AttnBlock(d, hidden) if i % 2 else BiBlock(d, hidden),
+              'attn_rel': lambda i: RelAttnBlock(d, hidden)}.get(arch, lambda i: Block(d, hidden))
+        self.blocks = nn.ModuleList(mk(i) for i in range(layers))
         self.ln_out = nn.LayerNorm(d)
         self.head = nn.Linear(d, n_codes)
         # settle_peak codebooks (prosody_codes): the word's upper-note bin from the same state, beside its settle level
@@ -136,12 +189,17 @@ class ProsodyLM(nn.Module):
             x = full
         x = self.ln0(x)
         pad = None
-        if self.arch == 'hybrid':
+        if self.arch in ('hybrid', 'hybrid_bi', 'attn_rel'):
             N, T = x.shape[:2]
             ln = torch.tensor(lens if lens is not None else [T] * N, device=x.device)
             pad = torch.arange(T, device=x.device)[None] >= ln[:, None]
         for b in self.blocks:
-            x = b(x, pad) if isinstance(b, AttnBlock) else b(x)
+            if isinstance(b, AttnBlock):
+                x = b(x, pad)
+            elif isinstance(b, BiBlock):
+                x = b(x, lens if lens is not None else [x.shape[1]] * x.shape[0])
+            else:
+                x = b(x)
         deliv = None
         if self.deliv is not None:
             N_ = x.shape[0]
@@ -310,7 +368,7 @@ def main():
                     '(not available at runtime; the student uses the preset centre) to test for a within-preset delivery latent')
     ap.add_argument('--pred-style', action='store_true', help="append the line's PREDICTED delivery (train_swapd.utterance_styles "
                     "'pred': ridge from mean phoneme-encoder features; runtime-available) in the --clip-style slot")
-    ap.add_argument('--arch', choices=['rwkv', 'hybrid'], default='rwkv', help='hybrid: RWKV + bidirectional attention 1:1, non-autoregressive')
+    ap.add_argument('--arch', choices=['rwkv', 'hybrid', 'hybrid_bi', 'attn_rel'], default='rwkv', help='hybrid: RWKV + bidirectional attention 1:1, non-autoregressive')
     ap.add_argument('--no-ar', action='store_true', help='ignore previous codes (independent per-word classifier, for comparison)')
     ap.add_argument('--ss', type=float, default=0.0, help='scheduled sampling: final fraction of previous codes replaced by the '
                     "model's own (sampled) picks from a teacher-forced first pass; ramps up linearly over training")
