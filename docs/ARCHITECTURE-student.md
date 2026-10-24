@@ -332,6 +332,28 @@ student:  phonemes + preset -> TCN (dilated convs) -> latent ~ d[:512]          
   1. hybrid (326k parameters);
   2. hybrid + a backward RWKV pass (392k; if it wins narrowly, also a widened hybrid at equal size);
   3. attention + relative position bias, no recurrence (310k): the conventional tiny transformer, as the control.
+
+  Result (best epoch each; 20 epochs, corpus + 150k prose):
+
+  | Arm | melody val CE | style R2 | upper-note CE | s / epoch |
+  | --- | --- | --- | --- | --- |
+  | **hybrid** | **2.237** | **0.435** | **0.659** | 456 |
+  | attention + relative positions | 2.243 | 0.414 | 0.661 | 190 |
+  | hybrid + backward pass | 2.248 | 0.410 | 0.668 | 774 |
+  | ridge (reference) | | ~0.36 | | |
+
+  The plain hybrid wins narrowly on all three. The backward pass was ahead at epoch 5 (2.250, the best there) but
+  overfit sooner with its 20% more parameters. Every arm's style R2 peaks by epoch 4-8 and then decays (to 0.22-0.29
+  by epoch 20) while melody CE holds: the prose drags the style head away from the corpus, as the earlier delivery
+  predictor found. Attention trains 2.4x faster per epoch.
+- **Fixing the style drift (the user: the prose is "a useful pair of training wheels for a model hungry for
+  data")**, three arms on the winner, all with the style coordinates (preset means, PCA) fit on the corpus and 2000
+  prose lines held out as a second validation set:
+  1. prose every epoch (`--style-fit corpus`);
+  2. training wheels: prose for epochs 1-14, then the corpus alone (`--distill-until 14`);
+  3. adaptive mix (the user: "modulate the split to equalize the losses"): per-domain, per-term loss weights,
+     w ~ exp(eta (L - best L) / best L) on 1000-line steering sets every 1000 steps (`--adaptive-mix`; group-DRO /
+     DoReMi-like).
 - **Then (agreed 2026-10-24), in order:**
   1. The winning sentence encoder, predicting s and feeding the melody model, durations and F0Net.
   2. **Learned word codes** (a VQ codebook) in place of the hand-designed level / upper note / snap. Our codes plus
