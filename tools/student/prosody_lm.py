@@ -98,7 +98,7 @@ class AttnBlock(nn.Module):
 
 class ProsodyLM(nn.Module):
     def __init__(self, in_dim, n_codes, d=128, layers=2, hidden=256, code_dim=32, ar=True, dropout=0.1, prefill=True,
-                 arch='rwkv', delivery_dim=0):
+                 arch='rwkv', delivery_dim=0, n_peak=0):
         super().__init__()
         # the sentence's delivery read from the state after prefill (the user's idea): supervised with the teacher's
         # per-line style, then handed to F0Net's FiLM with the word codes
@@ -114,9 +114,11 @@ class ProsodyLM(nn.Module):
                                     for i in range(layers))
         self.ln_out = nn.LayerNorm(d)
         self.head = nn.Linear(d, n_codes)
+        # settle_peak codebooks (prosody_codes): the word's upper-note bin from the same state, beside its settle level
+        self.peak = nn.Linear(d, n_peak) if n_peak else None
         self.drop = nn.Dropout(dropout)
 
-    def forward(self, feats, prev, lens=None, return_delivery=False):   # [N, T, in_dim], [N, T] previous codes (BOS first)
+    def forward(self, feats, prev, lens=None, return_delivery=False, return_peak=False):   # [N, T, in_dim], [N, T] previous codes (BOS first)
         """With prefill (default), the state first reads every segment of the sentence (PROMPT in the code slot),
         then decodes from word 1: the plan for the whole sentence (how it ends: question, exclamation, a list
         resolving) is in the state before the first pick. The freshest part of the state is the sentence end."""
@@ -151,7 +153,10 @@ class ProsodyLM(nn.Module):
             deliv = self.deliv(self.ln_out(pooled))
         if self.prefill:
             x = torch.stack([x[i, n:n + T] for i, n in enumerate(lens)])
-        lo = self.head(self.ln_out(x))
+        h = self.ln_out(x)
+        lo = self.head(h)
+        if return_peak:
+            return lo, deliv, (self.peak(h) if self.peak is not None else None)
         return (lo, deliv) if return_delivery else lo
 
     @torch.no_grad()
@@ -256,10 +261,11 @@ class WordCRF(nn.Module):
         return out
 
 
-def make_batch(utts, F_, codes, device):
+def make_batch(utts, F_, codes, device, peaks=None):
     T = max(len(F_[u][1]) for u in utts)
     D = next(iter(F_.values()))[0].shape[1]
     x = torch.zeros(len(utts), T, D); y = torch.full((len(utts), T), -100, dtype=torch.long)
+    yp = torch.full((len(utts), T), -100, dtype=torch.long)
     for i, u in enumerate(utts):
         f, segs = F_[u]
         x[i, :len(f)] = torch.from_numpy(f)
@@ -267,6 +273,10 @@ def make_batch(utts, F_, codes, device):
         for k, (a, b, word) in enumerate(segs):
             if word:                       # separators are always BREAK (0): not scored; shifted() feeds them as 0
                 y[i, k] = int(tc[a])
+                if peaks is not None and peaks[u][a] >= 0:
+                    yp[i, k] = int(peaks[u][a])
+    if peaks is not None:
+        return x.to(device), y.to(device), [len(F_[u][1]) for u in utts], yp.to(device)
     return x.to(device), y.to(device), [len(F_[u][1]) for u in utts]
 
 
@@ -310,6 +320,7 @@ def main():
     dev = torch.device(args.device)
     cb = pickle.load(open(Path(args.codes).expanduser(), 'rb'))
     codes, n_codes = cb['token_codes'], FIRST + cb['k']
+    peaks, n_peak = (cb['token_shapes'], cb['n_shapes']) if cb.get('peak_mode') else (None, 0)
     c1, phon, _, sproj = load_stage1(args.stage1)
     phon, sproj = phon.to(dev).eval(), sproj.to(dev).eval()
     w = Path(args.work); keep = Path(c1['out']) / 'keep_all.txt'
@@ -339,7 +350,7 @@ def main():
     F_ = segment_features(train + val, phon, sproj, dev, clip_style=cs)
     print(f'{len(train)} train / {len(val)} val; segment features in {time.time() - t0:.0f} s', flush=True)
     model = ProsodyLM(F_[train[0].utt][0].shape[1], n_codes, args.d, args.layers, args.hidden, ar=not args.no_ar, prefill=not args.no_prefill,
-                      arch=args.arch, delivery_dim=args.delivery_dim).to(dev)
+                      arch=args.arch, delivery_dim=args.delivery_dim, n_peak=n_peak).to(dev)
     dtarget, dinfo = None, None
     if args.delivery_dim:
         from sklearn.decomposition import PCA
@@ -363,7 +374,7 @@ def main():
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=steps, pct_start=0.05)
     rng = np.random.default_rng(0)
     log = open(out / 'log.jsonl', 'a')
-    (out / 'config.json').write_text(json.dumps({**vars(args), 'n_codes': n_codes, 'in_dim': F_[train[0].utt][0].shape[1]}, indent=1))
+    (out / 'config.json').write_text(json.dumps({**vars(args), 'n_codes': n_codes, 'n_peak': n_peak, 'in_dim': F_[train[0].utt][0].shape[1]}, indent=1))
     best = 1e9
     for epoch in range(1, args.epochs + 1):
         model.train(); te, tl, tn = time.time(), 0.0, 0
@@ -371,7 +382,7 @@ def main():
         bl = [order[i:i + args.batch] for i in range(0, len(order), args.batch)]
         rng.shuffle(bl)
         for us in bl:
-            x, y, lens = make_batch(us, F_, codes, dev)
+            x, y, lens, *yp = make_batch(us, F_, codes, dev, peaks)
             prev = shifted(y, n_codes)
             frac = args.ss * min(1.0, (epoch - 1 + tn / len(bl)) / max(1, args.epochs * 0.7))
             if frac > 0 and model.ar:          # exposure bias: free-running picks drifted (16.7% teacher-fed vs 8.4%)
@@ -380,12 +391,14 @@ def main():
                 own_prev = shifted(torch.where(y >= 0, own, y), n_codes)
                 swap = (torch.rand_like(prev, dtype=torch.float) < frac) & (prev != n_codes)
                 prev = torch.where(swap, own_prev, prev)
-            lo, dv = model(x, prev, lens, return_delivery=True)
+            lo, dv, pk = model(x, prev, lens, return_peak=True)
             if crf is not None:
                 E, tg, wm, _ = crf.words(lo, y)
                 loss = crf.nll(E, tg, wm)
             else:
                 loss = F.cross_entropy(lo.reshape(-1, n_codes), y.reshape(-1), ignore_index=-100)
+            if pk is not None:
+                loss = loss + F.cross_entropy(pk.reshape(-1, n_peak), yp[0].reshape(-1), ignore_index=-100)
             if dv is not None:
                 dt = torch.from_numpy(np.stack([dtarget[u] for u in us])).to(dev)
                 loss = loss + args.delivery_w * F.mse_loss(dv, dt)
@@ -394,11 +407,16 @@ def main():
             tl += loss.item(); tn += 1
         model.eval(); vl, va, va5, vg, vn = 0.0, 0, 0, 0, 0
         derr, dtot = 0.0, 0.0
+        pce, pacc, pn = 0.0, 0, 0
         with torch.no_grad():
             for i in range(0, len(va_u), args.batch):
                 us = va_u[i:i + args.batch]
-                x, y, lens = make_batch(us, F_, codes, dev)
-                lo, dv = model(x, shifted(y, n_codes), lens, return_delivery=True)
+                x, y, lens, *yp = make_batch(us, F_, codes, dev, peaks)
+                lo, dv, pk = model(x, shifted(y, n_codes), lens, return_peak=True)
+                if pk is not None:
+                    mp = yp[0] >= 0
+                    pce += F.cross_entropy(pk[mp], yp[0][mp], reduction='sum').item()
+                    pacc += (pk.argmax(-1)[mp] == yp[0][mp]).sum().item(); pn += mp.sum().item()
                 if dv is not None:     # R2 of the reconstructed 128-d prosodic deviation (vs the ridge's 0.36)
                     rec = (dv.cpu().numpy() * dinfo['z_std']) @ dinfo['components'] + dinfo['mean']
                     tru = np.stack([np.load(w / 'render' / 'feat' / f'{u}.npz')['style_s'] - dinfo['mean_s'][int(u.rsplit('_p', 1)[1])] for u in us])
@@ -416,6 +434,7 @@ def main():
                 vn += m.sum().item()
         rec = {'epoch': epoch, 'sec': round(time.time() - te, 1), 'train_ce': round(tl / tn, 4), 'val_ce': round(vl / vn, 4),
                'val_acc': round(va / vn, 4), 'val_top5': round(va5 / vn, 4), 'val_greedy_acc': round(vg / vn, 4),
+               **({'peak_ce': round(pce / pn, 4), 'peak_acc': round(pacc / pn, 4)} if pn else {}),
                **({'delivery_r2': round(float(1 - derr / dtot), 3)} if dtot else {})}
         log.write(json.dumps(rec) + '\n'); log.flush()
         print(rec, flush=True)

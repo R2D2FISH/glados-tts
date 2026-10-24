@@ -57,7 +57,7 @@ class Melody:
         c = ck['config']
         self.lm = ProsodyLM(c['in_dim'], c['n_codes'], c['d'], c['layers'], c['hidden'], ar=not c['no_ar'],
                             prefill=not c.get('no_prefill', False), arch=c.get('arch', 'rwkv'),
-                            delivery_dim=c.get('delivery_dim', 0)).to(device).eval()
+                            delivery_dim=c.get('delivery_dim', 0), n_peak=c.get('n_peak', 0)).to(device).eval()
         self.lm.load_state_dict(ck['model'])
         self.crf = None
         if ck.get('crf'):
@@ -85,11 +85,24 @@ class Melody:
         tc = np.zeros(len(tokens), np.int64)
         for (a, b, w), c in zip(segs, seg_codes):
             tc[a:b] = c if w else 0
+        tp = None
+        if self.lm.peak is not None:   # settle_peak codebook: the word's upper-note bin, one-hot after the level channels
+            _, _, pk = self.lm(x, torch.full((1, len(segs)), self.lm.n_codes, dtype=torch.long, device=x.device), [len(segs)], return_peak=True)
+            pk = pk[0].argmax(-1).cpu().numpy()
+            tp = np.full(len(tokens), -1, np.int64)
+            for (a, b, w), q in zip(segs, pk):
+                if w and tc[a] >= FIRST:
+                    tp[a:b] = q
         c = torch.from_numpy(np.repeat(tc, frames)).to(self.device)[None]
         word = (c >= FIRST).float()
         lvl = ((c - FIRST).float() * self.cb['bin'] - self.cb['range']) / 600 * word
         self.last = tc
-        return CODE_GAIN * torch.stack([lvl, word, (c == 0).float()], 1)
+        ch = torch.stack([lvl, word, (c == 0).float()], 1)
+        if tp is not None:
+            s_ = torch.from_numpy(np.repeat(tp, frames)).to(self.device)[None]
+            oh = torch.nn.functional.one_hot(s_.clamp(min=0), self.cb['n_shapes']).float() * (s_ >= 0).float()[..., None]
+            ch = torch.cat([ch, oh.transpose(1, 2)], 1)
+        return CODE_GAIN * ch
 
 
 @torch.no_grad()
