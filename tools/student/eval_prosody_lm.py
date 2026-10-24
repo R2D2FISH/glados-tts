@@ -86,7 +86,7 @@ def main():
         m = ProsodyLM(cfg['in_dim'], cfg['n_codes'], cfg['d'], cfg['layers'], cfg['hidden'], ar=not cfg['no_ar'],
                       prefill=not cfg.get('no_prefill', False), arch=cfg.get('arch', 'rwkv'),
                       delivery_dim=cfg.get('delivery_dim', 0), n_peak=cfg.get('n_peak', 0),
-                      n_dcodes=cfg.get('n_dcodes', 0)).to(dev).eval()
+                      n_dcodes=cfg.get('n_dcodes', 0), dcode_hier=cfg.get('dcode_hier')).to(dev).eval()
         m.load_state_dict(ck['model'])
         crf = None
         if ck.get('crf'):

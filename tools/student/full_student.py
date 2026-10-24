@@ -51,14 +51,14 @@ class Melody:
     """prosody_lm picks a 50-cent level per word from the text (and the student's own durations); the result goes to a
     level-conditioned F0Net (train_swapd --codes) as its code channels, the way it trained on the teacher's levels."""
 
-    def __init__(self, lm_ckpt, codebook, device, temperature=0.0, dcode_temp=0.0, dcode=None):
+    def __init__(self, lm_ckpt, codebook, device, temperature=0.0, dcode_temp=0.0, dcode=None, fine_temp=1.0):
         from tools.student.prosody_lm import ProsodyLM
         ck = torch.load(Path(lm_ckpt).expanduser(), map_location=device, weights_only=False)
         c = ck['config']
         self.lm = ProsodyLM(c['in_dim'], c['n_codes'], c['d'], c['layers'], c['hidden'], ar=not c['no_ar'],
                             prefill=not c.get('no_prefill', False), arch=c.get('arch', 'rwkv'),
                             delivery_dim=c.get('delivery_dim', 0), n_peak=c.get('n_peak', 0),
-                            n_dcodes=c.get('n_dcodes', 0)).to(device).eval()
+                            n_dcodes=c.get('n_dcodes', 0), dcode_hier=c.get('dcode_hier')).to(device).eval()
         self.lm.load_state_dict(ck['model'])
         self.crf = None
         if ck.get('crf'):
@@ -67,7 +67,7 @@ class Melody:
         self.cb, self.device, self.temperature = codebook, device, temperature
         # delivery codes: commit to one reading per line, the top mode (dcode_temp 0) or one sampled with a seed from
         # the text (deterministic); `dcode` forces a mode (listening tests)
-        self.dcode_temp, self.dcode_force, self.last_dcode = dcode_temp, dcode, None
+        self.dcode_temp, self.dcode_force, self.last_dcode, self.fine_temp = dcode_temp, dcode, None, fine_temp
 
     def __call__(self, tokens, frames, feats, s_frame):
         from tools.student.prosody_codes import FIRST
@@ -91,7 +91,7 @@ class Melody:
                     dc = torch.tensor([self.dcode_force], device=x.device)
                 else:
                     g = torch.Generator(device=x.device).manual_seed(int(np.asarray(tokens).sum() * 7919 + len(tokens)))
-                    dc = self.lm.pick_dcode(x, [len(segs)], self.dcode_temp, g)
+                    dc = self.lm.pick_dcode(x, [len(segs)], self.dcode_temp, g, self.fine_temp)
                 self.last_dcode = int(dc[0])
             seg_codes = self.lm.decode(x, self.temperature, None, [len(segs)], dcode=dc)[0].cpu().numpy()
         tc = np.zeros(len(tokens), np.int64)

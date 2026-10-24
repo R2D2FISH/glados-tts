@@ -13,6 +13,10 @@ the corpus val lines' deviation the centroid explains (R2, the delivery_r2 defin
 
     python -m tools.student.delivery_codes --k 16 64 --out ~/hdd/machine-learning/tts/student/deliv_codes
 writes <out>_k<K>.pkl: {'k', 'code': {utt: int}, 'centroids' [K, 128] (deviation space), 'mean_s', 'pca'}
+
+--hier C F (delivery_k_sweep.py, 2026-10-24: k-means boundaries are stable up to 8 modes (ARI 0.99) and arbitrary
+past 16; inside 8 coarse modes a 4-way split still holds +0.37 nats the text predicts): C coarse modes, F sub-modes
+k-means'd inside each; leaf code = coarse * F + fine, written to <out>_h<C>x<F>.pkl with 'hier': (C, F).
 """
 import argparse
 import json
@@ -30,6 +34,7 @@ def main():
     ap.add_argument('--work', default='corpus_work')
     ap.add_argument('--distill-manifest', default='distill_books_all')
     ap.add_argument('--pcs', type=int, default=32)
+    ap.add_argument('--hier', type=int, nargs=2, metavar=('C', 'F'), help='hierarchical codes instead of --k')
     args = ap.parse_args()
     from sklearn.cluster import KMeans
     from sklearn.decomposition import PCA
@@ -55,6 +60,29 @@ def main():
     print(f'top {args.pcs} PCs hold {pca.explained_variance_ratio_.sum():.2f} of the corpus deviation variance', flush=True)
     Z = {u: pca.transform(dev[u][None])[0] for u in s}
     allu = list(s)
+    if args.hier:
+        C, Fn = args.hier
+        km = KMeans(C, n_init=8, random_state=0).fit(np.stack([Z[u] for u in tr]))
+        coarse = dict(zip(allu, km.predict(np.stack([Z[u] for u in allu])).astype(int).tolist()))
+        code, cents = {}, np.zeros((C * Fn, args.pcs), np.float32)
+        for c in range(C):
+            mem = [u for u in tr if coarse[u] == c]
+            sub = KMeans(Fn, n_init=8, random_state=0).fit(np.stack([Z[u] for u in mem]))
+            cents[c * Fn:(c + 1) * Fn] = sub.cluster_centers_
+            ua = [u for u in allu if coarse[u] == c]
+            for u, f in zip(ua, sub.predict(np.stack([Z[u] for u in ua]))):
+                code[u] = c * Fn + int(f)
+        cent = pca.inverse_transform(cents)
+        yva = np.stack([dev[u] for u in va])
+        r2 = 1 - ((cent[[code[u] for u in va]] - yva) ** 2).sum() / (yva ** 2).sum()
+        size = np.bincount([code[u] for u in tr], minlength=C * Fn)
+        print(f'hier {C}x{Fn}: leaf centroid R2 {r2:.3f} on val; corpus leaf sizes min/median/max {size.min()}/'
+              f'{int(np.median(size))}/{size.max()}', flush=True)
+        with open(f'{Path(args.out).expanduser()}_h{C}x{Fn}.pkl', 'wb') as f:
+            pickle.dump({'k': C * Fn, 'hier': (C, Fn), 'code': code, 'centroids': cent.astype(np.float32),
+                         'mean_s': mean_s, 'pca': (pca.components_, pca.mean_), 'r2_val': float(r2)}, f)
+        print(f'  -> {args.out}_h{C}x{Fn}.pkl', flush=True)
+        return
     for K in args.k:
         km = KMeans(K, n_init=8, random_state=0).fit(np.stack([Z[u] for u in tr]))
         lab = km.predict(np.stack([Z[u] for u in allu]))
