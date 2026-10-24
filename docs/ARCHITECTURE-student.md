@@ -1,0 +1,268 @@
+# GLaDOS student TTS: architecture and training
+
+As of 2026-10-23. A description of the system as it now stands, end to end, and of how each part is trained.
+`docs/SPEC.md` holds the original targets and hard constraints; `docs/HANDOFF-student.md` is the dated lab notebook
+(every number here comes from it). Code: `tools/student/`.
+
+## 1. What the student is
+
+A small text-to-speech model that sounds like our StyleTTS2 GLaDOS fine-tune (the *teacher*), runs on a
+Raspberry Pi 5 with headroom, and stays legal on a Kendryte K210 (Sipeed Maix Dock) by construction. It keeps
+StyleTTS's explicit interfaces: phoneme durations, a pitch/voicing/energy contour, and a decoder that turns
+those into sound. Everything recurrent or attention-based lives at phoneme or word rate, on the CPU; everything
+at frame rate is a plain stack of k3/k1 convolutions that the K210's KPU can run in int8.
+
+Two variants share one architecture:
+
+| | Pi 5 | K210 |
+| --- | --- | --- |
+| Sample rate / hop | 24 kHz / 256 (~94 frames/s) | 16 kHz / 128 (125 frames/s) |
+| FFT | 512 | 512 (the FFT unit's size) |
+| Frame-rate nets | fp32 (int8 later if needed) | int8 on the KPU, our own compiler |
+| Everything else | CPU, float | CPU (RISC-V, 400 MHz), float; iSTFT on the FFT unit |
+
+Delivery is chosen per message from five **presets** (sarcasm, announcer, deadpan, taunt, rant): k-means centres
+of the teacher's prosodic style space, measured on the real game lines. Announcer is the Portal 1 cluster. The
+agent or navigation layer tags each message with a preset.
+
+## 2. Runtime pipeline
+
+```
+text --espeak-ng--> phoneme ids                                   (Pi: espeak-ng; K210: lexicon + tiny G2P)
+preset --> StyleProj (CPU, once per utterance) --> phoneme offset, 16 style channels, FiLM coefficients
+                                                   (FiLM is folded into the weights per preset at export)
+PHONEME / WORD RATE, CPU
+  phonemes + offset --> PhonemeNet --> encoder features [192 x L], log-durations
+  durations --> length regulator (integer repeat) + frame position channels
+  per-word features --> melody model --> one pitch level per word (50-cent bins around the preset's median)
+FRAME RATE
+  aligned features + style + position + word-level channels --> F0Net (KPU) --> log-F0, voicing, energy
+  --> F0 prep (CPU float: hard voicing, pitch interpolated over gaps, smoothing)
+  aligned features + prepared F0/voicing/energy --> DecoderNet (KPU) --> 384 feature channels
+  --> SpectralHead (CPU float) --> per bin: log-magnitude, phase correction, aperiodicity gate
+  --> harmonic-plus-noise synthesis + iSTFT (CPU; FFT unit on the K210) --> audio
+```
+
+The split points are deliberate. The accelerator only produces smooth, perceptually scaled features (log-F0,
+log-magnitude, conv features); anything precision-critical (pitch smoothing, the spectral projection, phase,
+overlap-add) runs in float on the CPU. That is the *int8 output strategy* of SPEC.md, and it is why F0Net and
+DecoderNet are separate networks with a CPU stage between them.
+
+## 3. Modules
+
+### 3.1 Front end and presets
+- **Phonemes:** espeak-ng IPA, exactly as the teacher was trained (`tools/corpus/frontend.py`), 178-symbol table.
+  Hawaiian place names have their own rules (ʻokina as a word break, stress tables, duration shaping). The K210
+  will use a compressed lexicon plus a small G2P model (deep-phonemizer, ~99% held-out word accuracy).
+- **Presets:** each is a fixed 256-d teacher style vector (128 acoustic + 128 prosodic). The acoustic half is the
+  same for every preset (timbre frozen to the reference voice); the presets differ in the prosodic half.
+
+### 3.2 StyleProj (CPU, once per utterance)
+A small MLP from the 256-d style to (a) an additive offset on PhonemeNet's embeddings, (b) 16 constant
+frame-rate channels fed to F0Net's input, and (c) FiLM scales and shifts for PhonemeNet's duration branch and
+every F0Net block. All FiLM heads are zero-initialized, so FiLM fine-tunes start at the identity. On the device,
+FiLM folds into the conv weights per preset (exact to 1e-5): one compiled F0Net per preset, zero runtime cost.
+843k parameters, almost all of them FiLM heads; none ship (only their per-preset outputs do).
+
+### 3.3 PhonemeNet (CPU, phoneme rate)
+Embedding (192) -> 6 residual conv-k3 blocks -> 1-layer BiLSTM (residual) -> encoder features. A duration branch
+(3 conv-k3 blocks at 128 channels, preset FiLM) predicts log-durations. 1.1M parameters. At ~10-15 phonemes per
+second of speech it is cheap on both targets. The BiLSTM is the only whole-sentence context the frame-rate nets
+get, so it carries much of the prosody.
+
+### 3.4 Length regulator and position channels (CPU)
+Predicted durations are rounded cumulatively to integer frames, and encoder features are repeated per frame.
+Four **position channels** tell F0Net where each frame sits: its position in the phoneme, the phoneme's log
+length, and its position in the word and in the phrase (spaces and punctuation close a word, punctuation closes
+a phrase). These replaced per-utterance noise inputs, which only produced "wiggly" pitch.
+
+### 3.5 Melody model (CPU, word rate)
+GLaDOS's pitch moves in discrete notes joined by glides, so the melody is planned at word level and the contour
+inside words is left to F0Net.
+
+- **Input per segment** (word or separator): PhonemeNet features averaged over its phonemes, the preset's style
+  channels, log segment length and a word flag (210-d).
+- **Network:** "hybrid": 2 blocks, one RWKV-4 block (token shift, decaying WKV recurrence, squared-ReLU channel mix)
+  and one bidirectional attention block, d 128, hidden 256. 321k parameters. Non-autoregressive: the whole sentence
+  at once, no drift.
+- **Output:** a class per word, the word's median pitch in 50-cent bins relative to the preset's median (49 bins;
+  medians 152-168 Hz). Decoding is the argmax.
+- **Why classes, not regression:** the teacher's alternatives average out under L1 or L2 to a flat, hedged melody;
+  a classifier commits to one pattern.
+
+The chosen level reaches F0Net as three channels on every frame: the level in units of 600 cents, a word flag, and
+a separator flag (x10 gain, so a low-LR fine-tune can pick them up).
+
+### 3.6 F0Net (KPU, frame rate)
+1x1 input projection (192 features + 16 style + 4 position + 3 word-level channels = 215) -> 4 RepDW blocks at
+128 channels with preset FiLM -> 1x1 to (log-F0, voicing logit, energy). 100k parameters, 117 KB compiled.
+Receptive field 9 frames. Bit-exact on the board, 1.7-3.8 ms per utterance.
+
+### 3.7 F0 prep (CPU float)
+`decoder_f0e`: voicing becomes a hard +-4 logit, log-F0 is interpolated across unvoiced frames (F0Net's values
+there mean nothing), then `smooth_f0` (7-tap Hann on log-F0, 5-frame moving average on voicing). The decoder was
+trained on teacher contours prepared the same way; feeding it F0Net's soft voicing made voiced speech breathy. A
++45-cent offset is a stopgap for the decoder rendering slightly flat, until the runtime-input fine-tune (5.6).
+
+### 3.8 DecoderNet (KPU, frame rate)
+1x1 input projection -> 16 RepDW blocks at 384 channels. Each RepDW block trains as
+`act(BN(dw3 x) + BN(dw1 x) + BN(x))` then `act(BN(pw x) + BN(x))` and folds at export into one depthwise k3 plus
+one pointwise 1x1, with no adds (the KPU runs plain chains). 2.47M parameters deployed (~2.5 MB int8), receptive
+field 33 frames (~350 ms at 24 kHz), an estimated ~120 ms of KPU time per 730 frames. It ends at its last int8 feature layer.
+Optional preset FiLM exists (`--dec-film`) but did not fix what it targeted (6.2) and is off.
+
+### 3.9 Spectral head and harmonic-plus-noise synthesis (CPU float) -- new, under test
+The head is a float 1x1 projection from the decoder's 384 channels. Per frequency bin (257) it outputs a
+log-magnitude **M**, a phase correction **r** (a cos/sin pair, normalized), and an aperiodicity gate **a**.
+
+A **harmonic source** is built from the prepared F0: a band-limited sum of every harmonic of F0 below 0.95 x
+Nyquist at unit amplitude, times voicing, in closed form (3 sines per sample). Its STFT **S** on the decoder's own
+frames supplies the phase. Per bin:
+
+```
+c = |S| / (|S| + 1)            source presence: ~0 in unvoiced frames and far from any harmonic
+h = (1 - a) * c                harmonic share
+Y = M * ( sqrt(h) * r * S/|S|  +  sqrt(1 - h) * u )      u = random unit phasors
+```
+
+then iSTFT with overlap-add. Voiced harmonics keep the source's frame-to-frame phase coherence; unvoiced frames
+come out as noise at the predicted magnitude; the gate sets how noisy each band is.
+
+**Why:** both of StyleTTS2's decoders get an F0-driven source like this (SineGen). The previous head predicted raw
+phase per frame at hop 256, and its frame-to-frame phase errors became noise between harmonics: about 0.8 dB of
+extra aperiodicity at 2.5-5 kHz on every preset. That was the "grit, less body" the user heard, most of all on
+announcer, the teacher's purest preset. Checks so far: teacher magnitudes with source phase come out purer than the
+teacher (2.5-5 kHz aperiodicity -9.8 to -11.8 dB vs -7.4), so the source sits on the right harmonics. The current
+decoder with the new head, before any training, is already as pure as the teacher (-7.9 dB). The fine-tune
+(`run_hn.sh`) is queued.
+
+Device cost: 3 sines per sample, one extra FFT per frame and random phasors. The head grows from 297k to 396k float
+weights.
+
+### 3.10 Sizes and placement
+
+| Module | Parameters | Pi 5 | K210 |
+| --- | --- | --- | --- |
+| PhonemeNet | 1.10M | CPU | CPU (needs int8/fp16 weights to fit SRAM) |
+| Melody model | 0.32M | CPU | CPU |
+| F0Net | 0.10M | CPU | KPU, one compiled net per preset |
+| DecoderNet | 2.47M | CPU | KPU (per-preset only if decoder FiLM returns) |
+| SpectralHead (hn) | 0.40M | CPU | CPU, float |
+| Source, F0 prep, iSTFT | -- | CPU | CPU + FFT unit |
+
+## 4. Deployment
+
+- **Export:** fold BatchNorm and the RepDW branches into plain convs, fold each preset's FiLM and style channels,
+  then compile.
+- **K210:** our own KPU compiler (`tools/k210/kpu.py`): per-channel symmetric int8 weights, cross-layer
+  equalization, per-layer empirical bias correction (without them int8 F0 was 100-650 cents off; with them 14-21
+  cents RMSE vs float). Time is folded into rows with halos so long utterances fit the KPU's 2-D layout. The
+  firmware is bare-metal Rust (`glados-k210`), with all bulk I/O by DMA; models load from the SD card.
+- **Pi:** the same graph in a CPU engine, synthesized in overlapping chunks (every frame-rate net has a bounded
+  receptive field).
+
+## 5. Training and distillation
+
+### 5.1 The teacher and the data
+- **Teacher:** StyleTTS2 GLaDOS fine-tune, epoch 80, espeak-ng front end, timbre frozen to the reference
+  (alpha 0), prosody text-driven (beta 0.7).
+- **Preset corpus (audio):** 31,952 lines rendered with each preset's style centre and fixed noise seed, filtered by
+  Whisper CER, speaking rate, pitch level and spread, speaker similarity and pauses: 28,352 kept, 42.2 h. 476 lines
+  held out for evaluation (432 after filtering). Each render stores tokens, durations, F0, energy and the style
+  vectors used, next to the 24 kHz audio.
+- **Prosody-only distillation (no audio):** 150,239 lines of public-domain books (Gutenberg) through the teacher's
+  front half only: durations, F0, energy and style. Cheap enough to render in bulk, and the melody model's main
+  data source.
+
+Everything is distilled, not learned from the real game audio: the student learns the teacher's function, so the
+amount of data is limited only by render time.
+
+### 5.2 Stage 1: duration and contour predictors
+PhonemeNet, StyleProj and F0Net, trained against the teacher's targets with the preset as input: L1 on
+log-duration, L1 on log-F0 over voiced frames, BCE on voicing, L1 on energy, plus a multi-lag log-F0 difference
+loss (lags 1/3/9) for shape. Dropout 0.2, weight decay 1e-2, preset FiLM, position channels. Held out: log-duration
+error 0.113 (best run), F0 about 205 cents, voicing 97.5%. On its own, F0Net's melody is flat (pitch spread ~0.72 of the
+teacher's), which motivates the melody model.
+
+### 5.3 Melody: word levels and the level-conditioned F0Net
+1. **Codes:** each word's teacher pitch is quantized to its 50-cent bin around the preset's median
+   (`prosody_codes --mode level`); 3.1M voiced words over the corpus plus distillation lines.
+2. **Level-conditioned F0Net** (`train_swapd --codes`): F0Net fine-tuned with the teacher's word levels as input
+   channels, so it learns to draw a contour through given notes.
+3. **Melody model:** trained with cross-entropy on the codes. At runtime its predictions replace the teacher's.
+
+Data is the lever here, not size (measured against the teacher; pattern correlation / move direction / error
+after removing each line's offset):
+
+| Melody model | corr | direction | error |
+| --- | --- | --- | --- |
+| F0Net alone (stretched) | 0.86 | 0.75 | 89 c |
+| hybrid, corpus only | 0.85 | 0.74 | 87 c |
+| + 60k distillation lines | 0.87 | 0.76 | 81 c |
+| **+ 150k distillation lines** | **0.89** | **0.77** | **76 c** |
+| same, 7x larger model | 0.88 | 0.77 | 78 c |
+| teacher vs itself (0.9x vs 1.0x speed renders) | 0.92 | 0.82 | 65 c |
+
+The large model peaks early and then memorizes, as Chinchilla-style scaling predicts at ~1.3 words per parameter
+per epoch; the small one sees ~10.
+
+### 5.4 Stage 2: decoder on teacher features
+DecoderNet and the head are trained with **teacher forcing**: the frozen stage-1 PhonemeNet's features at the
+teacher's durations, plus the teacher's F0 and voicing prepared exactly as at runtime (3.7).
+
+- **Losses:** log-mel L1 at three resolutions (FFT 512/1024/2048) x15, least-squares GAN with multi-period
+  (2/3/5/7/11) and multi-resolution discriminators (41M parameters, training only), feature matching x2.
+- **Schedule:** 1 s crops, batch 16, lr 2e-4 halving every 100k steps.
+- **Growth:** 256x12 to 100k steps, then widened and deepened to 384x16 (Net2Net-style, function-preserving) and
+  trained to 200k.
+- **Student energy fine-tune:** 80% of clips get F0Net's predicted energy instead of the teacher's measured energy
+  (30k steps, lr 5e-5; best at 20k). The measured contour carries recording detail no predictor has, and the decoder
+  had learned to read voice quality off it, so with predicted energy it sounded dry. Pitch and voicing stay the
+  teacher's, so the decoder never learns to ignore its pitch input.
+- **K210 variant:** the same decoder, fine-tuned at 16 kHz / hop 128 from the 24 kHz weights (100k steps).
+- **Harmonic-plus-noise head:** fine-tuned from the 24 kHz student-energy decoder (30k steps, lr 1e-4).
+
+### 5.5 What didn't work, and what it taught
+- **Whole-contour GAN on F0Net:** pitch spread reached the teacher's, but the user heard noise-driven wavers ("being
+  chased by the adversary"). The preset teacher is deterministic, so the noise had nothing to model.
+- **Per-frame swap discriminator for energy:** it only ever learned pitch. Energy error is a decoder-input
+  mismatch, not a GAN problem (fixed by 5.4's student-energy fine-tune).
+- **Autoregressive melody models** drift when free-running (corr 0.76); scheduled sampling didn't fix it.
+  Nearest-neighbour melody retrieval put moves on the wrong words (corr 0.50).
+- **Per-line delivery:** the teacher's per-line style variation is real (given the clip's own style, the melody
+  model reaches corr 0.90), but it is only weakly predictable from text (R2 0.41), and prose distillation lines
+  don't help predict it. Not used at runtime yet.
+- **Decoder preset FiLM for grit:** the excess noise is the same on every preset, so per-preset scaling can't
+  remove it; this pointed to the phase mechanism (3.9).
+- **bf16 on the GeForce 3090:** slower for this depthwise-heavy model, and it made a GAN run go NaN.
+
+### 5.6 Remaining steps
+1. **Validate the harmonic-plus-noise head:** voice_quality at 5k/10k (target: announcer 2.5-5 kHz aperiodicity from
+   -5.7 toward the teacher's -6.7, mel loss recovering), then listening. If it holds, port it to the K210 variant.
+2. **Decoder fine-tune on its runtime inputs:** the full student front end at teacher durations (its own melody, F0
+   and energy), with targets re-rendered by the *teacher's* decoder from exactly those contours (StyleTTS2's
+   decoder takes F0 and energy as inputs). That closes the train/inference gap without teaching the decoder to
+   ignore its pitch input, and should retire the +45-cent stopgap.
+3. **Optional light joint pass:** unfreeze F0Net at a low learning rate under the audio loss, with the word-pattern
+   metrics as a guardrail.
+4. **Quantization-aware training** of the deployed graph (folded RepDW, folded FiLM, int8 fake-quant on the KPU
+   nets only, float head, F0 prep and iSTFT in the graph, all losses on the waveform).
+5. **More melody data:** the model is still data-limited; another ~150k distillation lines is the obvious next
+   lever.
+
+## 6. How it is evaluated
+- **Word melody** (`eval_prosody_lm`): per-line correlation of word levels with the teacher's, fraction of
+  word-to-word moves in the right direction, error with each line's offset removed, move spread. Ceiling: the
+  teacher against itself.
+- **Voice quality** (`voice_quality`): WORLD analysis per preset of the teacher, the decoder on teacher features,
+  and the full student: band aperiodicity (0-1, 1-2.5, 2.5-5, 5-11 kHz), spectral tilt, H1-H2.
+- **Decoder:** log-mel L1 on 40 held-out lines (noisy under the GAN; listening decides).
+- **Stage 1:** log-duration error, F0 cents, voicing accuracy, per-utterance spread.
+- **Listening pages** for the user, who has the final say: by-ear verdicts have repeatedly overruled losses.
+
+## 7. Open questions
+- Does the harmonic-plus-noise head hold up after training, and by ear?
+- Per-line delivery on the device needs per-utterance FiLM coefficients written into the KPU layers. Worth it only
+  if delivery prediction improves.
+- PhonemeNet's size on the K210 (1.1M parameters as float is ~4.4 MB of the 6 MB SRAM): int8 or fp16 weights.
+- The Pi's real-time factor with the 384x16 decoder under load: not yet measured on a Pi.

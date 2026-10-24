@@ -1,6 +1,6 @@
 # Handoff: distillation corpus + compact student (2026-10-15, night; K210 found)
 
-Read first: `docs/SPEC.md` (the student spec, incl. the int8 output strategy and style presets),
+Read first: `docs/ARCHITECTURE-student.md` (the system as it stands, end to end), `docs/SPEC.md` (the student spec, incl. the int8 output strategy and style presets),
 `docs/student-smoke-test.md`, `tools/corpus/README.md`. Older context: `docs/HANDOFF.md`,
 `docs/HANDOFF-corpus.md`. Branch `tts-retraining`, everything committed locally, **not pushed** (no GitHub
 credentials on this machine; the user pushes: `git -C ~/machine-learning/tts/glados-tts push origin tts-retraining`).
