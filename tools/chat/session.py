@@ -9,13 +9,14 @@ Turn flow (RawClient, think-while-listening):
 With ChatClient there is no prefill, so it thinks and speaks only after the user has finished.
 History keeps what was said (and only that) as the assistant's previous turns.
 """
-import re
 import threading
 import time
 
 from tools.chat.llm import ChatClient, RawClient, chatml
 from tools.chat.protocol import system_prompt
 from tools.chat.stream import TagStream
+
+MARGIN_S = 1.0          # keep this much speech queued when a mid-reply thought is cut off
 
 
 class Session:
@@ -26,6 +27,7 @@ class Session:
         self.history = []                      # [(user text, spoken reply)]
         self.monologue = ''                    # think text gathered while listening (RawClient)
         self.lock = threading.Lock()
+        self.tok_rate = 40.0                   # tokens/s, measured online (pieces ~ tokens)
 
     # ---- prompt
     def _user_turn(self, text, partial):
@@ -49,6 +51,7 @@ class Session:
         """the user finished: reply (thinking continues from the monologue, then speaks)"""
         self.barge_in()
         parser, spoken = TagStream(), []
+        pre = ''
         if isinstance(self.llm, RawClient):
             pre = '<think>' + self.monologue if self.monologue else ''
             pieces = self.llm.stream(chatml(self.system, self._user_turn(text, False), pre))
@@ -61,9 +64,33 @@ class Session:
             msgs.append({'role': 'user', 'content': text})
             pieces = self.llm.stream(msgs)
         t0 = time.time()
-        for piece in pieces:
-            for kind, s in parser.feed(piece):
+        text_so_far, n_pieces, think_start = pre, 0, None
+        while True:
+            cut = False
+            for piece in pieces:
+                text_so_far += piece; n_pieces += 1
+                self.tok_rate = 0.9 * self.tok_rate + 0.1 * (n_pieces / max(time.time() - t0, 1e-3))
+                for kind, s in parser.feed(piece):
+                    self._emit(kind, s, spoken, t0)
+                # think budget (RawClient): a thought after speech has started may only last as long as the speech
+                # already queued, minus a margin; past that it is closed for the model and the reply goes on
+                if parser.mode == 'think' and spoken:
+                    think_start = think_start if think_start is not None else len(text_so_far)
+                    budget = (self.speaker.backlog() - MARGIN_S) * self.tok_rate if self.speaker else float('inf')
+                    used = (len(text_so_far) - think_start) / 4            # ~4 characters a token
+                    if isinstance(self.llm, RawClient) and used > max(budget, 0):
+                        self.llm.cancel(); cut = True
+                        self.on_event('budget', f'thought cut at ~{used:.0f} tokens (backlog {self.speaker.backlog():.1f} s)')
+                        break
+                else:
+                    think_start = None
+            if not cut:
+                break
+            text_so_far += '</think>\n<say>'
+            for kind, s in parser.feed('</think>\n<say>'):
                 self._emit(kind, s, spoken, t0)
+            pieces = self.llm.stream(chatml(self.system, self._user_turn(text, False), text_so_far))
+            think_start = None
         for kind, s in parser.close():
             self._emit(kind, s, spoken, t0)
         self.history.append((text, ' '.join(spoken)))

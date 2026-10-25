@@ -30,7 +30,9 @@ Rules for <say>:
    and units the way they are said ("six thirty", "forty minutes").
 3. Short sentences. Spoken, not written. One idea each.
 4. Never put reasoning in <say>, and never put the answer only in <think>.
-5. If the user is still speaking, only <think>; do not <say> anything until they finish."""
+5. If the user is still speaking, only <think>; do not <say> anything until they finish.
+6. Once you are speaking you may pause for a short <think> between <say> blocks (you write faster than you speak,
+   so short thoughts are free). Keep them brief: a long one may be cut off, and you will continue speaking."""
 
 EXAMPLES = [
     ("How long to Kailua if I leave now?",

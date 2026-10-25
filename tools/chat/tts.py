@@ -72,13 +72,23 @@ class Speaker:
         self.player = next((p for p in ('pw-play', 'paplay') if shutil.which(p)), None) if play else None
         self.q, self.n, self.proc = queue.Queue(), 0, None
         self.gen = 0                                   # bumped by flush(): stale sentences are skipped
+        self.pending_words = 0                         # queued text not yet synthesized
+        self.play_until = 0.0                          # wall-clock time the audio already handed out ends
         threading.Thread(target=self._run, daemon=True).start()
 
     def say(self, sentence):
+        self.pending_words += len(sentence.split())
         self.q.put((self.gen, sentence))
+
+    def backlog(self):
+        """seconds of speech still ahead of the listener: audio playing or queued, plus text not yet synthesized
+        (at ~2.6 words/s, GLaDOS's measured-by-ear pace; a rough figure is enough for a budget)"""
+        import time
+        return max(0.0, self.play_until - time.time()) + self.pending_words / 2.6
 
     def flush(self):
         self.gen += 1
+        self.pending_words, self.play_until = 0, 0.0
         if self.proc and self.proc.poll() is None:
             self.proc.kill()
 
@@ -93,6 +103,9 @@ class Speaker:
                 if g != self.gen:
                     continue
                 y = self.voice(s)
+                import time
+                self.pending_words = max(0, self.pending_words - len(s.split()))
+                self.play_until = max(self.play_until, time.time()) + len(y) / SR
                 if g != self.gen or not len(y):
                     continue
                 pcm = (np.clip(y, -1, 1) * 32767).astype(np.int16)
