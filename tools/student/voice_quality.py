@@ -68,6 +68,8 @@ def main():
     ap.add_argument('--stage1', help="F0Net checkpoint for the student (default: the decoder config's stage 1)")
     ap.add_argument('--lm', help='prosody_lm checkpoint (then --stage1 is a level-conditioned F0Net)')
     ap.add_argument('--out', help='write the wavs and results.json here')
+    ap.add_argument('--cents', type=float, help='full student pitch offset (decoder_f0e); default 0 for a decoder trained '
+                    'on its runtime inputs (--f0e-from-feat), else the 45-cent stopgap')
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
     dev = torch.device(args.device)
@@ -110,7 +112,7 @@ def main():
                           torch.from_numpy(it.style)[None].to(dev))[0]
                 ys['dec_tf'] = (y.clamp(-1, 1).cpu().numpy(), sr)
                 y, _ = full_student(phon, f0net, sproj, dec, head, it.tokens, sdata.CENTROIDS[r['style']], sr, hop, dev,
-                                    melody=melody)
+                                    melody=melody, cents=args.cents if args.cents is not None else (0.0 if cfg.get('f0e_from_feat') else 45.0))
                 ys['student'] = (y, sr)
                 for s, (y, fs_) in ys.items():
                     if out:
