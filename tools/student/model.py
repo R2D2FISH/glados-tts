@@ -345,7 +345,9 @@ class SpectralHead(nn.Module):
         z = torch.randn(N, self.micro_noise + 1, T + 64, device=feats.device, dtype=torch.float32, generator=self.gen)
         g, r = self.micro(torch.cat([feats, z[:, 1:, 64:].to(feats.dtype)], 1)).float().chunk(2, 1)
         base = tremor(z[:, :1], T)                                    # [N, 1, T], unit rms
-        delta = TREMOR_RMS * base * F.softplus(g) / math.log(2) + MICRO_MAX * torch.tanh(r)
+        # on a leash: an unbounded gain ran away (jitter 22 -> 84 c in 1k steps, the discriminator winning); the gain
+        # stays within 1/2x..2x her tremor (exactly 1x at init), the residual within +-JITTER_RES
+        delta = TREMOR_RMS * base * torch.pow(2.0, torch.tanh(g)) + JITTER_RES * torch.tanh(r)
         return torch.cat([out, delta.to(out.dtype)], 1)              # already a log-F0 offset (synth: no tanh)
 
     @torch.no_grad()
@@ -445,6 +447,7 @@ def harmonic_source(f0e, hop, sr, length, f0_floor=50.0):
 MICRO_MAX = 0.06        # log-F0: about +-100 cents of microprosody
 TREMOR_AR = (0.6196, -0.0128, -0.1151, -0.0523, -0.0515, -0.0341, -0.0255, -0.0647)    # her loud-frame wobble, AR(8)
 TREMOR_RMS = 28 * math.log(2) / 1200
+JITTER_RES = 20 * math.log(2) / 1200
 
 
 def tremor(e, T):

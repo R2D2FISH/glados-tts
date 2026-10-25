@@ -255,7 +255,10 @@ def main():
                         micro_noise=args.micro_gan).to(dev)
     disc = Discriminators().to(dev)
     mel = MelLoss(args.sr).to(dev)
-    opt_g = torch.optim.AdamW(list(dec.parameters()) + list(head.parameters()), args.lr, betas=(0.8, 0.99))
+    micro_p = list(head.micro.parameters()) if args.micro_gan else []
+    rest = [p for p in list(dec.parameters()) + list(head.parameters()) if all(p is not q for q in micro_p)]
+    opt_g = torch.optim.AdamW([{'params': rest}] + ([{'params': micro_p, 'lr_scale': 0.1}] if micro_p else []),
+                              args.lr, betas=(0.8, 0.99))
     opt_d = torch.optim.AdamW(disc.parameters(), args.lr, betas=(0.8, 0.99))
     step = 0
     if (out / 'latest.pt').exists():
@@ -343,7 +346,7 @@ def main():
         x, f, y = torch.stack(xs), torch.stack(fs).to(dev), torch.stack(ys).to(dev)[:, None]
         st = torch.from_numpy(np.stack([it.style for it in items])).to(dev)
         for g in opt_g.param_groups + opt_d.param_groups:
-            g['lr'] = args.lr * decay(step)
+            g['lr'] = args.lr * decay(step) * g.get('lr_scale', 1.0)       # the jitter channel learns 10x slower
         y_hat = synth(dec, head, x, f, hop, seg_len, st, args.bf16)[:, None]
         gan = step >= args.gan_start
         if gan:
