@@ -191,7 +191,7 @@ def main():
         taps.load_state_dict(s1['taps'])
         print('learned taps:', taps.k)
     dec = DecoderNet(ch=cfg['ch'], blocks=cfg['blocks'], film=cfg.get('dec_film', 0)).to(device)
-    head = SpectralHead(ch=cfg['ch'], hn_sr=cfg['sr'] if cfg.get('hn') else 0).to(device)
+    head = SpectralHead(ch=cfg['ch'], hn_sr=cfg['sr'] if cfg.get('hn') else 0, micro=bool(cfg.get('micro'))).to(device)
     dec.load_state_dict(ck['dec']); head.load_state_dict(ck['head'])
     dec.eval(); head.eval()
     out = Path(args.out).expanduser() if args.out else Path(args.decoder).expanduser().parent / 'samples' / 'full_student'

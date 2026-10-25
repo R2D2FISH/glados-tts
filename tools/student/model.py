@@ -313,13 +313,24 @@ class SpectralHead(nn.Module):
     hn_sr > 0: harmonic-plus-noise head (hn_glue): the (cos, sin) pair is a phase correction on top of an
     F0-driven harmonic source, plus a per-bin aperiodicity gate logit."""
 
-    def __init__(self, ch=256, bins=N_BINS, hn_sr=0):
+    def __init__(self, ch=256, bins=N_BINS, hn_sr=0, micro=False):
         super().__init__()
         self.bins, self.hn_sr = bins, hn_sr
         self.proj = nn.Conv1d(ch, bins * (4 if hn_sr else 3), 1)
+        # microprosody (2026-10-24): the teacher's decoder adds its own ~20 c of structured pitch wobble (consonant
+        # transitions, vowel-intrinsic pitch) on top of its F0 input; F0Net's contour is smooth, and an HN decoder fed
+        # it was gritty (announcer +0.87 dB) while the same decoder fed the target's measured pitch was clean
+        # (-0.23); borrowed wobble of the right size but the wrong shape was worse (+1.02). So the decoder predicts
+        # the correction itself: one extra channel, zero-initialised, a log-F0 offset of at most MICRO_MAX applied to
+        # the harmonic source (synth); trained against measured-minus-contour pitch (train_decoder --micro).
+        self.micro = nn.Conv1d(ch, 1, 1) if micro else None
+        if micro:
+            nn.init.zeros_(self.micro.weight); nn.init.zeros_(self.micro.bias)
+        self.last_delta = None
 
     def forward(self, feats):
-        return self.proj(feats)
+        out = self.proj(feats)
+        return torch.cat([out, self.micro(feats)], 1) if self.micro is not None else out
 
     @torch.no_grad()
     def load_plain(self, sd, gate_bias=-2.0):
@@ -413,6 +424,9 @@ def harmonic_source(f0e, hop, sr, length, f0_floor=50.0):
     e = (e * v).float()
     length = n - 1 if length is None else length
     return F.pad(e, (0, max(0, length - n)))[:, :length]
+
+
+MICRO_MAX = 0.06        # log-F0: about +-100 cents of microprosody
 
 
 def hn_glue(head, f0e, hop, sr, bins=N_BINS, length=None, generator=None):

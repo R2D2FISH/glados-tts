@@ -23,7 +23,7 @@ from scipy.io import wavfile
 
 from tools.student.data import Stats, load_split, use_preset_centroids
 from tools.student.disc import Discriminators, MelLoss, d_loss, fm_loss, g_loss
-from tools.student.model import POS_CH, DecoderNet, PhonemeNet, SpectralHead, StyleProj, hn_glue, istft_glue, position_channels, smooth_f0, style_channels
+from tools.student.model import MICRO_MAX, POS_CH, DecoderNet, PhonemeNet, SpectralHead, StyleProj, hn_glue, istft_glue, position_channels, smooth_f0, style_channels
 from tools.student.k210_f0net import load as load_stage1
 
 
@@ -174,6 +174,11 @@ class StudentEnergy:
 def synth(dec, head, aligned, f0e, hop, length=None, style=None, bf16=False):
     with torch.autocast('cuda', dtype=torch.bfloat16, enabled=bf16):     # generator convs only; iSTFT stays fp32
         h = head(dec(aligned, f0e, style))
+    if getattr(head, 'micro', None) is not None:          # microprosody: the head's last channel shifts the source pitch
+        delta = MICRO_MAX * torch.tanh(h[:, -1:].float())
+        head.last_delta = delta
+        h = h[:, :-1]
+        f0e = torch.cat([f0e[:, :1] + delta.to(f0e.dtype), f0e[:, 1:]], 1)
     if head.hn_sr:                                                       # eval: the same noise phase every call
         g = None if head.training else torch.Generator(h.device).manual_seed(0)
         return hn_glue(h.float(), f0e, hop, head.hn_sr, length=length, generator=g)
@@ -210,6 +215,10 @@ def main():
     ap.add_argument('--f0e-from-feat', action='store_true', help="decoder F0/voicing/energy input from each feat npz's "
                     "'f0e' (relabel.py: the student front end's runtime input, exactly as decoder_f0e prepares it, with the "
                     "teacher's re-render of it as the target)")
+    ap.add_argument('--micro', action='store_true', help='with --hn: the decoder predicts a microprosody pitch offset for its '
+                    'harmonic source; with --f0e-from-feat --f0-refined the input stays the contour and the measured-minus-'
+                    'contour pitch supervises the offset')
+    ap.add_argument('--micro-w', type=float, default=20.0, help='L1 weight of the microprosody target (log-F0 units)')
     ap.add_argument('--hn', action='store_true', help='harmonic-plus-noise head (model.hn_glue): phase from an F0-driven '
                     'harmonic source + per-bin aperiodicity gate. With --finetune from a plain head: magnitude rows '
                     'copied, phase correction identity, generator optimiser fresh')
@@ -233,11 +242,11 @@ def main():
     audio = load_audio(train + val, work / 'render', args.sr,
                        Path('~/hdd/machine-learning/tts/student/cache').expanduser() /
                        (f'audio_{args.train}_{args.sr}.npy' if work.name == 'corpus_work' else f'audio_{work.name}_{args.train}_{args.sr}.npy'))
-    f0e_cache = {}
+    f0e_cache, micro_cache = {}, {}
 
     enc = Encoder(phon, sproj, dev)
     dec = DecoderNet(ch=args.ch, blocks=args.blocks, film=args.dec_film).to(dev)
-    head = SpectralHead(ch=args.ch, hn_sr=args.sr if args.hn else 0).to(dev)
+    head = SpectralHead(ch=args.ch, hn_sr=args.sr if args.hn else 0, micro=args.micro).to(dev)
     disc = Discriminators().to(dev)
     mel = MelLoss(args.sr).to(dev)
     opt_g = torch.optim.AdamW(list(dec.parameters()) + list(head.parameters()), args.lr, betas=(0.8, 0.99))
@@ -253,7 +262,12 @@ def main():
         missing, _ = dec.load_state_dict(ck['dec'], strict=False)
         assert all(k.startswith('film.') for k in missing), missing
         plain_to_hn = args.hn and ck['head']['proj.weight'].shape[0] != head.proj.weight.shape[0]
-        head.load_plain(ck['head']) if plain_to_hn else head.load_state_dict(ck['head'])
+        if plain_to_hn:
+            head.load_plain(ck['head'])
+        else:
+            hm, _ = head.load_state_dict(ck['head'], strict=False)
+            assert all(k.startswith('micro.') for k in hm), hm
+            missing = list(missing) + hm               # new head parameters: the generator optimiser starts fresh
         disc.load_state_dict(ck['disc']); opt_d.load_state_dict(ck['opt_d'])
         if not missing and not plain_to_hn:
             opt_g.load_state_dict(ck['opt_g'])
@@ -277,7 +291,10 @@ def main():
                     r = np.load(Path(args.f0_refined).expanduser() / f'{it.utt}.npy')    # render wanders +-23 c
                     r = np.pad(r, (0, max(0, f.shape[1] - len(r))))[:f.shape[1]]          # from its F0 input
                     v = (f[1] > 0) & (r > 0)
-                    f[0] = np.where(v, np.log(np.maximum(r, 1.0)), f[0])
+                    if args.micro:        # input stays the contour; the wobble is the microprosody target (nan = none)
+                        micro_cache[it.utt] = np.where(v, np.log(np.maximum(r, 1.0)) - f[0], np.nan).astype(np.float32)
+                    else:
+                        f[0] = np.where(v, np.log(np.maximum(r, 1.0)), f[0])
                 f0e_cache[it.utt] = torch.from_numpy(f)
             else:
                 f0e_cache[it.utt] = teacher_f0e(it, stats, args.f0_refined)
@@ -303,12 +320,14 @@ def main():
     while step < args.steps:
         items = [train[i] for i in rng.integers(len(train), size=args.batch)]
         aligned = enc(items)
-        xs, fs, ys = [], [], []
+        xs, fs, ys, ms = [], [], [], []
         for it, a in zip(items, aligned):
             T = a.shape[-1]
             s = int(rng.integers(T - seg + 1))
             xs.append(a[:, s:s + seg])
             fs.append(f0e_train(it)[:, s:s + seg])
+            if args.micro:
+                ms.append(torch.from_numpy(micro_cache[it.utt][s:s + seg]))
             w = audio[it.utt]
             a0 = s * hop + half
             y = np.zeros(seg_len, np.float32)
@@ -329,6 +348,10 @@ def main():
             opt_d.step()
         lm = mel(y_hat.squeeze(1), y.squeeze(1))
         loss = args.mel_w * lm
+        if args.micro:
+            mt = torch.stack(ms).to(dev); ok = ~torch.isnan(mt)
+            lmi = (head.last_delta[:, 0][ok] - mt[ok]).abs().mean() if ok.any() else lm.new_zeros(())
+            loss = loss + args.micro_w * lmi
         if gan:
             real, fake = disc(y), disc(y_hat)
             lg, lf = g_loss(fake), fm_loss(real, fake)
@@ -338,7 +361,7 @@ def main():
         torch.nn.utils.clip_grad_norm_(list(dec.parameters()) + list(head.parameters()), 100.0)
         opt_g.step()
         step += 1
-        for k, v in (('mel', lm), ) + ((('d', ld), ('g', lg), ('fm', lf)) if gan else ()):
+        for k, v in (('mel', lm), ) + ((('micro_c', lmi * 1200 / math.log(2)),) if args.micro else ()) + ((('d', ld), ('g', lg), ('fm', lf)) if gan else ()):
             acc[k] = acc.get(k, 0.0) + float(v.detach())
         acc['n'] = acc.get('n', 0) + 1
         if step % 200 == 0:
