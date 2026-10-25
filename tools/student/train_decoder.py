@@ -207,6 +207,9 @@ def main():
     ap.add_argument('--dec-film', type=int, default=0, help='decoder FiLM from the preset style (hidden width; 0 = off). '
                     'With --finetune from a decoder without it, the generator optimiser starts fresh')
     ap.add_argument('--f0-refined', help='refine_f0.py output dir: teacher log-F0 refined on its wav, unsmoothed (for --hn)')
+    ap.add_argument('--f0e-from-feat', action='store_true', help="decoder F0/voicing/energy input from each feat npz's "
+                    "'f0e' (relabel.py: the student front end's runtime input, exactly as decoder_f0e prepares it, with the "
+                    "teacher's re-render of it as the target)")
     ap.add_argument('--hn', action='store_true', help='harmonic-plus-noise head (model.hn_glue): phase from an F0-driven '
                     'harmonic source + per-bin aperiodicity gate. With --finetune from a plain head: magnitude rows '
                     'copied, phase correction identity, generator optimiser fresh')
@@ -228,7 +231,8 @@ def main():
     train = [it for it in train if int(it.frames.sum()) >= args.seg]
     print(f'train {len(train)} val {len(val)}', flush=True)
     audio = load_audio(train + val, work / 'render', args.sr,
-                       Path('~/hdd/machine-learning/tts/student/cache').expanduser() / f'audio_{args.train}_{args.sr}.npy')
+                       Path('~/hdd/machine-learning/tts/student/cache').expanduser() /
+                       (f'audio_{args.train}_{args.sr}.npy' if work.name == 'corpus_work' else f'audio_{work.name}_{args.train}_{args.sr}.npy'))
     f0e_cache = {}
 
     enc = Encoder(phon, sproj, dev)
@@ -267,7 +271,10 @@ def main():
 
     def f0e_of(it):
         if it.utt not in f0e_cache:
-            f0e_cache[it.utt] = teacher_f0e(it, stats, args.f0_refined)
+            if args.f0e_from_feat:
+                f0e_cache[it.utt] = torch.from_numpy(np.load(work / 'render' / 'feat' / f'{it.utt}.npz')['f0e'].astype(np.float32))
+            else:
+                f0e_cache[it.utt] = teacher_f0e(it, stats, args.f0_refined)
         return f0e_cache[it.utt]
 
     stu_e = StudentEnergy(args.student_energy, dev) if args.student_energy else None
