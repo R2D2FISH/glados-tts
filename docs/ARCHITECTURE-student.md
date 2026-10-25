@@ -369,6 +369,40 @@ student:  phonemes + preset -> TCN (dilated convs) -> latent ~ d[:512]          
 - **Later, if the TCN can't reach far enough:** a per-sentence syntax-graph layer (dependency or phrase-bracket
   edges, gather-and-sum). TGCN-BERT's corpus-level graph doesn't transfer (transductive, a classifier).
 
+### 5.8 Committed per-line delivery (2026-10-24): the result
+**Diagnosis.** The style regression heads all peaked at R2 ~0.41-0.435 (epoch 6-8) and then overfit, on corpus and
+prose alike (corpus-defined coordinates, training wheels, a per-domain loss controller, dropout and a global
+"both regress" lever only slowed it). A ridge on the teacher's own pooled PL-BERT features reaches 0.384, so the
+ceiling is the target: s comes out of a 5-step diffusion sampler from a fixed noise, cross-attending over PL-BERT,
+deterministic in the text but hash-like. A regressed s is the mean of her readings. The user: "There's many
+individual ways she can say something but the mean of those is a safe but weak bet."
+
+**Fix: commit, don't hedge, at the line level** (`delivery_codes.py`, `prosody_lm --deliv-codes`). Each line's style
+deviation is one of K k-means modes; the melody model is conditioned on the mode (the true one in training; 30% of
+batches without it, which train the mode head); at runtime a pass without the mode picks it from text, and every
+word is drawn under it. Choosing K (`delivery_k_sweep.py`, held-out): k-means boundaries are stable up to 8 modes
+(ARI 0.99), arbitrary past 16 (0.71; 0.38 at 64); the text-predictable information I(code; text) saturates ~1.7 nats
+near K = 64; inside 8 coarse modes a 4-way split still holds +0.37 nats. Hence **hierarchical 8 x 4**: the coarse
+reading predicted from text, the sub-mode by a head given the coarse one, drawn with a seed from the text
+(deterministic, not collapsed to the centre).
+
+| (snap codes, hybrid, training wheels) | true mode | predicted mode (runtime) | no mode | mode accuracy |
+| --- | --- | --- | --- | --- |
+| no delivery code (best plain hybrid) | | 2.237 | | |
+| 16 modes, epoch 20 | 2.188 | 2.265 | 2.250 | 58% |
+| 64 modes, epoch 20 | 2.166 | 2.291 | 2.249 | 40% |
+| 8 x 4, epoch 10 | 2.196 | 2.298 | 2.265 | coarse 69%, sub 50% |
+
+**By ear (the user, on unseen Arena 2 reasoning lines, 8 x 4 at epoch 10): "these sound incredible ... The loss
+doesn't tell the full story."** The committed path scores *worse* on cross-entropy than the hedged model: a likelihood
+loss rewards the safe average, which is exactly what sounded weak. Lesson: for line-level delivery, CE against the
+teacher is the wrong judge; listening (whole lines, and the same line under different readings) is the measure.
+
+**Not needed (so far):** an adversarial stage. The user worried a discriminator "falls for the same trap I do" (local
+cues), and the codes already give mode-seeking at the line level. A discriminator would only have a job if committed
+lines sounded internally mixed, and then only on the discrete word-code sequence (never audio), given the delivery
+code. On the coarse code itself it would be redundant: one categorical choice is learned exactly by its CE head.
+
 ## 6. How it is evaluated
 - **Word melody** (`eval_prosody_lm`): per-line correlation of word levels with the teacher's, fraction of
   word-to-word moves in the right direction, error with each line's offset removed, move spread. Ceiling: the
