@@ -49,10 +49,12 @@ class ChatClient(_Base):
             yield from self._sse(r, lambda j: (j.get('choices') or [{}])[0].get('delta', {}).get('content'))
 
 
-def chatml(system, user, assistant_prefix=''):
-    """Qwen's ChatML template, open on the assistant turn so a prefilled monologue continues"""
-    return (f'<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n'
-            f'<|im_start|>assistant\n{assistant_prefix}')
+def chatml(messages, assistant_prefix=''):
+    """Qwen's ChatML template over [{'role', 'content'}] (text content), left open on the assistant turn so a
+    prefilled monologue continues. Append-only history makes every turn's prompt extend the last one: the server's
+    prompt cache then prefills only the new tokens."""
+    body = ''.join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages)
+    return body + f'<|im_start|>assistant\n{assistant_prefix}'
 
 
 class RawClient(_Base):

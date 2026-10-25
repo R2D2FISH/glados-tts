@@ -37,6 +37,8 @@ def main():
     ap.add_argument('--camera', action='store_true', help='let the model take pictures (<look/>): one frame per request')
     ap.add_argument('--camera-device', default='/dev/video0')
     ap.add_argument('--camera-image', help='use this still image instead of the camera')
+    ap.add_argument('--keep-thoughts', action='store_true', help='memory keeps her reasoning too (about 3x the tokens)')
+    ap.add_argument('--compact-at', type=int, default=150_000, help='compact the oldest half of the history past this many tokens')
     ap.add_argument('--vision-url', help='OpenAI-compatible endpoint of the vision model (default: --url, as /v1)')
     args = ap.parse_args()
     llm = {'chat': lambda: ChatClient(args.url, args.model), 'raw': lambda: RawClient(args.url.removesuffix('/v1')),
@@ -53,7 +55,8 @@ def main():
         camera = Camera(args.camera_device, args.camera_image, log=lambda m: show('camera', m))
         vurl = args.vision_url or (args.url if args.url.endswith('/v1') else args.url.rstrip('/') + '/v1')
         vision = FakeClient(FAKE_LOOK) if args.llm == 'fake' else ChatClient(vurl, args.model)
-    s = Session(llm, speaker, show, camera=camera, vision=vision)
+    s = Session(llm, speaker, show, camera=camera, vision=vision, keep_thoughts=args.keep_thoughts,
+                compact_at=args.compact_at)
     print('Type to talk (Ctrl-D to quit).', flush=True)
     for line in sys.stdin:
         line = line.strip()
@@ -66,6 +69,7 @@ def main():
         s.hear_final(line)
         if speaker:
             speaker.wait()
+        s.idle()                               # memory compaction, only past --compact-at
 
 
 if __name__ == '__main__':
