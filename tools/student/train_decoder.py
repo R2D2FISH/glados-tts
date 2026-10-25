@@ -272,7 +272,13 @@ def main():
     def f0e_of(it):
         if it.utt not in f0e_cache:
             if args.f0e_from_feat:
-                f0e_cache[it.utt] = torch.from_numpy(np.load(work / 'render' / 'feat' / f'{it.utt}.npz')['f0e'].astype(np.float32))
+                f = np.load(work / 'render' / 'feat' / f'{it.utt}.npz')['f0e'].astype(np.float32)
+                if args.f0_refined:       # the target wav's measured pitch on voiced frames, unsmoothed: the teacher's
+                    r = np.load(Path(args.f0_refined).expanduser() / f'{it.utt}.npy')    # render wanders +-23 c
+                    r = np.pad(r, (0, max(0, f.shape[1] - len(r))))[:f.shape[1]]          # from its F0 input
+                    v = (f[1] > 0) & (r > 0)
+                    f[0] = np.where(v, np.log(np.maximum(r, 1.0)), f[0])
+                f0e_cache[it.utt] = torch.from_numpy(f)
             else:
                 f0e_cache[it.utt] = teacher_f0e(it, stats, args.f0_refined)
         return f0e_cache[it.utt]
