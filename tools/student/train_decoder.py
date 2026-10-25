@@ -172,10 +172,12 @@ class StudentEnergy:
 
 
 def synth(dec, head, aligned, f0e, hop, length=None, style=None, bf16=False):
+    if getattr(head, 'micro_noise', 0):               # eval: the same jitter every call (training: fresh)
+        head.gen = None if head.training else torch.Generator(aligned.device).manual_seed(1)
     with torch.autocast('cuda', dtype=torch.bfloat16, enabled=bf16):     # generator convs only; iSTFT stays fp32
         h = head(dec(aligned, f0e, style))
     if getattr(head, 'micro', None) is not None:          # microprosody: the head's last channel shifts the source pitch
-        delta = MICRO_MAX * torch.tanh(h[:, -1:].float())
+        delta = h[:, -1:].float() if getattr(head, 'micro_noise', 0) else MICRO_MAX * torch.tanh(h[:, -1:].float())
         head.last_delta = delta
         h = h[:, :-1]
         f0e = torch.cat([f0e[:, :1] + delta.to(f0e.dtype), f0e[:, 1:]], 1)
@@ -219,6 +221,9 @@ def main():
                     'harmonic source; with --f0e-from-feat --f0-refined the input stays the contour and the measured-minus-'
                     'contour pitch supervises the offset')
     ap.add_argument('--micro-w', type=float, default=20.0, help='L1 weight of the microprosody target (log-F0 units)')
+    ap.add_argument('--micro-gan', type=int, default=0, metavar='NZ', help='with --hn: a stochastic jitter generator (NZ noise '
+                    'channels) trained by the adversarial loss only: the mel and feature-matching losses compare with one '
+                    'target and would pull the jitter to zero. Input stays the contour; no pitch target.')
     ap.add_argument('--hn', action='store_true', help='harmonic-plus-noise head (model.hn_glue): phase from an F0-driven '
                     'harmonic source + per-bin aperiodicity gate. With --finetune from a plain head: magnitude rows '
                     'copied, phase correction identity, generator optimiser fresh')
@@ -246,7 +251,8 @@ def main():
 
     enc = Encoder(phon, sproj, dev)
     dec = DecoderNet(ch=args.ch, blocks=args.blocks, film=args.dec_film).to(dev)
-    head = SpectralHead(ch=args.ch, hn_sr=args.sr if args.hn else 0, micro=args.micro).to(dev)
+    head = SpectralHead(ch=args.ch, hn_sr=args.sr if args.hn else 0, micro=args.micro or bool(args.micro_gan),
+                        micro_noise=args.micro_gan).to(dev)
     disc = Discriminators().to(dev)
     mel = MelLoss(args.sr).to(dev)
     opt_g = torch.optim.AdamW(list(dec.parameters()) + list(head.parameters()), args.lr, betas=(0.8, 0.99))
@@ -291,7 +297,7 @@ def main():
                     r = np.load(Path(args.f0_refined).expanduser() / f'{it.utt}.npy')    # render wanders +-23 c
                     r = np.pad(r, (0, max(0, f.shape[1] - len(r))))[:f.shape[1]]          # from its F0 input
                     v = (f[1] > 0) & (r > 0)
-                    if args.micro:        # input stays the contour; the wobble is the microprosody target (nan = none)
+                    if args.micro or args.micro_gan:   # input stays the contour (the L1 path also keeps the target)
                         micro_cache[it.utt] = np.where(v, np.log(np.maximum(r, 1.0)) - f[0], np.nan).astype(np.float32)
                     else:
                         f[0] = np.where(v, np.log(np.maximum(r, 1.0)), f[0])
@@ -326,7 +332,7 @@ def main():
             s = int(rng.integers(T - seg + 1))
             xs.append(a[:, s:s + seg])
             fs.append(f0e_train(it)[:, s:s + seg])
-            if args.micro:
+            if args.micro and not args.micro_gan:
                 ms.append(torch.from_numpy(micro_cache[it.utt][s:s + seg]))
             w = audio[it.utt]
             a0 = s * hop + half
@@ -348,7 +354,7 @@ def main():
             opt_d.step()
         lm = mel(y_hat.squeeze(1), y.squeeze(1))
         loss = args.mel_w * lm
-        if args.micro:
+        if args.micro and not args.micro_gan:
             mt = torch.stack(ms).to(dev); ok = ~torch.isnan(mt)
             lmi = (head.last_delta[:, 0][ok] - mt[ok]).abs().mean() if ok.any() else lm.new_zeros(())
             loss = loss + args.micro_w * lmi
@@ -357,11 +363,20 @@ def main():
             lg, lf = g_loss(fake), fm_loss(real, fake)
             loss = loss + lg + args.fm_w * lf
         opt_g.zero_grad(set_to_none=True)
-        loss.backward()
+        if args.micro_gan and gan:     # the jitter generator learns from the adversarial loss alone
+            mp = list(head.micro.parameters())
+            g_adv = torch.autograd.grad(lg, mp, retain_graph=True)
+            loss.backward()
+            for p_, g_ in zip(mp, g_adv):
+                p_.grad = g_
+        else:
+            loss.backward()
         torch.nn.utils.clip_grad_norm_(list(dec.parameters()) + list(head.parameters()), 100.0)
         opt_g.step()
         step += 1
-        for k, v in (('mel', lm), ) + ((('micro_c', lmi * 1200 / math.log(2)),) if args.micro else ()) + ((('d', ld), ('g', lg), ('fm', lf)) if gan else ()):
+        logs = (('mel', lm), ) + ((('micro_c', lmi * 1200 / math.log(2)),) if args.micro and not args.micro_gan else ())
+        logs += ((('jitter_c', head.last_delta.detach().abs().mean() * 1200 / math.log(2)),) if args.micro_gan else ())
+        for k, v in logs + ((('d', ld), ('g', lg), ('fm', lf)) if gan else ()):
             acc[k] = acc.get(k, 0.0) + float(v.detach())
         acc['n'] = acc.get('n', 0) + 1
         if step % 200 == 0:

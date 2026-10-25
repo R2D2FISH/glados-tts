@@ -313,7 +313,7 @@ class SpectralHead(nn.Module):
     hn_sr > 0: harmonic-plus-noise head (hn_glue): the (cos, sin) pair is a phase correction on top of an
     F0-driven harmonic source, plus a per-bin aperiodicity gate logit."""
 
-    def __init__(self, ch=256, bins=N_BINS, hn_sr=0, micro=False):
+    def __init__(self, ch=256, bins=N_BINS, hn_sr=0, micro=False, micro_noise=0):
         super().__init__()
         self.bins, self.hn_sr = bins, hn_sr
         self.proj = nn.Conv1d(ch, bins * (4 if hn_sr else 3), 1)
@@ -323,14 +323,30 @@ class SpectralHead(nn.Module):
         # (-0.23); borrowed wobble of the right size but the wrong shape was worse (+1.02). So the decoder predicts
         # the correction itself: one extra channel, zero-initialised, a log-F0 offset of at most MICRO_MAX applied to
         # the harmonic source (synth); trained against measured-minus-contour pitch (train_decoder --micro).
-        self.micro = nn.Conv1d(ch, 1, 1) if micro else None
+        # micro_noise > 0: a stochastic jitter generator instead (2026-10-24). Her wobble is random with a structured
+        # distribution and, as the user heard, more sinusoidal than noisy: a damped ~6-7 Hz tremor (lag-64 ms
+        # autocorrelation -0.27, spectrum peak 5.9 Hz, 28 c rms on loud frames). So the base is that resonant process
+        # (AR(8) fitted to her autocorrelation, TREMOR_AR), and two zero-initialised channels from the decoder features
+        # plus micro_noise noise channels set its local gain and add a small residual: step 0 is the fixed recipe,
+        # the waveform discriminators refine it (train_decoder --micro-gan). ~2k MACs/frame plus an 8-tap recursion.
+        self.micro_noise = micro_noise
+        self.micro = (nn.Conv1d(ch + micro_noise, 2, 5, padding=2) if micro_noise else nn.Conv1d(ch, 1, 1)) if micro else None
         if micro:
             nn.init.zeros_(self.micro.weight); nn.init.zeros_(self.micro.bias)
-        self.last_delta = None
+        self.last_delta, self.gen = None, None        # gen: a torch.Generator for reproducible jitter at eval
 
     def forward(self, feats):
         out = self.proj(feats)
-        return torch.cat([out, self.micro(feats)], 1) if self.micro is not None else out
+        if self.micro is None:
+            return out
+        if not self.micro_noise:
+            return torch.cat([out, self.micro(feats)], 1)
+        N, _, T = feats.shape
+        z = torch.randn(N, self.micro_noise + 1, T + 64, device=feats.device, dtype=torch.float32, generator=self.gen)
+        g, r = self.micro(torch.cat([feats, z[:, 1:, 64:].to(feats.dtype)], 1)).float().chunk(2, 1)
+        base = tremor(z[:, :1], T)                                    # [N, 1, T], unit rms
+        delta = TREMOR_RMS * base * F.softplus(g) / math.log(2) + MICRO_MAX * torch.tanh(r)
+        return torch.cat([out, delta.to(out.dtype)], 1)              # already a log-F0 offset (synth: no tanh)
 
     @torch.no_grad()
     def load_plain(self, sd, gate_bias=-2.0):
@@ -406,12 +422,12 @@ def istft_glue(head, hop, bins=N_BINS, length=None):
     return torch.istft(spec, N_FFT, hop_length=hop, window=torch.hann_window(N_FFT, device=head.device), length=length)
 
 
-@torch.no_grad()
 def harmonic_source(f0e, hop, sr, length, f0_floor=50.0):
     """Decoder F0 input [N, 3, T] (log-F0, voicing logit, energy) -> band-limited harmonic excitation [N, length]:
     every harmonic of F0 below 0.95 Nyquist at unit amplitude, times voicing; StyleTTS2's decoders get the same
     kind of source (SineGen). Closed form sum_{k=1..K} sin(k phi) = sin(K phi/2) sin((K+1) phi/2) / sin(phi/2),
-    3 sines per sample. Sample n sits at frame position n / hop (istft's centred frames)."""
+    3 sines per sample. Sample n sits at frame position n / hop (istft's centred frames). Differentiable in f0e (the
+    jitter generator's gradient comes through here); every other caller passes data."""
     T = f0e.shape[-1]
     n = (T - 1) * hop + 1
     f0 = F.interpolate(torch.exp(f0e[:, :1].double()).clamp(min=f0_floor), size=n, mode='linear', align_corners=True)[:, 0]
@@ -427,6 +443,21 @@ def harmonic_source(f0e, hop, sr, length, f0_floor=50.0):
 
 
 MICRO_MAX = 0.06        # log-F0: about +-100 cents of microprosody
+TREMOR_AR = (0.6196, -0.0128, -0.1151, -0.0523, -0.0515, -0.0341, -0.0255, -0.0647)    # her loud-frame wobble, AR(8)
+TREMOR_RMS = 28 * math.log(2) / 1200
+
+
+def tremor(e, T):
+    """[N, 1, T + warm-up] white noise -> [N, 1, T] her resonant tremor process, unit rms (AR(8), warm-up discarded)"""
+    a = TREMOR_AR
+    x = [torch.zeros_like(e[..., 0]) for _ in range(len(a))]
+    out = []
+    for t in range(e.shape[-1]):
+        xt = e[..., t] + sum(a[k] * x[-1 - k] for k in range(len(a)))
+        x.append(xt); x = x[-len(a):]
+        out.append(xt)
+    y = torch.stack(out, -1)[..., -T:]
+    return y / 1.316                    # the stationary rms of the process for unit innovations (simulated)
 
 
 def hn_glue(head, f0e, hop, sr, bins=N_BINS, length=None, generator=None):
