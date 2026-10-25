@@ -4,6 +4,7 @@ Tokens arrive in arbitrary pieces ('<sa', 'y>Oh. Yo', "u're"), so the parser buf
 start of a tag and emits as soon as it can:
     ('say', line)       spoken text for one TTS call, cleaned
     ('think', text)     a finished <think> block
+    ('look', '')        a <look/> outside any block: the model asks to see (session.py captures a frame)
 A <say> block is sent at a sentence end once the pending text has MIN_WORDS words, else at the block's end: the TTS
 commits one delivery per call, so "Oh. You're back." is one call, while a long block still starts speaking early.
 Anything outside a known block, unclosed at the end, or inside an unknown tag is silent: never speak what wasn't
@@ -14,8 +15,8 @@ import re
 TAGS = ('say', 'think')
 MIN_WORDS = 6
 _SENT_END = re.compile(r'([.!?…]+["”’)]?)(\s+|$)')
-_TAG = re.compile(r'</?[a-zA-Z][a-zA-Z0-9_-]*(\s[^<>]*)?>')
-_TAG_PREFIX = re.compile(r'</?([a-zA-Z][a-zA-Z0-9_-]*(\s[^<>]*)?)?$')     # could still become a tag
+_TAG = re.compile(r'</?[a-zA-Z][a-zA-Z0-9_-]*(\s[^<>]*)?/?>')
+_TAG_PREFIX = re.compile(r'</?([a-zA-Z][a-zA-Z0-9_-]*(\s[^<>]*)?/?)?$')     # could still become a tag
 _EMOJI = re.compile('[\U0001F000-\U0001FFFF☀-➿]')
 
 
@@ -69,7 +70,11 @@ class TagStream:
         return out
 
     def _tag(self, tag, out):
-        name = tag.lstrip('/').split()[0] if tag.lstrip('/') else ''
+        name = tag.strip('/').split()[0] if tag.strip('/') else ''
+        if tag.endswith('/'):                      # self-closing: only <look/>, only outside blocks
+            if name == 'look' and self.mode is None:
+                out.append(('look', ''))
+            return
         if tag.startswith('/'):
             if self.mode == 'say' and name == 'say':
                 s = clean_spoken(self.block)
