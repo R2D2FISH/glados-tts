@@ -11,6 +11,7 @@ predicts log-magnitude + phase pairs, iSTFT makes audio. Losses: multi-resolutio
 matching. Trains on random crops; validation renders whole eval utterances to <out>/samples.
 """
 import argparse
+import copy
 import json
 import math
 import time
@@ -78,8 +79,11 @@ class Encoder:
     def __init__(self, phon, sproj, device):
         self.phon, self.sproj, self.device = phon.to(device), sproj.to(device), device
 
-    @torch.no_grad()
     def __call__(self, items):
+        with torch.set_grad_enabled(getattr(self, 'trainable', False) and torch.is_grad_enabled()):
+            return self._call(items)
+
+    def _call(self, items):
         n, L = len(items), max(len(it.tokens) for it in items)
         tok = torch.zeros(n, L, dtype=torch.long)
         for i, it in enumerate(items):
@@ -228,6 +232,9 @@ def main():
                     'harmonic source + per-bin aperiodicity gate. With --finetune from a plain head: magnitude rows '
                     'copied, phase correction identity, generator optimiser fresh')
     ap.add_argument('--bf16', action='store_true', help='generator forward under bf16 autocast (the discriminators already are)')
+    ap.add_argument('--train-encoder', type=float, default=0.0, metavar='LR_SCALE',
+                    help="give the decoder its own copy of PhonemeNet and train it under the audio loss at this fraction of "
+                         "--lr (0 = frozen stage-1 features); saved as 'enc_phon'. F0Net keeps the frozen original")
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
     out = Path(args.out).expanduser()
@@ -249,7 +256,11 @@ def main():
                        (f'audio_{args.train}_{args.sr}.npy' if work.name == 'corpus_work' else f'audio_{work.name}_{args.train}_{args.sr}.npy'))
     f0e_cache, micro_cache = {}, {}
 
-    enc = Encoder(phon, sproj, dev)
+    enc = Encoder(copy.deepcopy(phon) if args.train_encoder else phon, sproj, dev)
+    enc.trainable = bool(args.train_encoder)
+    enc_p = list(enc.phon.parameters()) if args.train_encoder else []
+    for q in enc_p:
+        q.requires_grad_(True)
     dec = DecoderNet(ch=args.ch, blocks=args.blocks, film=args.dec_film).to(dev)
     head = SpectralHead(ch=args.ch, hn_sr=args.sr if args.hn else 0, micro=args.micro or bool(args.micro_gan),
                         micro_noise=args.micro_gan).to(dev)
@@ -264,7 +275,11 @@ def main():
     if (out / 'latest.pt').exists():
         ck = torch.load(out / 'latest.pt', map_location=dev, weights_only=False)
         dec.load_state_dict(ck['dec']); head.load_state_dict(ck['head']); disc.load_state_dict(ck['disc'])
-        opt_g.load_state_dict(ck['opt_g']); opt_d.load_state_dict(ck['opt_d']); step = ck['step']
+        if not enc_p:                              # with --train-encoder: loaded below, once its group exists
+            opt_g.load_state_dict(ck['opt_g'])
+        opt_d.load_state_dict(ck['opt_d']); step = ck['step']
+        if 'enc_phon' in ck:
+            enc.phon.load_state_dict(ck['enc_phon'])
         print(f'resumed at step {step}', flush=True)
     elif args.finetune:
         ck = torch.load(Path(args.finetune).expanduser(), map_location=dev, weights_only=False)
@@ -278,6 +293,8 @@ def main():
             assert all(k.startswith('micro.') for k in hm), hm
             missing = list(missing) + hm               # new head parameters: the generator optimiser starts fresh
         disc.load_state_dict(ck['disc']); opt_d.load_state_dict(ck['opt_d'])
+        if 'enc_phon' in ck and args.train_encoder:
+            enc.phon.load_state_dict(ck['enc_phon'])
         if not missing and not plain_to_hn:
             opt_g.load_state_dict(ck['opt_g'])
         print(f"fine-tuning from {args.finetune} (step {ck['step']})", flush=True)
@@ -285,6 +302,10 @@ def main():
         ck = torch.load(Path(args.expand).expanduser(), map_location=dev, weights_only=False)
         expand_from(ck, dec, head)
         disc.load_state_dict(ck['disc']); opt_d.load_state_dict(ck['opt_d'])
+    if enc_p:      # added after any optimiser state is loaded, so the decoder's Adam moments carry over
+        opt_g.add_param_group({'params': enc_p, 'lr_scale': args.train_encoder})
+        if (out / 'latest.pt').exists():
+            opt_g.load_state_dict(ck['opt_g'])
     decay = lambda s: 0.5 ** (s / 100000)                  # halve every 100k steps
     rng = np.random.default_rng(step)
     hop, seg, half = args.hop, args.seg, args.hop // 2
@@ -374,7 +395,7 @@ def main():
                 p_.grad = g_
         else:
             loss.backward()
-        torch.nn.utils.clip_grad_norm_(list(dec.parameters()) + list(head.parameters()), 100.0)
+        torch.nn.utils.clip_grad_norm_(list(dec.parameters()) + list(head.parameters()) + enc_p, 100.0)
         opt_g.step()
         step += 1
         logs = (('mel', lm), ) + ((('micro_c', lmi * 1200 / math.log(2)),) if args.micro and not args.micro_gan else ())
@@ -392,9 +413,12 @@ def main():
             state = {'dec': dec.state_dict(), 'head': head.state_dict(), 'disc': disc.state_dict(),
                      'opt_g': opt_g.state_dict(), 'opt_d': opt_d.state_dict(), 'step': step,
                      'config': vars(args), 'stats': cfg1['stats']}
+            if enc_p:
+                state['enc_phon'] = enc.phon.state_dict()
             torch.save(state, out / 'latest.pt')
             if step % (4 * args.val_every) == 0:
-                torch.save({k: state[k] for k in ('dec', 'head', 'step', 'config', 'stats')}, out / f'step_{step:06d}.pt')
+                torch.save({k: state[k] for k in ('dec', 'head', 'step', 'config', 'stats', 'enc_phon') if k in state},
+                           out / f'step_{step:06d}.pt')
 
 
 @torch.no_grad()
