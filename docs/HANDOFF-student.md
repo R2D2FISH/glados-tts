@@ -486,3 +486,14 @@ not moved yet. Re-check at 20k/30k.
   hybrid_distill_all (epoch 16, val CE 2.228) 0.89 / 0.77 / 76 c / 0.98; big (epoch 8, 2.221, then overfit; stopped at
   epoch 13) 0.88 / 0.77 / 78 c / 1.00; 60k hybrid_distill 0.87 / 0.76 / 81 c / 0.96. Data still the lever; size isn't.
   Use prosody_lm_level_hybrid_distill_all/best.pt.
+
+### TuneNet in the full student (2026-10-26)
+- `tools/student/tune_net.py` (bb52b2d): learned A440 pitch corrector, F0Net contour + frame phonemes -> bounded cents
+  correction, trained on relabel pairs against the teacher's measured pitch. Use `student/tune_net/best.pt` (step 4000;
+  later steps overfit). Held out: 39.3 -> 29.7 c error vs teacher, grid R 0.44 (teacher 0.33).
+- Blind A/B (user, 8 fresh lines, relabel decoder snap_10k): **TuneNet 4 / measured pitch 3 / same 1**, and **8-0 over
+  the hand corrector** (which lost 0-7 to measured). Pitch side is done; the remaining gap to the teacher is the decoder.
+- `full_student.py` now runs TuneNet by default as the last step on the contour (`--tune none` to skip). It sees the
+  cents-0 decoder_f0e contour it trained on; any `--cents` offset is added after it. `--cents` now defaults to 0 for a
+  relabel (`f0e_from_feat`) decoder, 45 otherwise. Check on 4 listen_tune lines, relabel decoder, audio pitch (harvest
+  + stonemask, loud voiced frames): grid R 0.206 without, 0.574 with.

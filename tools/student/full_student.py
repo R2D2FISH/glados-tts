@@ -5,7 +5,10 @@ with nothing from the teacher (what the device runs; stage 2's own samples use t
         --utts 163971ba8785_a100_p2,060f0ebf64a2_a100_p1
 
 The stage-1 checkpoint is the one the decoder was trained with (its config's --stage1). F0Net's output
-goes through decoder_f0e (hard voicing, interpolated pitch, +45 cents) into the decoder, as at runtime. Writes <decoder dir>/samples/full_student/<utt>.wav
+goes through decoder_f0e (hard voicing, interpolated pitch, +45 cents; 0 for a relabel decoder, which learned
+F0Net's pitch) into the decoder, as at runtime. TuneNet (tune_net.py) then snaps the contour onto the A440 grid the
+way the teacher does (blind, 2026-10-26: 8-0 over the hand corrector, 4-3-1 against the teacher's measured pitch);
+it is on by default, --tune none turns it off. Writes <decoder dir>/samples/full_student/<utt>.wav
 (24 kHz) and index.tsv (utt, preset, text).
 """
 import argparse
@@ -23,6 +26,7 @@ from tools.student.model import POS_CH, DecoderNet, SpectralHead, decoder_f0e, p
 from tools.student.notes import TapHead, apply_taps, fuzzy_kf, interp_np, note_smooth
 from tools.student.prosody_codes import segments
 from tools.student.train_decoder import synth
+from tools.student.tune_net import TuneNet
 
 
 def word_stretch(f0e, raw, tokens, frames, k):
@@ -122,7 +126,7 @@ class Melody:
 
 @torch.no_grad()
 def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device, prep=True, cents=45.0, taps=None, pitch='hann',
-                 stretch=1.0, melody=None, vthr=0.0):
+                 stretch=1.0, melody=None, vthr=0.0, tune=None):
     """tokens (int ids), style (preset centre) -> waveform float [-1, 1], and the predicted durations"""
     tok = torch.as_tensor(tokens, dtype=torch.long, device=device)[None]
     st = torch.as_tensor(style, device=device)[None]
@@ -138,10 +142,11 @@ def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device, 
     if melody is not None:
         f0_in = torch.cat([f0_in, melody(tokens, frames.cpu().numpy(), feats[0], s_frame[0])], 1)
     raw, h = f0net(f0_in, films.get('f0'), hidden=True)
-    f0e = decoder_f0e(raw, cents, vthr) if prep else smooth_f0(raw)
+    off = cents if tune is None else 0.0       # TuneNet trained on cents-0 contours; an offset goes on after it
+    f0e = decoder_f0e(raw, off, vthr) if prep else smooth_f0(raw)
     if taps is not None or pitch in ('adaptive', 'fkf'):      # replace the Hann on log-F0 (notes.py)
         r = raw[0].float().cpu().numpy()
-        lf = torch.from_numpy(interp_np(r[0], r[1]) + cents * np.log(2) / 1200).float().to(device)[None]
+        lf = torch.from_numpy(interp_np(r[0], r[1]) + off * np.log(2) / 1200).float().to(device)[None]
         f0e = f0e.clone()
         if taps is not None:
             f0e[0, 0] = apply_taps(lf, taps(h))[0]
@@ -149,6 +154,9 @@ def full_student(phon, f0net, sproj, dec, head, tokens, style, sr, hop, device, 
             f0e[0, 0] = torch.from_numpy((note_smooth if pitch == 'adaptive' else fuzzy_kf)(lf[0].cpu().numpy())).to(device)
     if stretch != 1.0:
         f0e = word_stretch(f0e, raw, tokens, frames.cpu().numpy(), stretch)
+    if tune is not None:                       # last, like the corrector in her real chain
+        f0e = tune.tune(torch.repeat_interleave(tok[0], frames)[None], f0e.float())
+        f0e[0, 0] += cents * np.log(2) / 1200
     T = aligned.shape[-1]
     y = synth(dec, head, aligned, f0e, hop, (T - 1) * hop, st)[0]
     return y.clamp(-1, 1).cpu().numpy(), dur
@@ -170,7 +178,9 @@ def main():
     ap.add_argument('--stretch', type=float, default=1.0, help='word-level stretch around the sentence mean (word_stretch)')
     ap.add_argument('--vthr', type=float, default=0.0, help='voicing logit threshold (decoder_f0e)')
     ap.add_argument('--raw', action='store_true', help='F0Net straight into smooth_f0 (before decoder_f0e)')
-    ap.add_argument('--cents', type=float, default=45.0, help='pitch offset (decoder_f0e): the 384x16 decoder renders ~30-45 cents flat')
+    ap.add_argument('--cents', type=float, help='pitch offset (decoder_f0e); default 45 (the 384x16 decoder renders ~30-45 cents flat), 0 for a relabel (--f0e-from-feat) decoder')
+    ap.add_argument('--tune', default=str(Path.home() / 'hdd/machine-learning/tts/student/tune_net/best.pt'),
+                    help="TuneNet checkpoint (A440 pitch corrector, applied last); 'none' to skip")
     args = ap.parse_args()
     device = torch.device(args.device)
     ck = torch.load(Path(args.decoder).expanduser(), map_location='cpu', weights_only=False)
@@ -194,6 +204,12 @@ def main():
     head = SpectralHead(ch=cfg['ch'], hn_sr=cfg['sr'] if cfg.get('hn') else 0, micro=bool(cfg.get('micro')) or bool(cfg.get('micro_gan')), micro_noise=cfg.get('micro_gan') or 0).to(device)
     dec.load_state_dict(ck['dec']); head.load_state_dict(ck['head'])
     dec.eval(); head.eval()
+    if args.cents is None:
+        args.cents = 0.0 if cfg.get('f0e_from_feat') else 45.0
+    tune = None
+    if args.tune != 'none':
+        tune = TuneNet().to(device).eval()
+        tune.load_state_dict(torch.load(Path(args.tune).expanduser(), map_location='cpu')['model'])
     out = Path(args.out).expanduser() if args.out else Path(args.decoder).expanduser().parent / 'samples' / 'full_student'
     out.mkdir(parents=True, exist_ok=True)
     rows = {json.loads(l)['utt']: json.loads(l) for l in open(args.manifest, encoding='utf-8')}
@@ -204,7 +220,7 @@ def main():
         z = np.load(Path(args.render) / 'feat' / f'{u}.npz')
         y, dur = full_student(phon, f0net, sproj, dec, head, z['tokens'].astype(np.int64), sdata.CENTROIDS[r['style']],
                               cfg['sr'], cfg['hop'], device, not args.raw, args.cents, taps, args.pitch,
-                              args.stretch, melody, args.vthr)
+                              args.stretch, melody, args.vthr, tune)
         wavfile.write(out / f'{u}.wav', cfg['sr'], (y * 32767).astype(np.int16))
         index.append(f"{u}\t{r['preset']}\t{r['text']}")
         print(f'{u}: {len(y) / cfg["sr"]:.2f} s ({int(dur.sum())} teacher duration frames)', flush=True)
