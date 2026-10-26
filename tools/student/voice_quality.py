@@ -28,7 +28,7 @@ from tools.student import data as sdata
 from tools.student.data import load_item
 from tools.student.full_student import Melody, full_student
 from tools.student.k210_f0net import load as load_stage1
-from tools.student.model import DecoderNet, SpectralHead
+from tools.student.model import SpectralHead, make_decoder
 from tools.student.train_decoder import Encoder, synth, teacher_f0e
 
 BANDS = ((0, 1000), (1000, 2500), (2500, 5000), (5000, 11000))
@@ -88,7 +88,7 @@ def main():
     else:
         _, phon, f0net, sproj = load_stage1(args.stage1 or cfg['stage1'])
         phon, f0net, sproj = phon.to(dev), f0net.to(dev), sproj.to(dev)
-    dec = DecoderNet(ch=cfg['ch'], blocks=cfg['blocks'], film=cfg.get('dec_film', 0)).to(dev).eval()
+    dec = make_decoder(cfg).to(dev).eval()
     head = SpectralHead(ch=cfg['ch'], hn_sr=cfg['sr'] if cfg.get('hn') else 0, micro=bool(cfg.get('micro')) or bool(cfg.get('micro_gan')), micro_noise=cfg.get('micro_gan') or 0).to(dev).eval()
     dec.load_state_dict(ck['dec']); head.load_state_dict(ck['head'])
     rows = [json.loads(l) for l in open(args.manifest, encoding='utf-8')]

@@ -308,6 +308,72 @@ class DecoderNet(nn.Module):
         return 1 + 2 * len(self.a) + 4 + 4 * len(self.b)
 
 
+class RepVGGBlock(nn.Module):
+    """Dense reparameterizable block (2026-10-26): every layer mixes all channels at every tap, the shape the
+    tensor cores (and the KPU's dense 3x3) are built for. extra = side-input channels (the decoder's F0/energy,
+    re-injected at every block like the teacher's AdaIN blocks) read by the convs but not by the identity branch.
+
+    training: act(BN(conv_k3 z) + BN(conv_k1 z) + BN(x)),  z = cat(x, side)
+    deployed: act(conv_k3' z)   (plain chain; the side channels are appended to each layer's input)
+    """
+
+    def __init__(self, ch, extra=0, act='leaky'):
+        super().__init__()
+        self.ch, self.extra = ch, extra
+        self.c3, self.c3_bn = nn.Conv1d(ch + extra, ch, 3, padding=1, bias=False), nn.BatchNorm1d(ch)
+        self.c1, self.c1_bn = nn.Conv1d(ch + extra, ch, 1, bias=False), nn.BatchNorm1d(ch)
+        self.id_bn = nn.BatchNorm1d(ch)
+        self.act = nn.LeakyReLU(0.1) if act == 'leaky' else nn.ReLU()
+        self.deployed = None                      # conv after reparameterize()
+
+    def forward(self, x, side=None):
+        z = x if side is None else torch.cat([x, side], 1)
+        if self.deployed is not None:
+            return self.act(self.deployed(z))
+        return self.act(self.c3_bn(self.c3(z)) + self.c1_bn(self.c1(z)) + self.id_bn(x))
+
+    @torch.no_grad()
+    def reparameterize(self):
+        bn = RepDWBlock._bn
+        s, c = bn(self.c3_bn); w = self.c3.weight * s[:, None, None]; b = c.clone()
+        s, c = bn(self.c1_bn); w[:, :, 1] += self.c1.weight[:, :, 0] * s[:, None]; b += c
+        s, c = bn(self.id_bn); w[torch.arange(self.ch), torch.arange(self.ch), 1] += s; b += c
+        conv = nn.Conv1d(self.ch + self.extra, self.ch, 3, padding=1, bias=True).to(w.device)
+        conv.weight.copy_(w); conv.bias.copy_(b)
+        self.deployed = conv
+        for name in ('c3', 'c3_bn', 'c1', 'c1_bn', 'id_bn'):
+            delattr(self, name)
+
+
+class DenseDecoderNet(nn.Module):
+    """Shallow-wide alternative to DecoderNet (same call): 1x1 input projection -> RepVGG blocks, F0/energy
+    re-injected at every block. K210 shape 384 x 6 (~2.7M, about DecoderNet 384x16's size); the Pi can go wider."""
+
+    def __init__(self, in_dim=192, ch=384, blocks=6, reinject=True):
+        super().__init__()
+        self.reinject = reinject
+        self.inp = nn.Conv1d(in_dim + F0_OUT, ch, 1)
+        self.blocks = nn.ModuleList(RepVGGBlock(ch, F0_OUT if reinject else 0) for _ in range(blocks))
+        self.film = None
+
+    def forward(self, aligned, f0e, style=None):
+        x = self.inp(torch.cat([aligned, f0e], 1))
+        side = f0e.to(x.dtype) if self.reinject else None
+        for blk in self.blocks:
+            x = blk(x, side)
+        return x
+
+    def receptive_field(self):
+        return 1 + 2 * len(self.blocks)
+
+
+def make_decoder(cfg):
+    """Decoder from a stage-2 config (train_decoder args): DecoderNet unless dec_kind says otherwise."""
+    if cfg.get('dec_kind', 'repdw') == 'dense':
+        return DenseDecoderNet(ch=cfg['ch'], blocks=cfg['blocks'], reinject=not cfg.get('no_reinject', False))
+    return DecoderNet(ch=cfg['ch'], blocks=cfg['blocks'], film=cfg.get('dec_film', 0))
+
+
 class SpectralHead(nn.Module):
     """Float 1x1 projection to log-magnitude + raw (cos, sin) pairs. CPU, never int8.
     hn_sr > 0: harmonic-plus-noise head (hn_glue): the (cos, sin) pair is a phase correction on top of an
@@ -517,7 +583,7 @@ def deploy(model: nn.Module) -> nn.Module:
     """Fold batch norm into dense blocks and reparameterize RepDW blocks (eval stats)."""
     model.eval()
     for m in model.modules():
-        if isinstance(m, RepDWBlock) and m.deployed is None:
+        if isinstance(m, (RepDWBlock, RepVGGBlock)) and m.deployed is None:
             m.reparameterize()
         elif isinstance(m, ConvBlock) and isinstance(m.bn, nn.BatchNorm1d):
             m.conv, m.bn = _fold(m.conv, m.bn), nn.Identity()

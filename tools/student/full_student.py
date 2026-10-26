@@ -22,7 +22,7 @@ from scipy.io import wavfile
 from tools.student import data as sdata
 from tools.student.data import student_frames
 from tools.student.k210_f0net import load as load_stage1
-from tools.student.model import POS_CH, DecoderNet, SpectralHead, decoder_f0e, position_channels, smooth_f0, style_channels
+from tools.student.model import POS_CH, SpectralHead, make_decoder, decoder_f0e, position_channels, smooth_f0, style_channels
 from tools.student.notes import TapHead, apply_taps, fuzzy_kf, interp_np, note_smooth
 from tools.student.prosody_codes import segments
 from tools.student.train_decoder import synth
@@ -200,7 +200,7 @@ def main():
         taps = TapHead(f0net.inp.out_channels, s1['taps']['proj.bias'].shape[0]).to(device).eval()
         taps.load_state_dict(s1['taps'])
         print('learned taps:', taps.k)
-    dec = DecoderNet(ch=cfg['ch'], blocks=cfg['blocks'], film=cfg.get('dec_film', 0)).to(device)
+    dec = make_decoder(cfg).to(device)
     head = SpectralHead(ch=cfg['ch'], hn_sr=cfg['sr'] if cfg.get('hn') else 0, micro=bool(cfg.get('micro')) or bool(cfg.get('micro_gan')), micro_noise=cfg.get('micro_gan') or 0).to(device)
     dec.load_state_dict(ck['dec']); head.load_state_dict(ck['head'])
     dec.eval(); head.eval()

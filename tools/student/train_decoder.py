@@ -24,7 +24,7 @@ from scipy.io import wavfile
 
 from tools.student.data import Stats, load_split, use_preset_centroids
 from tools.student.disc import Discriminators, MelLoss, d_loss, fm_loss, g_loss
-from tools.student.model import MICRO_MAX, POS_CH, DecoderNet, PhonemeNet, SpectralHead, StyleProj, hn_glue, istft_glue, position_channels, smooth_f0, style_channels
+from tools.student.model import MICRO_MAX, POS_CH, PhonemeNet, SpectralHead, StyleProj, hn_glue, make_decoder, istft_glue, position_channels, smooth_f0, style_channels
 from tools.student.k210_f0net import load as load_stage1
 
 
@@ -231,6 +231,9 @@ def main():
     ap.add_argument('--hn', action='store_true', help='harmonic-plus-noise head (model.hn_glue): phase from an F0-driven '
                     'harmonic source + per-bin aperiodicity gate. With --finetune from a plain head: magnitude rows '
                     'copied, phase correction identity, generator optimiser fresh')
+    ap.add_argument('--dec-kind', default='repdw', choices=('repdw', 'dense'),
+                    help='dense: shallow-wide RepVGG decoder with F0/energy re-injected per block (DenseDecoderNet)')
+    ap.add_argument('--no-reinject', action='store_true', help='dense decoder without per-block F0/energy')
     ap.add_argument('--bf16', action='store_true', help='generator forward under bf16 autocast (the discriminators already are)')
     ap.add_argument('--train-encoder', type=float, default=0.0, metavar='LR_SCALE',
                     help="give the decoder its own copy of PhonemeNet and train it under the audio loss at this fraction of "
@@ -242,6 +245,7 @@ def main():
     (out / 'config.json').write_text(json.dumps(vars(args), indent=1))
     dev = torch.device(args.device)
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True      # fixed-size training crops; validate() turns it off (every length differs)
 
     cfg1, phon, _, sproj = load_stage1(args.stage1)        # sets the preset centroids (style = preset centre)
     work = Path(args.work)
@@ -263,7 +267,8 @@ def main():
         q.requires_grad_(True)
     if enc_p and enc.phon.lstm is not None:
         enc.phon.lstm.train()     # cuDNN RNN backward needs train mode; one layer, no dropout, so same output
-    dec =DecoderNet(ch=args.ch, blocks=args.blocks, film=args.dec_film).to(dev)
+    assert args.dec_kind == 'repdw' or not (args.expand or args.dec_film), '--expand/--dec-film are DecoderNet only'
+    dec = make_decoder(vars(args)).to(dev)
     head = SpectralHead(ch=args.ch, hn_sr=args.sr if args.hn else 0, micro=args.micro or bool(args.micro_gan),
                         micro_noise=args.micro_gan).to(dev)
     disc = Discriminators().to(dev)
@@ -271,8 +276,8 @@ def main():
     micro_p = list(head.micro.parameters()) if args.micro_gan else []
     rest = [p for p in list(dec.parameters()) + list(head.parameters()) if all(p is not q for q in micro_p)]
     opt_g = torch.optim.AdamW([{'params': rest}] + ([{'params': micro_p, 'lr_scale': 0.1}] if micro_p else []),
-                              args.lr, betas=(0.8, 0.99))
-    opt_d = torch.optim.AdamW(disc.parameters(), args.lr, betas=(0.8, 0.99))
+                              args.lr, betas=(0.8, 0.99), fused=dev.type == 'cuda')   # fused: no per-parameter syncs
+    opt_d = torch.optim.AdamW(disc.parameters(), args.lr, betas=(0.8, 0.99), fused=dev.type == 'cuda')
     step = 0
     if (out / 'latest.pt').exists():
         ck = torch.load(out / 'latest.pt', map_location=dev, weights_only=False)
@@ -425,7 +430,7 @@ def main():
 
 @torch.no_grad()
 def validate(dec, head, enc, val, f0e_of, audio, mel, args, out, step, log, n=40, n_wav=6):
-    dec.eval(); head.eval()
+    dec.eval(); head.eval(); torch.backends.cudnn.benchmark = False
     hop, half = args.hop, args.hop // 2
     sd = out / 'samples' / f'step_{step:06d}'
     sd.mkdir(parents=True, exist_ok=True)
@@ -447,7 +452,7 @@ def validate(dec, head, enc, val, f0e_of, audio, mel, args, out, step, log, n=40
     rec = {'step': step, 'val_mel': round(float(np.mean(losses)), 4)}
     print('VAL', rec, flush=True)
     log.write(json.dumps(rec) + '\n'); log.flush()
-    dec.train(); head.train()
+    dec.train(); head.train(); torch.backends.cudnn.benchmark = True
 
 
 if __name__ == '__main__':
