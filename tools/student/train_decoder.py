@@ -261,7 +261,9 @@ def main():
     enc_p = list(enc.phon.parameters()) if args.train_encoder else []
     for q in enc_p:
         q.requires_grad_(True)
-    dec = DecoderNet(ch=args.ch, blocks=args.blocks, film=args.dec_film).to(dev)
+    if enc_p and enc.phon.lstm is not None:
+        enc.phon.lstm.train()     # cuDNN RNN backward needs train mode; one layer, no dropout, so same output
+    dec =DecoderNet(ch=args.ch, blocks=args.blocks, film=args.dec_film).to(dev)
     head = SpectralHead(ch=args.ch, hn_sr=args.sr if args.hn else 0, micro=args.micro or bool(args.micro_gan),
                         micro_noise=args.micro_gan).to(dev)
     disc = Discriminators().to(dev)
