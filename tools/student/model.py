@@ -315,22 +315,30 @@ class RepVGGBlock(nn.Module):
 
     training: act(BN(conv_k3 z) + BN(conv_k1 z) + BN(x)),  z = cat(x, side)
     deployed: act(conv_k3' z)   (plain chain; the side channels are appended to each layer's input)
+    norm: the pre-activation is instance-normalised over the whole line (masked) and re-scaled per channel before
+    the activation, as the teacher's AdaIN blocks do; its output over a span shifts ~2.4 dB with the rest of the
+    line (scratchpad teacher_crop.py, 2026-10-26), which no local decoder can see.
     """
 
-    def __init__(self, ch, extra=0, act='leaky'):
+    def __init__(self, ch, extra=0, act='leaky', norm=False):
         super().__init__()
         self.ch, self.extra = ch, extra
+        self.norm = nn.Parameter(torch.stack([torch.ones(ch), torch.zeros(ch)])) if norm else None
         self.c3, self.c3_bn = nn.Conv1d(ch + extra, ch, 3, padding=1, bias=False), nn.BatchNorm1d(ch)
         self.c1, self.c1_bn = nn.Conv1d(ch + extra, ch, 1, bias=False), nn.BatchNorm1d(ch)
         self.id_bn = nn.BatchNorm1d(ch)
         self.act = nn.LeakyReLU(0.1) if act == 'leaky' else nn.ReLU()
         self.deployed = None                      # conv after reparameterize()
 
-    def forward(self, x, side=None):
+    def forward(self, x, side=None, mask=None):
         z = x if side is None else torch.cat([x, side], 1)
         if self.deployed is not None:
-            return self.act(self.deployed(z))
-        return self.act(self.c3_bn(self.c3(z)) + self.c1_bn(self.c1(z)) + self.id_bn(x))
+            a = self.deployed(z)
+        else:
+            a = self.c3_bn(self.c3(z)) + self.c1_bn(self.c1(z)) + self.id_bn(x)
+        if self.norm is not None:
+            a = masked_instance_norm(a, mask) * self.norm[0, :, None] + self.norm[1, :, None]
+        return self.act(a)
 
     @torch.no_grad()
     def reparameterize(self):
@@ -345,22 +353,40 @@ class RepVGGBlock(nn.Module):
             delattr(self, name)
 
 
+def masked_instance_norm(x, mask=None, eps=1e-5):
+    """x [N, C, T] -> per-channel zero mean, unit variance over each line's valid frames (mask [N, 1, T], 1 = valid;
+    None = all valid). fp32 statistics."""
+    xf = x.float()
+    if mask is None:
+        mu, var = xf.mean(-1, keepdim=True), xf.var(-1, unbiased=False, keepdim=True)
+    else:
+        m = mask.float(); n = m.sum(-1, keepdim=True).clamp(min=1)
+        mu = (xf * m).sum(-1, keepdim=True) / n
+        var = (((xf - mu) * m) ** 2).sum(-1, keepdim=True) / n
+    return ((xf - mu) * torch.rsqrt(var + eps)).to(x.dtype)
+
+
 class DenseDecoderNet(nn.Module):
     """Shallow-wide alternative to DecoderNet (same call): 1x1 input projection -> RepVGG blocks, F0/energy
     re-injected at every block. K210 shape 384 x 6 (~2.7M, about DecoderNet 384x16's size); the Pi can go wider."""
 
-    def __init__(self, in_dim=192, ch=384, blocks=6, reinject=True):
+    def __init__(self, in_dim=192, ch=384, blocks=6, reinject=True, norm=False):
         super().__init__()
-        self.reinject = reinject
+        self.reinject, self.line_norm = reinject, norm
         self.inp = nn.Conv1d(in_dim + F0_OUT, ch, 1)
-        self.blocks = nn.ModuleList(RepVGGBlock(ch, F0_OUT if reinject else 0) for _ in range(blocks))
+        self.blocks = nn.ModuleList(RepVGGBlock(ch, F0_OUT if reinject else 0, norm=norm) for _ in range(blocks))
         self.film = None
 
-    def forward(self, aligned, f0e, style=None):
+    def forward(self, aligned, f0e, style=None, mask=None):
+        """With norm, the input must be whole lines (training crops the output, see train_decoder); mask [N, 1, T]
+        marks each padded line's valid frames."""
         x = self.inp(torch.cat([aligned, f0e], 1))
         side = f0e.to(x.dtype) if self.reinject else None
-        for blk in self.blocks:
-            x = blk(x, side)
+        for blk in [None] + list(self.blocks):
+            if blk is not None:
+                x = blk(x, side, mask)
+            if mask is not None:
+                x = x * mask.to(x.dtype)          # padding stays zero, like a lone line's conv padding
         return x
 
     def receptive_field(self):
@@ -370,7 +396,8 @@ class DenseDecoderNet(nn.Module):
 def make_decoder(cfg):
     """Decoder from a stage-2 config (train_decoder args): DecoderNet unless dec_kind says otherwise."""
     if cfg.get('dec_kind', 'repdw') == 'dense':
-        return DenseDecoderNet(ch=cfg['ch'], blocks=cfg['blocks'], reinject=not cfg.get('no_reinject', False))
+        return DenseDecoderNet(ch=cfg['ch'], blocks=cfg['blocks'], reinject=not cfg.get('no_reinject', False),
+                               norm=cfg.get('dec_norm', False))
     return DecoderNet(ch=cfg['ch'], blocks=cfg['blocks'], film=cfg.get('dec_film', 0))
 
 

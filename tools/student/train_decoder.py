@@ -234,6 +234,8 @@ def main():
     ap.add_argument('--dec-kind', default='repdw', choices=('repdw', 'dense'),
                     help='dense: shallow-wide RepVGG decoder with F0/energy re-injected per block (DenseDecoderNet)')
     ap.add_argument('--no-reinject', action='store_true', help='dense decoder without per-block F0/energy')
+    ap.add_argument('--dec-norm', action='store_true', help='dense decoder: per-block instance norm over the whole line '
+                    "(the teacher's AdaIN); training runs the decoder on whole lines and crops its output")
     ap.add_argument('--bf16', action='store_true', help='generator forward under bf16 autocast (the discriminators already are)')
     ap.add_argument('--train-encoder', type=float, default=0.0, metavar='LR_SCALE',
                     help="give the decoder its own copy of PhonemeNet and train it under the audio loss at this fraction of "
@@ -268,6 +270,7 @@ def main():
     if enc_p and enc.phon.lstm is not None:
         enc.phon.lstm.train()     # cuDNN RNN backward needs train mode; one layer, no dropout, so same output
     assert args.dec_kind == 'repdw' or not (args.expand or args.dec_film), '--expand/--dec-film are DecoderNet only'
+    assert not args.dec_norm or args.dec_kind == 'dense', '--dec-norm needs --dec-kind dense'
     dec = make_decoder(vars(args)).to(dev)
     head = SpectralHead(ch=args.ch, hn_sr=args.sr if args.hn else 0, micro=args.micro or bool(args.micro_gan),
                         micro_noise=args.micro_gan).to(dev)
@@ -357,12 +360,14 @@ def main():
     while step < args.steps:
         items = [train[i] for i in rng.integers(len(train), size=args.batch)]
         aligned = enc(items)
-        xs, fs, ys, ms = [], [], [], []
+        xs, fs, ys, ms, whole = [], [], [], [], []
         for it, a in zip(items, aligned):
             T = a.shape[-1]
             s = int(rng.integers(T - seg + 1))
             xs.append(a[:, s:s + seg])
-            fs.append(f0e_train(it)[:, s:s + seg])
+            ff = f0e_train(it)
+            fs.append(ff[:, s:s + seg])
+            whole.append((a, ff, s))
             if args.micro and not args.micro_gan:
                 ms.append(torch.from_numpy(micro_cache[it.utt][s:s + seg]))
             w = audio[it.utt]
@@ -375,7 +380,17 @@ def main():
         st = torch.from_numpy(np.stack([it.style for it in items])).to(dev)
         for g in opt_g.param_groups + opt_d.param_groups:
             g['lr'] = args.lr * decay(step) * g.get('lr_scale', 1.0)       # the jitter channel learns 10x slower
-        y_hat = synth(dec, head, x, f, hop, seg_len, st, args.bf16)[:, None]
+        dec_step = dec
+        if args.dec_norm:              # whole lines through the decoder (line statistics), then the same crops
+            Tm = -(-max(a.shape[-1] for a, _, _ in whole) // 64) * 64     # few distinct shapes for cudnn.benchmark
+            xa = torch.stack([F.pad(a, (0, Tm - a.shape[-1])) for a, _, _ in whole])
+            fa = torch.stack([F.pad(ff, (0, Tm - ff.shape[-1])) for _, ff, _ in whole]).to(dev)
+            mk = torch.stack([(torch.arange(Tm) < a.shape[-1]).float()[None] for a, _, _ in whole]).to(dev)
+            with torch.autocast('cuda', dtype=torch.bfloat16, enabled=args.bf16):
+                hw = dec(xa, fa, st, mk)
+            hc = torch.stack([hw[i, :, s0:s0 + seg] for i, (_, _, s0) in enumerate(whole)])
+            dec_step = lambda *_: hc
+        y_hat = synth(dec_step, head, x, f, hop, seg_len, st, args.bf16)[:, None]
         gan = step >= args.gan_start
         if gan:
             opt_d.zero_grad(set_to_none=True)
