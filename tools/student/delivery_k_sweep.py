@@ -18,6 +18,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from tools.student import packed
 
 
 def main():
@@ -45,14 +46,14 @@ def main():
     def feats(it):
         f, segs = F_[it.utt]
         words = [k for k, (_, _, wd) in enumerate(segs) if wd]
-        b = np.load(S / 'teacher_latents' / f'{it.utt}.npz')['bert'].astype(np.float32)[words].mean(0)
+        b = packed.load(S / 'teacher_latents' / f'{it.utt}.npz')['bert'].astype(np.float32)[words].mean(0)
         return np.r_[f[words, :192].mean(0), b, np.eye(5)[int(it.utt.rsplit('_p', 1)[1])]]
     X = {it.utt: feats(it) for it in tr + va}
     Xtr = np.stack([X[it.utt] for it in tr]); Xva = np.stack([X[it.utt] for it in va])
     mu, sd = Xtr.mean(0), Xtr.std(0) + 1e-6
     Xtr, Xva = (Xtr - mu) / sd, (Xva - mu) / sd
     pre = lambda u: int(u.rsplit('_p', 1)[1])
-    s = {it.utt: np.load(w / 'render/feat' / f'{it.utt}.npz')['style_s'] for it in tr + va}
+    s = {it.utt: packed.load(w / 'render/feat' / f'{it.utt}.npz')['style_s'] for it in tr + va}
     mean_s = {p: np.mean([s[it.utt] for it in tr if pre(it.utt) == p], 0) for p in range(5)}
     dev = lambda its: np.stack([s[it.utt] - mean_s[pre(it.utt)] for it in its])
     pca = PCA(args.pcs).fit(dev(tr))

@@ -24,6 +24,7 @@ from tools.student import data as sdata
 from tools.student.data import student_frames, use_preset_centroids
 from tools.student.model import (F0Net, PhonemeNet, POS_CH, STYLE_CH, StyleProj, deploy, position_channels, smooth_f0)
 from tools.student.preview import PRESETS
+from tools.student import packed
 
 ENC = 192
 
@@ -138,7 +139,7 @@ def main():
         out = {}
         for l in open(manifest, encoding='utf-8'):
             r = json.loads(l)
-            if (Path(args.render) / 'feat' / f"{r['utt']}.npz").exists():
+            if packed.exists(Path(args.render) / 'feat' / f"{r['utt']}.npz"):
                 out.setdefault(r['style'], []).append(r)
         return out
     calib_rows, test_rows = per_preset(args.calib_manifest), per_preset(args.manifest)
@@ -146,7 +147,7 @@ def main():
         utts = calib_rows.get(cluster, [])[:args.calib] + test_rows.get(cluster, [])[:args.test]
         net, s_frame = preset_f0net(f0net, sproj, cluster)
         fls = float_layers(net, s_frame)
-        xs = [utterance_inputs(phon, sproj, cluster, np.load(Path(args.render) / 'feat' / f"{r['utt']}.npz")['tokens'].astype(np.int64),
+        xs = [utterance_inputs(phon, sproj, cluster, packed.load(Path(args.render) / 'feat' / f"{r['utt']}.npz")['tokens'].astype(np.int64),
                                cfg['sr'], cfg['hop']) for r in utts]
         # conversion check: our float layers vs PyTorch on the same (unfolded, end-padded) input
         x0 = xs[0]

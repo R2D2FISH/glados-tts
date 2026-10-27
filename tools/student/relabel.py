@@ -22,6 +22,7 @@ from scipy.io import wavfile
 
 import tools.student.data as sdata
 from tools.student.data import TEACHER_F0_HOP, TEACHER_SR, student_frames
+from tools.student import packed
 
 
 def main():
@@ -53,14 +54,14 @@ def main():
         (out / 'manifests').symlink_to((w / 'manifests').resolve())
     k, n = map(int, args.shard.split('/'))
     rows = [json.loads(l) for m in args.manifests for l in open(w / 'manifests' / f'{m}.jsonl', encoding='utf-8')]
-    rows = [r for i, r in enumerate(rows) if i % n == k and (w / 'render' / 'feat' / f"{r['utt']}.npz").exists()
+    rows = [r for i, r in enumerate(rows) if i % n == k and packed.exists(w / 'render' / 'feat' / f"{r['utt']}.npz")
             and not (out / 'render' / 'feat' / f"{r['utt']}.npz").exists()]
     print(f'{len(rows)} lines to relabel (shard {args.shard})', flush=True)
     teacher = StyleTTS2Teacher(repo=args.repo, config=args.config, checkpoint=args.checkpoint, device=args.device)
     teacher.alpha = 0.0
     t0 = time.time()
     for i, r in enumerate(rows):
-        z = np.load(w / 'render' / 'feat' / f"{r['utt']}.npz")
+        z = packed.load(w / 'render' / 'feat' / f"{r['utt']}.npz")
         tokens = z['tokens'].astype(np.int64)
         style = sdata.CENTROIDS[r['style']]
         with torch.no_grad():

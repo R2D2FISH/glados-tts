@@ -27,6 +27,7 @@ from tools.student.data import Stats, batches, collate, load_split, use_preset_c
 from tools.student.model import POS_CH, STYLE_CH, F0Net, PhonemeNet, StyleProj, position_channels, smooth_f0, style_channels
 from tools.student.notes import C2, NoteTargets, TapHead, apply_taps, note_loss, spread_loss
 from tools.student.train_predictors import evaluate, regulate, shape_loss, masks
+from tools.student import packed
 
 CH = ('pitch', 'voicing', 'energy')
 CODE_GAIN = 10.0
@@ -115,7 +116,7 @@ def utterance_styles(train, val, source, phon, sproj, device, work):
     from sklearn.linear_model import Ridge
     clip = {}
     for it in train + val:
-        z = np.load(work / 'render' / 'feat' / f'{it.utt}.npz')
+        z = packed.load(work / 'render' / 'feat' / f'{it.utt}.npz')
         clip[it.utt] = np.r_[z['style_ref'], z['style_s']].astype(np.float32)
     if source == 'clip':
         return clip

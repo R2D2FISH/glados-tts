@@ -19,6 +19,7 @@ from scipy.io import wavfile
 
 import tools.student.data as sdata
 from tools.student.data import TEACHER_F0_HOP, TEACHER_SR, student_frames
+from tools.student import packed
 
 
 def student_prosody(phon, f0net, sproj, melody, tokens, style, stats, device, vthr=0.0):
@@ -74,7 +75,7 @@ def main():
     with torch.no_grad():
         for u in args.utts.split(','):
             r = rows[u]
-            z = np.load(Path(args.render) / 'feat' / f'{u}.npz')
+            z = packed.load(Path(args.render) / 'feat' / f'{u}.npz')
             style = sdata.CENTROIDS[r['style']]
             dur, f0, en = student_prosody(phon, f0net, sproj, melody, z['tokens'].astype(np.int64), style, stats, dev, args.vthr)
             ref_s = torch.as_tensor(style, device=dev)[None]

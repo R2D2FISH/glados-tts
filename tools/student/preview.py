@@ -17,6 +17,7 @@ import torch
 from tools.student.data import TEACHER_F0_HOP, TEACHER_SR, student_frames, use_preset_centroids
 from tools.student import data as sdata
 from tools.student.model import POS_CH, STYLE_CH, position_channels, F0Net, PhonemeNet, StyleProj, smooth_f0, style_channels
+from tools.student import packed
 
 PRESETS = {0: 'sarcasm', 2: 'announcer', 1: 'deadpan', 4: 'taunt', 5: 'rant'}   # cluster -> name
 
@@ -77,10 +78,10 @@ def main():
     rows = [json.loads(l) for l in open(args.manifest, encoding='utf-8')]
     count, index = {}, []
     for r in rows:
-        if count.get(r['style'], 0) >= args.per_preset or not (render / 'feat' / f"{r['utt']}.npz").exists():
+        if count.get(r['style'], 0) >= args.per_preset or not packed.exists(render / 'feat' / f"{r['utt']}.npz"):
             continue
         count[r['style']] = count.get(r['style'], 0) + 1
-        z = np.load(render / 'feat' / f"{r['utt']}.npz")
+        z = packed.load(render / 'feat' / f"{r['utt']}.npz")
         style = cents[r['style']]
         with torch.no_grad():
             pro = student_prosody(phon, f0net, sproj, z['tokens'].astype(np.int64), style, cfg['stats'],
@@ -90,7 +91,7 @@ def main():
         audio = teacher.synthesize(r['text'], r['phonemes'], ref_s=ref_s, override=pro)
         name = f"{PRESETS.get(r['style'], r['style'])}_{r['utt']}"
         write_wav(out / f'{name}_student.wav', teacher.sample_rate, (np.clip(audio, -1, 1) * 32767).astype(np.int16))
-        (out / f'{name}_teacher.wav').write_bytes((render / 'wav' / f"{r['utt']}.wav").read_bytes())
+        (out / f'{name}_teacher.wav').write_bytes(packed.wav_bytes(render / 'wav' / f"{r['utt']}.wav"))
         index.append(f"{name}\t{r['spoken']}")
     (out / 'index.tsv').write_text('\n'.join(index) + '\n', encoding='utf-8')
     print(f'{len(index)} lines -> {out}')

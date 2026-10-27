@@ -21,6 +21,7 @@ import numpy as np
 import torch
 
 from tools.student.prosody_codes import segments
+from tools.student import packed
 
 
 def main():
@@ -43,14 +44,14 @@ def main():
         for l in open(w / 'manifests' / f'{man}.jsonl', encoding='utf-8'):
             u = json.loads(l)['utt']
             f = w / render / 'feat' / f'{u}.npz'
-            if f.exists() and not (out / f'{u}.npz').exists():
+            if packed.exists(f) and not (out / f'{u}.npz').exists():
                 files.append(f)
     print(f'{len(files)} lines to do', flush=True)
     t = StyleTTS2Teacher(repo=args.repo, config=args.config, checkpoint=args.checkpoint, device=args.device)
     m, dev = t.model, args.device
     data = []
     for f in files:
-        z = np.load(f)
+        z = packed.load(f)
         data.append((f.stem, z['tokens'].astype(np.int64), z['style_s'].astype(np.float32)))
     data.sort(key=lambda d: len(d[1]))
     t0 = time.time()

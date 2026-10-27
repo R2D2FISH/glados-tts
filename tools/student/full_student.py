@@ -27,6 +27,7 @@ from tools.student.notes import TapHead, apply_taps, fuzzy_kf, interp_np, note_s
 from tools.student.prosody_codes import segments
 from tools.student.train_decoder import synth
 from tools.student.tune_net import TuneNet
+from tools.student import packed
 
 
 def word_stretch(f0e, raw, tokens, frames, k):
@@ -217,7 +218,7 @@ def main():
     index = []
     for u in utts:
         r = rows[u]
-        z = np.load(Path(args.render) / 'feat' / f'{u}.npz')
+        z = packed.load(Path(args.render) / 'feat' / f'{u}.npz')
         y, dur = full_student(phon, f0net, sproj, dec, head, z['tokens'].astype(np.int64), sdata.CENTROIDS[r['style']],
                               cfg['sr'], cfg['hop'], device, not args.raw, args.cents, taps, args.pitch,
                               args.stretch, melody, args.vthr, tune)

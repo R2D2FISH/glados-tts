@@ -20,6 +20,7 @@ import torch.nn.functional as F
 
 from tools.student.data import load_split
 from tools.student.k210_f0net import load as load_stage1
+from tools.student import packed
 
 
 class DeliveryNet(nn.Module):
@@ -82,7 +83,7 @@ def main():
     val = load_split(w / 'render', [w / 'manifests/presets_eval.jsonl'], keep, 24000, 256)
     extra = load_split(w / 'render_distill', [w / 'manifests/distill_books.jsonl'], None, 24000, 256)
     src = {**{it.utt: w / 'render' for it in train + val}, **{it.utt: w / 'render_distill' for it in extra}}
-    style = {u: np.load(src[u] / 'feat' / f'{u}.npz')['style_s'].astype(np.float32) for u in src}
+    style = {u: packed.load(src[u] / 'feat' / f'{u}.npz')['style_s'].astype(np.float32) for u in src}
     pre = {u: int(u.rsplit('_p', 1)[1]) for u in src}
     mean_s = {p: np.mean([style[it.utt] for it in train if pre[it.utt] == p], 0) for p in range(5)}
     Y = {u: style[u] - mean_s[pre[u]] for u in src}

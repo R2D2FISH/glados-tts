@@ -14,6 +14,7 @@ from typing import List, Optional
 
 import numpy as np
 import torch
+from tools.student import packed
 
 TEACHER_SR, TEACHER_DUR_HOP, TEACHER_F0_HOP = 24000, 600, 300
 VOICED_HZ = 40.0
@@ -50,7 +51,7 @@ def use_preset_centroids(path) -> None:
 
 
 def load_item(path: Path, sr: int, hop: int) -> Optional[Item]:
-    z = np.load(path)
+    z = packed.load(path)
     tokens, dur = z['tokens'].astype(np.int64), z['dur'].astype(np.int64)
     frames = student_frames(dur, sr, hop)
     T = int(frames.sum())
@@ -89,7 +90,7 @@ def load_split(render: Path, manifests: List[Path], keep: Optional[Path], sr: in
     items = []
     for u in utts:
         p = render / 'feat' / f'{u}.npz'
-        if p.exists():
+        if packed.exists(p):
             it = load_item(p, sr, hop)
             if it is not None:
                 items.append(it)

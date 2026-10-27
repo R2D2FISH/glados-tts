@@ -21,13 +21,14 @@ import numpy as np
 from scipy.io import wavfile
 
 from tools.student.data import load_item
+from tools.student import packed
 
 MAX_CENTS = 200.0
 
 
 def refine(it, wav, sr, hop):
     import pyworld as pw
-    fs, w = wavfile.read(wav)
+    fs, w = packed.read_wav(wav)
     x = w.astype(np.float64) / 32768
     T = int(it.frames.sum())
     f0 = np.where(it.voiced[:T] > 0, np.exp(it.log_f0[:T]), 0.0).astype(np.float64)
@@ -63,7 +64,7 @@ def main():
     for m in args.manifests:
         for l in open(m, encoding='utf-8'):
             u = json.loads(l)['utt']
-            if (r / 'feat' / f'{u}.npz').exists() and (r / 'wav' / f'{u}.wav').exists():
+            if packed.exists(r / 'feat' / f'{u}.npz') and packed.exists(r / 'wav' / f'{u}.wav'):
                 jobs.append((r / 'feat' / f'{u}.npz', r / 'wav' / f'{u}.wav', out / f'{u}.npy', args.sr, args.hop))
     print(f'{len(jobs)} lines', flush=True)
     done = 0

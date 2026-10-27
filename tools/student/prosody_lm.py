@@ -25,6 +25,7 @@ import torch.nn.functional as F
 from tools.student.data import load_split
 from tools.student.k210_f0net import load as load_stage1
 from tools.student.prosody_codes import FIRST, segments
+from tools.student import packed
 
 
 class TimeMix(nn.Module):
@@ -300,7 +301,7 @@ def segment_features(items, phon, sproj, device, batch=64, clip_style=None, ext=
             e = np.r_[0, np.cumsum(it.frames)]
             extra = clip_style[it.utt] if clip_style is not None else np.zeros(0, np.float32)
             if ext is not None:
-                z = np.load(Path(ext[0]).expanduser() / f'{it.utt}.npz')
+                z = packed.load(Path(ext[0]).expanduser() / f'{it.utt}.npz')
                 if ext[1] == 'bert_s':     # PL-BERT context + the line's prosodic style (dur's last 128 channels are s itself)
                     tf = np.concatenate([z['bert'], z['dur'][:, 512:]], 1).astype(np.float32)
                 else:
@@ -497,7 +498,7 @@ def main():
     elif args.clip_style:
         cs = {}
         for it in train + val:
-            z = np.load(w / 'render' / 'feat' / f'{it.utt}.npz')
+            z = packed.load(w / 'render' / 'feat' / f'{it.utt}.npz')
             cs[it.utt] = np.r_[z['style_ref'], z['style_s']].astype(np.float32)
         mu = np.mean(list(cs.values()), 0)
         cs = {u: (v - mu) * 5 for u, v in cs.items()}           # deviations from the mean, ~unit scale
@@ -510,7 +511,7 @@ def main():
     dtarget, dinfo = None, None
     if args.delivery_dim:
         from sklearn.decomposition import PCA
-        clip = {it.utt: np.load(feat_dir[it.utt] / f'{it.utt}.npz')['style_s'].astype(np.float32) for it in train + val + pval + psteer + csteer}
+        clip = {it.utt: packed.load(feat_dir[it.utt] / f'{it.utt}.npz')['style_s'].astype(np.float32) for it in train + val + pval + psteer + csteer}
         pre = {u: int(u.rsplit('_p', 1)[1]) for u in clip}
         fit = [it for it in train if it.utt in corpus_u] if args.style_fit == 'corpus' else train
         mean_s = {p: np.mean([clip[it.utt] for it in fit if pre[it.utt] == p], 0) for p in set(pre.values())}

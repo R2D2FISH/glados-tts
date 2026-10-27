@@ -26,6 +26,7 @@ from tools.student.data import Stats, load_split, use_preset_centroids
 from tools.student.disc import Discriminators, MelLoss, d_loss, fm_loss, g_loss
 from tools.student.model import MICRO_MAX, POS_CH, PhonemeNet, SpectralHead, StyleProj, hn_glue, make_decoder, istft_glue, position_channels, smooth_f0, style_channels
 from tools.student.k210_f0net import load as load_stage1
+from tools.student import packed
 
 
 def load_audio(items, render: Path, sr: int, cache: Path):
@@ -39,7 +40,7 @@ def load_audio(items, render: Path, sr: int, cache: Path):
     import torchaudio.functional as AF
     chunks, idx, pos = [], {}, 0
     for i, it in enumerate(items):
-        file_sr, w = wavfile.read(render / 'wav' / f'{it.utt}.wav')
+        file_sr, w = packed.read_wav(render / 'wav' / f'{it.utt}.wav')
         if file_sr != sr:
             w = (AF.resample(torch.from_numpy(w.astype(np.float32)), file_sr, sr).clamp(-32768, 32767)).short().numpy()
         chunks.append(w.astype(np.int16))
@@ -62,7 +63,7 @@ def teacher_f0e(it, stats, refined_dir=None) -> torch.Tensor:
     t = np.arange(len(v))
     lf = it.log_f0
     if refined_dir is not None:
-        f = np.load(Path(refined_dir).expanduser() / f'{it.utt}.npy')
+        f = packed.load(Path(refined_dir).expanduser() / f'{it.utt}.npy')
         f = np.pad(f, (0, max(0, len(v) - len(f))))[:len(v)]
         lf = np.where(v & (f > 0), np.log(np.maximum(f, 1.0)), lf)
     lf0 = np.interp(t, t[v], lf[v]) if v.any() else np.full(len(v), 5.0)
@@ -196,6 +197,7 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--stage1', required=True, help='stage-1 checkpoint (PhonemeNet, StyleProj, stats)')
     ap.add_argument('--work', default='corpus_work')
+    ap.add_argument('--cache-dir', default='~/hdd/machine-learning/tts/student/cache', help='int16 audio cache (put in /dev/shm for speed)')
     ap.add_argument('--train', default='presets_train')
     ap.add_argument('--val', default='presets_eval')
     ap.add_argument('--keep', default='corpus_work/render_presets/keep.txt')
@@ -258,7 +260,7 @@ def main():
     train = [it for it in train if int(it.frames.sum()) >= args.seg]
     print(f'train {len(train)} val {len(val)}', flush=True)
     audio = load_audio(train + val, work / 'render', args.sr,
-                       Path('~/hdd/machine-learning/tts/student/cache').expanduser() /
+                       Path(args.cache_dir).expanduser() /
                        (f'audio_{args.train}_{args.sr}.npy' if work.name == 'corpus_work' else f'audio_{work.name}_{args.train}_{args.sr}.npy'))
     f0e_cache, micro_cache = {}, {}
 
@@ -326,9 +328,9 @@ def main():
     def f0e_of(it):
         if it.utt not in f0e_cache:
             if args.f0e_from_feat:
-                f = np.load(work / 'render' / 'feat' / f'{it.utt}.npz')['f0e'].astype(np.float32)
+                f = packed.load(work / 'render' / 'feat' / f'{it.utt}.npz')['f0e'].astype(np.float32)
                 if args.f0_refined:       # the target wav's measured pitch on voiced frames, unsmoothed: the teacher's
-                    r = np.load(Path(args.f0_refined).expanduser() / f'{it.utt}.npy')    # render wanders +-23 c
+                    r = packed.load(Path(args.f0_refined).expanduser() / f'{it.utt}.npy')    # render wanders +-23 c
                     r = np.pad(r, (0, max(0, f.shape[1] - len(r))))[:f.shape[1]]          # from its F0 input
                     v = (f[1] > 0) & (r > 0)
                     if args.micro or args.micro_gan:   # input stays the contour (the L1 path also keeps the target)

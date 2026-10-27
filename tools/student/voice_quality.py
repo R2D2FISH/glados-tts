@@ -30,6 +30,7 @@ from tools.student.full_student import Melody, full_student
 from tools.student.k210_f0net import load as load_stage1
 from tools.student.model import SpectralHead, make_decoder
 from tools.student.train_decoder import Encoder, synth, teacher_f0e
+from tools.student import packed
 
 BANDS = ((0, 1000), (1000, 2500), (2500, 5000), (5000, 11000))
 PRESETS = ('sarcasm', 'announcer', 'deadpan', 'taunt', 'rant')
@@ -105,7 +106,7 @@ def main():
         for p, rs in sorted(by.items()):
             for r in rs:
                 it = load_item(Path(args.render) / 'feat' / f"{r['utt']}.npz", sr, hop)
-                fs, w = wavfile.read(Path(args.render) / 'wav' / f"{r['utt']}.wav")
+                fs, w = packed.read_wav(Path(args.render) / 'wav' / f"{r['utt']}.wav")
                 ys = {'teacher': (w.astype(np.float32) / 32768.0, fs)}
                 T = int(it.frames.sum())
                 y = synth(dec, head, enc([it])[0][None], teacher_f0e(it, stats, cfg.get('f0_refined'))[None].to(dev), hop, (T - 1) * hop,

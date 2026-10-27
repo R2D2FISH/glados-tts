@@ -19,6 +19,7 @@ from tools.student.data import load_split
 from tools.student.k210_f0net import load as load_stage1
 from tools.student.prosody_codes import FIRST
 from tools.student.prosody_lm import ProsodyLM, WordCRF, make_batch, segment_features
+from tools.student import packed
 
 
 def pattern(t, q, sp, corr, dirs, oerr, half_bin=25.0):
@@ -71,8 +72,8 @@ def main():
     if any(c.get('clip_style') for c in cfgs):
         allv = load_split(w / 'render', [w / 'manifests/presets_train.jsonl', w / 'manifests/presets_eval.jsonl'],
                           Path(c1['out']) / 'keep_all.txt', 24000, 256)
-        cs = {it.utt: np.r_[np.load(w / 'render' / 'feat' / f'{it.utt}.npz')['style_ref'],
-                            np.load(w / 'render' / 'feat' / f'{it.utt}.npz')['style_s']].astype(np.float32) for it in allv}
+        cs = {it.utt: np.r_[packed.load(w / 'render' / 'feat' / f'{it.utt}.npz')['style_ref'],
+                            packed.load(w / 'render' / 'feat' / f'{it.utt}.npz')['style_s']].astype(np.float32) for it in allv}
         mu = np.mean(list(cs.values()), 0)
         cs = {u: (v - mu) * 5 for u, v in cs.items()}
     F_ = segment_features(val, phon, sproj, dev)

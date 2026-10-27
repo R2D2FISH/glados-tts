@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+from tools.student import packed
 
 
 def main():
@@ -47,8 +48,8 @@ def main():
     for name, (render, us) in sets.items():
         for u in us:
             f = w / render / 'feat' / f'{u}.npz'
-            if f.exists():
-                s[u] = np.load(f)['style_s'].astype(np.float32); dom[u] = name
+            if packed.exists(f):
+                s[u] = packed.load(f)['style_s'].astype(np.float32); dom[u] = name
     print(f'{len(s)} lines ({sum(d == "train" for d in dom.values())} corpus train, {sum(d == "val" for d in dom.values())} '
           f'val, {sum(d == "prose" for d in dom.values())} prose), {time.time() - t0:.0f} s', flush=True)
     pre = {u: int(u.rsplit('_p', 1)[1]) for u in s}
