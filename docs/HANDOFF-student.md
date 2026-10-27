@@ -497,3 +497,19 @@ not moved yet. Re-check at 20k/30k.
   cents-0 decoder_f0e contour it trained on; any `--cents` offset is added after it. `--cents` now defaults to 0 for a
   relabel (`f0e_from_feat`) decoder, 45 otherwise. Check on 4 listen_tune lines, relabel decoder, audio pitch (harvest
   + stonemask, loud voiced frames): grid R 0.206 without, 0.574 with.
+
+### Decoder envelope gap: the teacher normalises over the whole line (2026-10-26)
+- Slow envelope error (cepstral lifter 40, 8-frame smoothing, voiced loud frames, 6 bands; scratchpad `arm_env.py`,
+  outputs in `~/hdd/.../student/arm_env/`): relabel decoder snap_10k 3.49 train / 3.28 eval dB.
+- Null results: the decoder's own trainable PhonemeNet copy (`--train-encoder 0.3`, 5k steps) 3.52 / 3.24; 384x24
+  via `--expand` never recovered in 5k (stopped, resumable); dense 384x6 (`--dec-kind dense`, RepVGG, F0/energy
+  per block, commit 1da8678) vs RepDW 384x16 from scratch tie at every 10k (40k: 3.73/3.48 vs 3.76/3.46).
+- Cause: the teacher's decoder (AdaIN = InstanceNorm1d over the whole utterance, every block). Same inputs, the
+  middle half rendered alone vs inside the full line: 2.36 dB slow-envelope change; noise seed alone: 0.24 dB
+  (12 eval lines, scratchpad `teacher_crop.py`). A local decoder on 1 s crops can't see it.
+- Running: `stage2_dense384x6_norm_hn_relabel` (`--dec-norm`, commit 5c0d24b): per-block masked instance norm over
+  the whole line; training runs the decoder on whole padded lines and crops its output. Score at matched steps
+  against the dense run above. K210 cost if it works: per-layer line statistics (two passes or a CPU reduction
+  between layers) — to design.
+- Trainer speed: cudnn.benchmark + fused AdamW, 0.62 -> 0.34 s/step; the 41M discriminators are ~255 ms of it.
+  The 3090 BF16 unlock is NOT active yet (initramfs loads `gpu_unlock?` literally; see memory/user notes).
