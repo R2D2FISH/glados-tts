@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from tools.student.data import load_split
 from tools.student.k210_f0net import load as load_stage1
 from tools.student import packed
+from tools.paths import DATA
 
 
 class DeliveryNet(nn.Module):
@@ -65,7 +66,7 @@ def r2(pred, true):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--out', required=True)
-    ap.add_argument('--stage1', default='~/hdd/machine-learning/tts/student/stage1_presets_pos/best.pt')
+    ap.add_argument('--stage1', default=str(DATA / 'student/stage1_presets_pos/best.pt'))
     ap.add_argument('--work', default='corpus_work')
     ap.add_argument('--epochs', type=int, default=30)
     ap.add_argument('--batch', type=int, default=128)

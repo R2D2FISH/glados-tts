@@ -28,6 +28,7 @@ from tools.student.prosody_codes import segments
 from tools.student.train_decoder import synth
 from tools.student.tune_net import TuneNet
 from tools.student import packed
+from tools.paths import DATA, fix
 
 
 def word_stretch(f0e, raw, tokens, frames, k):
@@ -180,7 +181,7 @@ def main():
     ap.add_argument('--vthr', type=float, default=0.0, help='voicing logit threshold (decoder_f0e)')
     ap.add_argument('--raw', action='store_true', help='F0Net straight into smooth_f0 (before decoder_f0e)')
     ap.add_argument('--cents', type=float, help='pitch offset (decoder_f0e); default 45 (the 384x16 decoder renders ~30-45 cents flat), 0 for a relabel (--f0e-from-feat) decoder')
-    ap.add_argument('--tune', default=str(Path.home() / 'hdd/machine-learning/tts/student/tune_net/best.pt'),
+    ap.add_argument('--tune', default=str(DATA / 'student/tune_net/best.pt'),
                     help="TuneNet checkpoint (A440 pitch corrector, applied last); 'none' to skip")
     args = ap.parse_args()
     device = torch.device(args.device)
@@ -195,7 +196,7 @@ def main():
     else:
         _, phon, f0net, sproj = load_stage1(args.stage1 or cfg['stage1'])                       # sets the preset centroids
         phon, f0net, sproj = phon.to(device), f0net.to(device), sproj.to(device)
-    s1 = torch.load(Path(args.stage1 or cfg['stage1']).expanduser(), map_location='cpu', weights_only=False)
+    s1 = torch.load(Path(fix(args.stage1 or cfg['stage1'])).expanduser(), map_location='cpu', weights_only=False)
     taps = None
     if s1.get('taps'):
         taps = TapHead(f0net.inp.out_channels, s1['taps']['proj.bias'].shape[0]).to(device).eval()

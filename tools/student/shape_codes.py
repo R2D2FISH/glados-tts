@@ -29,6 +29,7 @@ from scipy.fft import dct
 
 from tools.student.data import load_split
 from tools.student.prosody_codes import descriptors
+from tools.paths import DATA
 
 NC = 4            # DCT coefficients 1..NC (slope, curvature, ...); DC (level) is the level code's job
 
@@ -93,9 +94,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--levels', required=True, help='prosody_codes --mode level .pkl (the base tokens)')
     ap.add_argument('--out', required=True)
-    ap.add_argument('--stage1', default='~/hdd/machine-learning/tts/student/stage1_presets_pos/best.pt')
+    ap.add_argument('--stage1', default=str(DATA / 'student/stage1_presets_pos/best.pt'))
     ap.add_argument('--work', default='corpus_work')
-    ap.add_argument('--cache', default='~/hdd/machine-learning/tts/student/cache/shape_words.pkl')
+    ap.add_argument('--cache', default=str(DATA / 'student/cache/shape_words.pkl'))
     ap.add_argument('--min-words', type=int, default=4000)
     ap.add_argument('--kappa', type=float, default=0.4)
     ap.add_argument('--gain', type=float, default=0.03, help='held-out probe gain over the prior, nats/word')

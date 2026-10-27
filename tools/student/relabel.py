@@ -23,11 +23,12 @@ from scipy.io import wavfile
 import tools.student.data as sdata
 from tools.student.data import TEACHER_F0_HOP, TEACHER_SR, student_frames
 from tools.student import packed
+from tools.paths import DATA
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    S = '~/hdd/machine-learning/tts/student'
+    S = DATA / 'student'
     ap.add_argument('--out', required=True, help='work dir to create (render/ and manifests/ inside)')
     ap.add_argument('--stage1', default=f'{S}/stage3_snap_oracle/epoch_04.pt', help='code-conditioned F0Net')
     ap.add_argument('--lm', default=f'{S}/prosody_lm_snap_dcode_h8x4/best.pt')

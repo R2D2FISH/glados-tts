@@ -19,6 +19,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from tools.student import packed
+from tools.paths import DATA
 
 
 def main():
@@ -35,7 +36,7 @@ def main():
     from tools.student.data import load_split
     from tools.student.k210_f0net import load as load_stage1
     from tools.student.prosody_lm import segment_features
-    S = Path.home() / 'hdd/machine-learning/tts/student'
+    S = DATA / 'student'
     w = Path(args.work)
     c1, phon, _, sproj = load_stage1(S / 'stage1_presets_pos/best.pt')
     keep = Path(c1['out']) / 'keep_all.txt'

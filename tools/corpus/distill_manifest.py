@@ -20,6 +20,7 @@ from pathlib import Path
 
 from tools.corpus.passages import prose_from_text
 from tools.corpus.preset_manifest import CLUSTER, PRESETS
+from tools.paths import DATA
 
 WEIGHTS = (2, 2, 4, 2, 1)       # sarcasm, announcer, deadpan, taunt, rant: every preset well covered, deadpan most
 
@@ -29,7 +30,7 @@ def main():
     ap.add_argument('--books', required=True, help='folder of .txt books')
     ap.add_argument('--n', type=int, default=60000)
     ap.add_argument('--work', default='corpus_work')
-    ap.add_argument('--seeds', default='~/hdd/machine-learning/tts/style_clusters/preset_seeds.json')
+    ap.add_argument('--seeds', default=str(DATA / 'style_clusters/preset_seeds.json'))
     ap.add_argument('--out', required=True)
     ap.add_argument('--batch', type=int, default=256)
     ap.add_argument('--seed', type=int, default=0)

@@ -7,6 +7,7 @@ import torch
 from tools.student.data import Stats, load_split, use_preset_centroids
 from tools.student.model import POS_CH, STYLE_CH, F0Net, PhonemeNet, StyleProj
 from tools.student.train_predictors import evaluate
+from tools.paths import fix
 
 
 def main():
@@ -14,8 +15,8 @@ def main():
     cfg = ck['config']
     if cfg.get('preset_centroids'):
         use_preset_centroids(cfg['preset_centroids'])
-    work = Path(cfg['work'])
-    kept = Path(cfg['out']).expanduser() / 'keep_all.txt'
+    work = Path(fix(cfg['work']))
+    kept = Path(fix(cfg['out'])).expanduser() / 'keep_all.txt'
     val = load_split(work / 'render', [work / 'manifests' / f"{cfg['val']}.jsonl"], kept, cfg['sr'], cfg['hop'])
     stats = Stats.__new__(Stats); stats.e_mean, stats.e_std = cfg['stats']['e_mean'], cfg['stats']['e_std']
     phon = PhonemeNet(noise_dim=cfg.get('noise', 0)).cuda()

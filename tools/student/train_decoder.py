@@ -27,6 +27,7 @@ from tools.student.disc import Discriminators, MelLoss, d_loss, fm_loss, g_loss
 from tools.student.model import MICRO_MAX, POS_CH, PhonemeNet, SpectralHead, StyleProj, hn_glue, make_decoder, istft_glue, position_channels, smooth_f0, style_channels
 from tools.student.k210_f0net import load as load_stage1
 from tools.student import packed
+from tools.paths import CACHE, fix
 
 
 def load_audio(items, render: Path, sr: int, cache: Path):
@@ -63,7 +64,7 @@ def teacher_f0e(it, stats, refined_dir=None) -> torch.Tensor:
     t = np.arange(len(v))
     lf = it.log_f0
     if refined_dir is not None:
-        f = packed.load(Path(refined_dir).expanduser() / f'{it.utt}.npy')
+        f = packed.load(Path(fix(refined_dir)).expanduser() / f'{it.utt}.npy')
         f = np.pad(f, (0, max(0, len(v) - len(f))))[:len(v)]
         lf = np.where(v & (f > 0), np.log(np.maximum(f, 1.0)), lf)
     lf0 = np.interp(t, t[v], lf[v]) if v.any() else np.full(len(v), 5.0)
@@ -197,7 +198,7 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--stage1', required=True, help='stage-1 checkpoint (PhonemeNet, StyleProj, stats)')
     ap.add_argument('--work', default='corpus_work')
-    ap.add_argument('--cache-dir', default='~/hdd/machine-learning/tts/student/cache', help='int16 audio cache (put in /dev/shm for speed)')
+    ap.add_argument('--cache-dir', default=str(CACHE), help='int16 audio cache (regenerable; RAM by default)')
     ap.add_argument('--train', default='presets_train')
     ap.add_argument('--val', default='presets_eval')
     ap.add_argument('--keep', default='corpus_work/render_presets/keep.txt')

@@ -25,12 +25,13 @@ from tools.student.data import student_frames, use_preset_centroids
 from tools.student.model import (F0Net, PhonemeNet, POS_CH, STYLE_CH, StyleProj, deploy, position_channels, smooth_f0)
 from tools.student.preview import PRESETS
 from tools.student import packed
+from tools.paths import fix
 
 ENC = 192
 
 
 def load(ckpt):
-    ck = torch.load(Path(ckpt).expanduser(), map_location='cpu', weights_only=False)
+    ck = torch.load(Path(fix(ckpt)).expanduser(), map_location='cpu', weights_only=False)
     cfg = ck['config']
     use_preset_centroids(cfg['preset_centroids'])
     phon = PhonemeNet(noise_dim=cfg.get('noise', 0))

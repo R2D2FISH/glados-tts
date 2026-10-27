@@ -29,6 +29,7 @@ from tools.student.eval_f0_words import load, predict
 from tools.student.data import load_split
 from tools.student.notes import C2
 from tools.student.prosody_codes import segments
+from tools.paths import DATA
 
 MIN_FRAMES, JUMP, SNAP, GRACE_MAX, FIT_RMS, MAX_L = 9, 150.0, 3, 15, 40.0, 12
 KINDS = ['flat', 'grace_down', 'grace_up', 'snap_down', 'snap_up', 'glide_down', 'glide_up', 'other']
@@ -141,7 +142,7 @@ def main():
         melody = Melody(args.lm, cb, dev)
     w = Path(args.work)
     val = load_split(w / 'render', [w / 'manifests/presets_eval.jsonl'],
-                     Path('~/hdd/machine-learning/tts/student/stage1_presets_pos/keep_all.txt').expanduser(), 24000, 256)
+                     DATA / 'student/stage1_presets_pos/keep_all.txt', 24000, 256)
     T, P, by_final = [], [], []
     by = defaultdict(Counter)
     for it in val:

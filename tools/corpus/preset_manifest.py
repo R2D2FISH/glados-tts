@@ -15,6 +15,7 @@ import argparse
 import json
 import random
 from pathlib import Path
+from tools.paths import DATA
 
 PRESETS = ['sarcasm', 'announcer', 'deadpan', 'taunt', 'rant']
 CLUSTER = {'sarcasm': 0, 'announcer': 2, 'deadpan': 1, 'taunt': 4, 'rant': 5}
@@ -34,7 +35,7 @@ def pick(rng, weights):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--work', default='corpus_work')
-    ap.add_argument('--seeds', default='~/hdd/machine-learning/tts/style_clusters/preset_seeds.json')
+    ap.add_argument('--seeds', default=str(DATA / 'style_clusters/preset_seeds.json'))
     ap.add_argument('--out', required=True)
     ap.add_argument('--paired', type=int, default=3000, help='items also rendered under two other presets')
     ap.add_argument('--seed', type=int, default=0)

@@ -513,3 +513,13 @@ not moved yet. Re-check at 20k/30k.
   between layers) — to design.
 - Trainer speed: cudnn.benchmark + fused AdamW, 0.62 -> 0.34 s/step; the 41M discriminators are ~255 ms of it.
   The 3090 BF16 unlock is NOT active yet (initramfs loads `gpu_unlock?` literally; see memory/user notes).
+
+### Data moved to the SSD copy (2026-10-27)
+- The ZFS mirror lost a disk (WD100EMAZ dead); until the replacement resilvers, everything reads from the SSD copy
+  `~/hdd-backup/machine-learning/tts` via `tools/paths.py` (`DATA`; `GLADOS_DATA` overrides). Old `~/hdd` paths in
+  checkpoint configs go through `paths.fix()`. `corpus_work` and `StyleTTS2/Models/GLaDOS` symlinks point there too.
+- Per-utterance dirs there are packed (`DIR.pack/`, wavs as FLAC; `tools/student/packed.py`); readers fall back
+  from `DIR/x` to the pack. Finished runs' checkpoints there are generator-only (no disc/opt: not resumable);
+  the full originals and old StyleTTS2 epochs stay on the HDD. Audio caches default to `/dev/shm/glados-cache`.
+- SSD is tight (~46 GB free): keep only latest.pt + best per run. Revert: `GLADOS_DATA=~/hdd/machine-learning/tts`
+  (or change the default) and repoint the two symlinks.

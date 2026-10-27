@@ -14,12 +14,13 @@ import numpy as np
 import torch
 
 from tools.student.eval_prosody_lm import pattern, word_cents
+from tools.paths import DATA
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--codes', required=True)
-    ap.add_argument('--cache', default='~/hdd/machine-learning/tts/student/cache/shape_words.pkl',
+    ap.add_argument('--cache', default=str(DATA / 'student/cache/shape_words.pkl'),
                     help='per-word text features (shape_codes.py cache)')
     ap.add_argument('--work', default='corpus_work')
     ap.add_argument('--count-w', type=float, default=0.5, help='penalty per relative word-count difference')

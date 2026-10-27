@@ -24,6 +24,7 @@ from tools.student.model import POS_CH, STYLE_CH, F0Net, PhonemeNet, StyleProj, 
 from tools.student.notes import C2
 from tools.student.prosody_codes import FIRST, descriptors
 from tools.student.train_swapd import CODE_GAIN, frame_codes
+from tools.paths import DATA
 
 
 def load(path, device):
@@ -89,7 +90,7 @@ def main():
         phon, f0, sp, cb, code_dim = load(path, dev)
         if val is None:
             val = load_split(w / 'render', [w / 'manifests/presets_eval.jsonl'],
-                             Path('~/hdd/machine-learning/tts/student/stage1_presets_pos/keep_all.txt').expanduser(), 24000, 256)
+                             DATA / 'student/stage1_presets_pos/keep_all.txt', 24000, 256)
             teacher = {it.utt: word_stats(it, it.log_f0) for it in val}
         preds = {it.utt: word_stats(it, predict(it, phon, f0, sp, cb, code_dim, dev)) for it in val}
         for k in args.stretch:

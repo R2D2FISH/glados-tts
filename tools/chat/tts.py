@@ -13,8 +13,9 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from tools.paths import DATA
 
-S = Path('~/hdd/machine-learning/tts/student').expanduser()
+S = DATA / 'student'
 SR = 24000
 # StyleTTS2 text_utils.symbols (index = token id; the pad '$' is 0; a repeated symbol keeps its last index, as there)
 _SYMBOLS = (['$'] + list(';:,.!?¡¿—…"«»“” ') + list('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz')

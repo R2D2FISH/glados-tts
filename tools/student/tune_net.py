@@ -26,6 +26,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from tools.student.data import student_frames
+from tools.paths import DATA
 
 CENTS = 1200 / math.log(2)
 A440 = math.log(440.0)
@@ -125,8 +126,8 @@ def evaluate(model, val, device):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--out', required=True)
-    ap.add_argument('--feat', default=str(Path.home() / 'hdd/machine-learning/tts/student/relabel_8x4/render/feat'))
-    ap.add_argument('--ref', default=str(Path.home() / 'hdd/machine-learning/tts/student/f0_refined_relabel'))
+    ap.add_argument('--feat', default=str(DATA / 'student/relabel_8x4/render/feat'))
+    ap.add_argument('--ref', default=str(DATA / 'student/f0_refined_relabel'))
     ap.add_argument('--work', default='corpus_work')
     ap.add_argument('--steps', type=int, default=20000)
     ap.add_argument('--batch', type=int, default=48)

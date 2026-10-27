@@ -34,6 +34,7 @@ import numpy as np
 from tools.student.data import load_split
 from tools.student.model import SPACE_TOKEN
 from tools.student.notes import C2, fuzzy_kf, interp_np
+from tools.paths import DATA
 
 NPTS, MIN_VOICED = 8, 3
 PEAK_BIN, N_PEAK = 150.0, 6
@@ -161,7 +162,7 @@ def main():
     ap.add_argument('--snap', action='store_true', help='settle_peak: split each peak bin into slow / fast fall (SNAP_FRAMES)')
     ap.add_argument('--bin', type=float, default=50.0, help='level mode: bin width in cents')
     ap.add_argument('--work', default='corpus_work')
-    ap.add_argument('--keep', default='~/hdd/machine-learning/tts/student/stage1_presets_pos/keep_all.txt')
+    ap.add_argument('--keep', default=str(DATA / 'student/stage1_presets_pos/keep_all.txt'))
     ap.add_argument('--distill-manifest', default='distill_books', help='manifest name for --distill')
     ap.add_argument('--distill', action='store_true', help='level mode: also code the prosody-only distillation lines '
                     '(render_distill, manifests/distill_books.jsonl; no keep filter, they have no audio to score) with '
