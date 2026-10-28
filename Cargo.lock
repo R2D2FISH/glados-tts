@@ -432,6 +432,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ttsrun"
+version = "0.1.0"
+dependencies = [
+ "dock",
+ "embedded-sdmmc",
+ "k210",
+ "k210-rt",
+ "libm",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"

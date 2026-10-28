@@ -55,6 +55,15 @@ audio, SD, and later a compact Claude client. No MicroPython.
   137 ms for ~6.8 s (~40 ms weight streaming + ~12 ms per folded row), about 2-3% of real time. The 3.5 MB bundle
   doesn't fit twice, so the blob is realigned in place to 256 bytes inside the bundle buffer and rewritten through
   the uncached alias.
+- `ttsrun`: decoder (KPU) + spectral head (CPU, both harts) on the board, from glados-tts `tools/k210/tts_export.py`
+  (/TTS: DEC.KPN, DECQ.BIN, HEADW.BIN, LINEn.BIN holding the decoder's input map and the F0 track; inputs still computed on
+  the host). The input map is read from SD straight into the AI SRAM; the head reads the decoder's output out of the AI
+  SRAM (dequantized per frame, 8 cached); noise phases are hashed per (frame, bin), so either hart draws any frame; the
+  harmonic source is generated a chunk ahead into a 4K ring and the overlap-add ring streams finished samples to
+  /TTS/OUTn.RAW, so memory doesn't grow with the line (4.7 MB static, 10 s line tested). 44.6-47.0 dB SNR vs the host
+  reference (int8 simulation + head_ref.py). At 390 MHz: 44-46% of real time (KPU 1.6-2.9%, projection 21%,
+  frames 9%, source 6%, up-sampling 4%, overlap-add 2%), plus ~18% for embedded-sdmmc writes (test only; a device
+  plays over I2S).
 - `headbench`: CPU cost of the TTS student's spectral head (384 -> 4 x 257 projection, harmonic source, 512-point
   real FFT pair, HN glue, overlap-add), per second of 24 kHz audio at iSTFT hop 256 and 128. Naive f32 loop: hop 256
   is 164% of a hart at 390 MHz, 92% of it the projection (16 cycles/MAC: one dependent fmadd chain, 1.58 MB of weights
