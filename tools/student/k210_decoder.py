@@ -114,6 +114,7 @@ def main():
     ap.add_argument('--width', type=int, default=64, help='frames per folded row (incl. 2 x halo)')
     ap.add_argument('--pct', type=float, default=100.0, help='activation range percentile (100 = min/max)')
     ap.add_argument('--cle', type=float, default=1.0, help='cross-layer equalization alpha (omit: none)')
+    ap.add_argument('--bundle', help='write a glados-k210 kpunet board test bundle (the chain + 2 test lines with golden outputs)')
     ap.add_argument('--layers', action='store_true', help='per-layer int8 vs float SNR on the first test line')
     ap.add_argument('--wav-dir', help='write teacher / float / int8 renders of the test lines here')
     args = ap.parse_args()
@@ -160,6 +161,11 @@ def main():
         post[-1] = None
     chain = kpu.compile_chain(fq, calib, H, args.width, args.pct, post_ranges=post)
     print(f'compiled: {len(chain.layers)} layers, blob {len(chain.blob) / 1e6:.2f} MB, map {H} x {args.width}')
+    if args.bundle:
+        cases = [(f'decoder {utts[j]} H{maps[j].shape[1]}', chain.iq.q(maps[j] * in_scale[:, None, None]))
+                 for j in range(args.calib, min(args.calib + 2, len(utts)))]
+        n = kpu.write_chain_bundle(args.bundle, chain, cases)
+        print(f'bundle: {n} bytes ({len(cases)} cases) -> {args.bundle}')
     if args.layers:                                       # where the int8 error comes from: per-layer SNR vs float
         j = args.calib
         xf = maps[j] * in_scale[:, None, None]
