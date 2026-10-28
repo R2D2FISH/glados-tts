@@ -49,6 +49,11 @@ audio, SD, and later a compact Claude client. No MicroPython.
 - `sdprobe`: bit-bangs the card's native SD bus and maps DAT0-3 to pads. Result: only DAT0 (26) and
   DAT3 (29) reach the K210; DAT1/DAT2 are not wired, so 4-bit SD needs two wires soldered from the TF
   socket to free pads. SD stays SPI (1 data line in each direction). The card must be freshly powered.
+- `headbench`: CPU cost of the TTS student's spectral head (384 -> 4 x 257 projection, harmonic source, 512-point
+  real FFT pair, HN glue, overlap-add), per second of 24 kHz audio at iSTFT hop 256 and 128. Naive f32 loop: hop 256
+  is 164% of a hart at 390 MHz, 92% of it the projection (16 cycles/MAC: one dependent fmadd chain, 1.58 MB of weights
+  per frame). Each weight reused across 8 frames: 3.8 cycles/MAC (16 frames: no further gain, compute-bound), so the
+  whole hop-128 head is ~62% of one hart at 598 MHz.
 - `sdtest`, `lcdtest`, `audiotest`: M3 bring-up (SD over SPI1 DMA; ST7789 LCD over SPI0 octal DMA, 10 ms/frame; I2S mic/speaker DMA with PLL2 at 49.111 MHz).
 
 Development never writes the SPI flash: images are ISP-loaded into SRAM by the host daemon in the

@@ -1,0 +1,431 @@
+//! What the student's spectral head costs on the CPU, per second of 24 kHz audio, at iSTFT hop 256 (one head frame per
+//! decoder frame, 50% overlap) and hop 128 (glados-tts `--head-up 2`, 75% overlap). Per head frame, in f32 on hart 0:
+//! the 384 -> 4 x 257 projection (random weights of the real shape), the harmonic source (3 sines per sample), its
+//! 512-point STFT, the harmonic-plus-noise glue per bin, the inverse STFT and overlap-add. Stages are timed apart
+//! with mcycle. First a round trip through the real FFT pair checks the maths.
+#![no_std]
+#![no_main]
+
+use core::f32::consts::PI;
+use k210::{println, sysctl};
+use k210_rt as _;
+use libm::{cosf, expf, sinf, sqrtf};
+
+const CH: usize = 384;
+const BINS: usize = 257;
+const OUT: usize = 4 * BINS;
+const NFFT: usize = 512;
+const HALF: usize = NFFT / 2;
+const SR: f32 = 24000.0;
+
+static mut W: [f32; OUT * CH] = [0.0; OUT * CH]; // 1.58 MB, row-major [out][ch]
+static mut BIAS: [f32; OUT] = [0.0; OUT];
+
+struct Fft {
+    tw: [(f32, f32); HALF / 2], // 256-point complex FFT twiddles e^{-2 pi i k / 256}
+    rev: [u16; HALF],
+    rt: [(f32, f32); HALF + 1], // real-FFT post-twiddles e^{-2 pi i k / 512}
+}
+
+impl Fft {
+    fn new() -> Self {
+        let mut f = Fft { tw: [(0.0, 0.0); HALF / 2], rev: [0; HALF], rt: [(0.0, 0.0); HALF + 1] };
+        for k in 0..HALF / 2 {
+            let a = -2.0 * PI * k as f32 / HALF as f32;
+            f.tw[k] = (cosf(a), sinf(a));
+        }
+        let bits = HALF.trailing_zeros();
+        for i in 0..HALF {
+            f.rev[i] = ((i as u32).reverse_bits() >> (32 - bits)) as u16;
+        }
+        for k in 0..=HALF {
+            let a = -2.0 * PI * k as f32 / NFFT as f32;
+            f.rt[k] = (cosf(a), sinf(a));
+        }
+        f
+    }
+
+    /// In-place 256-point complex FFT; inverse = conjugate twiddles (unscaled).
+    fn cfft(&self, re: &mut [f32; HALF], im: &mut [f32; HALF], inv: bool) {
+        for i in 0..HALF {
+            let j = self.rev[i] as usize;
+            if j > i {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+        let mut len = 2;
+        while len <= HALF {
+            let step = HALF / len;
+            for s in (0..HALF).step_by(len) {
+                for k in 0..len / 2 {
+                    let (wr, wi0) = self.tw[k * step];
+                    let wi = if inv { -wi0 } else { wi0 };
+                    let (a, b) = (s + k, s + k + len / 2);
+                    let tr = re[b] * wr - im[b] * wi;
+                    let ti = re[b] * wi + im[b] * wr;
+                    re[b] = re[a] - tr;
+                    im[b] = im[a] - ti;
+                    re[a] += tr;
+                    im[a] += ti;
+                }
+            }
+            len <<= 1;
+        }
+    }
+
+    /// Real 512-point FFT through one 256-point complex FFT: x -> X[0..=256].
+    fn rfft(&self, x: &[f32; NFFT], xr: &mut [f32; BINS], xi: &mut [f32; BINS]) {
+        let (mut zr, mut zi) = ([0.0f32; HALF], [0.0f32; HALF]);
+        for n in 0..HALF {
+            zr[n] = x[2 * n];
+            zi[n] = x[2 * n + 1];
+        }
+        self.cfft(&mut zr, &mut zi, false);
+        for k in 0..=HALF {
+            let (ar, ai) = (zr[k % HALF], zi[k % HALF]);
+            let (br, bi) = (zr[(HALF - k) % HALF], -zi[(HALF - k) % HALF]); // conj Z[N/2 - k]
+            let (er, ei) = (0.5 * (ar + br), 0.5 * (ai + bi));
+            let (dr, di) = (0.5 * (ar - br), 0.5 * (ai - bi)); // (Z - conj Z') / 2
+            let (or_, oi) = (di, -dr); // divided by i
+            let (wr, wi) = self.rt[k];
+            xr[k] = er + or_ * wr - oi * wi;
+            xi[k] = ei + or_ * wi + oi * wr;
+        }
+    }
+
+    /// Inverse of rfft: X[0..=256] -> x[512] (scaled 1/512, like numpy irfft).
+    fn irfft(&self, xr: &[f32; BINS], xi: &[f32; BINS], x: &mut [f32; NFFT]) {
+        let (mut zr, mut zi) = ([0.0f32; HALF], [0.0f32; HALF]);
+        for k in 0..HALF {
+            let (ar, ai) = (xr[k], xi[k]);
+            let (br, bi) = (xr[HALF - k], -xi[HALF - k]); // conj X[N/2 - k]
+            let (er, ei) = (0.5 * (ar + br), 0.5 * (ai + bi));
+            let (dr, di) = (0.5 * (ar - br), 0.5 * (ai - bi));
+            let (wr, wi) = (self.rt[k].0, -self.rt[k].1); // e^{+2 pi i k / 512}
+            let (or_, oi) = (dr * wr - di * wi, dr * wi + di * wr);
+            zr[k] = er - oi; // Fe + i Fo
+            zi[k] = ei + or_;
+        }
+        self.cfft(&mut zr, &mut zi, true);
+        let s = 1.0 / HALF as f32;
+        for n in 0..HALF {
+            x[2 * n] = zr[n] * s;
+            x[2 * n + 1] = zi[n] * s;
+        }
+    }
+}
+
+struct Rng(u32);
+impl Rng {
+    fn next(&mut self) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0
+    }
+    fn unit(&mut self) -> f32 {
+        (self.next() >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Times {
+    proj: u64,
+    src: u64,
+    stft: u64,
+    glue: u64,
+    istft: u64,
+}
+
+struct State {
+    win: [f32; NFFT],
+    srcbuf: [f32; NFFT], // last NFFT source samples
+    ola: [f32; NFFT],
+    phase: f32,
+    cos_t: [f32; 1024],
+    sin_t: [f32; 1024],
+    rng: Rng,
+}
+
+/// One head frame at `hop`; `x` is the decoder feature vector. Returns a checksum of the samples it finished.
+fn frame(f: &Fft, st: &mut State, x: &[f32; CH], hop: usize, f0: f32, t: &mut Times) -> f32 {
+    let w = unsafe { &*core::ptr::addr_of!(W) };
+    let bias = unsafe { &*core::ptr::addr_of!(BIAS) };
+    let mut h = [0.0f32; OUT];
+    let c0 = k210::cycles();
+    for o in 0..OUT {
+        let row = &w[o * CH..o * CH + CH];
+        let mut acc = bias[o];
+        for c in 0..CH {
+            acc += row[c] * x[c];
+        }
+        h[o] = acc;
+    }
+    let c1 = k210::cycles();
+    // harmonic source: band-limited sum of all harmonics below 0.95 Nyquist, closed form (3 sines / sample)
+    st.srcbuf.copy_within(hop.., 0);
+    let k = libm::floorf(0.95 * SR / 2.0 / f0).max(1.0);
+    for n in NFFT - hop..NFFT {
+        st.phase += 2.0 * PI * f0 / SR;
+        if st.phase > 2.0 * PI {
+            st.phase -= 2.0 * PI;
+        }
+        let den = sinf(st.phase / 2.0);
+        st.srcbuf[n] = if den.abs() > 1e-6 { sinf(k * st.phase / 2.0) * sinf((k + 1.0) * st.phase / 2.0) / den } else { 0.0 };
+    }
+    let c2 = k210::cycles();
+    let mut fr = [0.0f32; NFFT];
+    for n in 0..NFFT {
+        fr[n] = st.srcbuf[n] * st.win[n];
+    }
+    let (mut sr, mut si) = ([0.0f32; BINS], [0.0f32; BINS]);
+    f.rfft(&fr, &mut sr, &mut si);
+    let c3 = k210::cycles();
+    // Y = M (sqrt(h) r S/|S| + sqrt(1 - h) u)
+    let (mut yr, mut yi) = ([0.0f32; BINS], [0.0f32; BINS]);
+    for b in 0..BINS {
+        let m = expf(h[b].min(8.0));
+        let (cr, ci) = (h[BINS + b], h[2 * BINS + b]);
+        let rn = 1.0 / sqrtf(cr * cr + ci * ci).max(1e-6);
+        let a = 1.0 / (1.0 + expf(-h[3 * BINS + b]));
+        let mag = sqrtf(sr[b] * sr[b] + si[b] * si[b]);
+        let hh = ((1.0 - a) * mag / (mag + 1.0)).clamp(1e-4, 1.0 - 1e-4);
+        let (sh, sn) = (sqrtf(hh), sqrtf(1.0 - hh));
+        let inv = 1.0 / mag.max(1e-6);
+        let (pr, pi) = (sr[b] * inv, si[b] * inv); // S / |S|
+        let (rr, ri) = (cr * rn, ci * rn);
+        let (hr, hi) = (rr * pr - ri * pi, rr * pi + ri * pr);
+        let j = (st.rng.next() >> 22) as usize; // random unit phasor from a table
+        yr[b] = m * (sh * hr + sn * st.cos_t[j]);
+        yi[b] = m * (sh * hi + sn * st.sin_t[j]);
+    }
+    let c4 = k210::cycles();
+    let mut y = [0.0f32; NFFT];
+    f.irfft(&yr, &yi, &mut y);
+    let gain = 1.0 / (NFFT as f32 / hop as f32 * 0.375); // sum of hann^2 over the overlapping frames
+    for n in 0..NFFT {
+        st.ola[n] += y[n] * st.win[n] * gain;
+    }
+    let mut sum = 0.0;
+    for n in 0..hop {
+        sum += st.ola[n];
+    }
+    st.ola.copy_within(hop.., 0);
+    for v in st.ola[NFFT - hop..].iter_mut() {
+        *v = 0.0;
+    }
+    let c5 = k210::cycles();
+    t.proj += c1 - c0;
+    t.src += c2 - c1;
+    t.stft += c3 - c2;
+    t.glue += c4 - c3;
+    t.istft += c5 - c4;
+    sum
+}
+
+/// The projection for FB frames per pass over the weights (each weight read once per FB frames), 2 output rows x FB
+/// frames of independent accumulators (hides the FPU's fused multiply-add latency). out[f][o].
+const FB: usize = 4;
+#[inline(always)]
+fn fma(a: f32, b: f32, c: f32) -> f32 {
+    let r: f32;
+    unsafe { core::arch::asm!("fmadd.s {0}, {1}, {2}, {3}", out(freg) r, in(freg) a, in(freg) b, in(freg) c, options(pure, nomem, nostack)) };
+    r
+}
+#[inline(never)]
+fn proj_batched(x: &[[f32; CH]; FB], out: &mut [[f32; OUT]; FB]) {
+    let w = unsafe { &*core::ptr::addr_of!(W) };
+    let bias = unsafe { &*core::ptr::addr_of!(BIAS) };
+    for o in (0..OUT).step_by(2) {
+        let (r0, r1) = (&w[o * CH..o * CH + CH], &w[(o + 1) * CH..(o + 1) * CH + CH]);
+        let mut a = [[0.0f32; FB]; 2];
+        for c in 0..CH {
+            let (w0, w1) = (r0[c], r1[c]);
+            for f in 0..FB {
+                let xv = x[f][c];
+                a[0][f] = fma(w0, xv, a[0][f]);
+                a[1][f] = fma(w1, xv, a[1][f]);
+            }
+        }
+        for f in 0..FB {
+            out[f][o] = a[0][f] + bias[o];
+            out[f][o + 1] = a[1][f] + bias[o + 1];
+        }
+    }
+}
+
+/// One output row x FBW frames of accumulators per pass: each weight feeds FBW multiply-adds.
+#[inline(never)]
+fn proj_wide<const FBW: usize>(x: &[[f32; CH]; FBW], out: &mut [[f32; OUT]; FBW]) {
+    let w = unsafe { &*core::ptr::addr_of!(W) };
+    for o in 0..OUT {
+        let r = &w[o * CH..o * CH + CH];
+        let mut a = [0.0f32; FBW];
+        for c in 0..CH {
+            let wv = r[c];
+            for f in 0..FBW {
+                a[f] = fma(wv, x[f][c], a[f]);
+            }
+        }
+        for f in 0..FBW {
+            out[f][o] = a[f];
+        }
+    }
+}
+
+static mut XB: [[f32; CH]; 16] = [[0.0; CH]; 16];
+static mut OB: [[f32; OUT]; 16] = [[0.0; OUT]; 16];
+
+fn bench_wide<const FBW: usize>(rng: &mut Rng, hz: u32) {
+    // static buffers: 16 frames of in + out is 90 KB, past the 64 KB stack
+    let xb: &mut [[f32; CH]; FBW] = unsafe { &mut *(core::ptr::addr_of_mut!(XB) as *mut [[f32; CH]; FBW]) };
+    for f in 0..FBW { for c in 0..CH { xb[f][c] = rng.unit(); } }
+    let ob: &mut [[f32; OUT]; FBW] = unsafe { &mut *(core::ptr::addr_of_mut!(OB) as *mut [[f32; OUT]; FBW]) };
+    let c0 = k210::cycles();
+    for _ in 0..4 { proj_wide::<FBW>(xb, ob); }
+    let per_frame = (k210::cycles() - c0) / 4 / FBW as u64;
+    println!("proj wide x{FBW} @ {} MHz: {:.2} cyc/MAC -> hop 256 {:.1}%, hop 128 {:.1}% of a hart", hz / 1_000_000,
+             per_frame as f64 / (OUT * CH) as f64, per_frame as f64 * 93.75 / hz as f64 * 100.0, per_frame as f64 * 187.5 / hz as f64 * 100.0);
+}
+
+/// One second of audio at `hop`: (stage cycles, total cycles, checksum).
+fn second(f: &Fft, hop: usize) -> (Times, u64, f32) {
+    let mut st = State {
+        win: [0.0; NFFT],
+        srcbuf: [0.0; NFFT],
+        ola: [0.0; NFFT],
+        phase: 0.0,
+        cos_t: [0.0; 1024],
+        sin_t: [0.0; 1024],
+        rng: Rng(0x1234_5678),
+    };
+    for n in 0..NFFT {
+        st.win[n] = 0.5 - 0.5 * cosf(2.0 * PI * n as f32 / NFFT as f32);
+    }
+    for j in 0..1024 {
+        st.cos_t[j] = cosf(2.0 * PI * j as f32 / 1024.0);
+        st.sin_t[j] = sinf(2.0 * PI * j as f32 / 1024.0);
+    }
+    let mut rng = Rng(42);
+    let mut x = [0.0f32; CH];
+    let (mut prev, mut cur) = ([0.0f32; CH], [0.0f32; CH]);
+    let mut t = Times::default();
+    let frames = SR as usize / hop;
+    let mut sum = 0.0;
+    let c0 = k210::cycles();
+    for i in 0..frames {
+        // hop 128: every other head frame sits between two decoder frames: linear interpolation + depthwise 3-tap
+        if hop == 256 || i % 2 == 0 {
+            prev = cur;
+            for v in cur.iter_mut() {
+                *v = rng.unit();
+            }
+            x = cur;
+        } else {
+            for c in 0..CH {
+                x[c] = 0.5 * (prev[c] + cur[c]) * 0.9 + 0.05 * (prev[c] + cur[c]);
+            }
+        }
+        let f0 = 180.0 + 40.0 * sinf(i as f32 * 0.05);
+        sum += frame(f, &mut st, &x, hop, f0, &mut t);
+    }
+    (t, k210::cycles() - c0, sum)
+}
+
+fn report(hop: usize, hz: u32, t: Times, total: u64) {
+    let frames = SR as u64 / hop as u64;
+    let pct = |c: u64| c as f64 / hz as f64 * 100.0; // % of one hart for 1 s of audio
+    println!(
+        "hop {:3} @ {} MHz: {:5.1}% of a hart per second of audio ({} frames, {} kcyc/frame) | proj {:4.1}% src {:4.1}% stft {:4.1}% glue {:4.1}% istft+ola {:4.1}%",
+        hop, hz / 1_000_000, pct(total), frames, total / frames / 1000,
+        pct(t.proj), pct(t.src), pct(t.stft), pct(t.glue), pct(t.istft)
+    );
+}
+
+#[no_mangle]
+fn main() -> ! {
+    dock::console(115_200);
+    println!("\nheadbench: spectral head + HN glue + iSTFT, f32 on hart 0");
+    let mut rng = Rng(7);
+    let w = unsafe { &mut *core::ptr::addr_of_mut!(W) };
+    for v in w.iter_mut() {
+        *v = rng.unit() * 0.02;
+    }
+    let f = Fft::new();
+    // FFT check: rfft -> irfft round trip, and one bin against a direct DFT
+    let mut x = [0.0f32; NFFT];
+    for n in 0..NFFT {
+        x[n] = rng.unit();
+    }
+    let (mut xr, mut xi) = ([0.0f32; BINS], [0.0f32; BINS]);
+    f.rfft(&x, &mut xr, &mut xi);
+    let mut back = [0.0f32; NFFT];
+    f.irfft(&xr, &xi, &mut back);
+    let err = x.iter().zip(back.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let (mut dr, mut di) = (0.0f32, 0.0f32);
+    for n in 0..NFFT {
+        let a = -2.0 * PI * 37.0 * n as f32 / NFFT as f32;
+        dr += x[n] * cosf(a);
+        di += x[n] * sinf(a);
+    }
+    println!("fft check: round trip max err {:.2e}, bin 37 vs DFT err {:.2e}", err, ((xr[37] - dr).abs()).max((xi[37] - di).abs()));
+    println!("libm: cosf(1)={:.6} (0.540302) sinf(232)={:.6} (-0.616315)", cosf(1.0), sinf(232.0));
+    for &k in &[0usize, 1, 37, 256] {
+        let (mut er, mut ei) = (0.0f64, 0.0f64);
+        for n in 0..NFFT {
+            let a = -2.0 * core::f64::consts::PI * (k * n % NFFT) as f64 / NFFT as f64;
+            er += x[n] as f64 * libm::cos(a);
+            ei += x[n] as f64 * libm::sin(a);
+        }
+        println!("  bin {k:3}: fft ({:9.4}, {:9.4})  dft ({:9.4}, {:9.4})", xr[k], xi[k], er, ei);
+    }
+    for &mhz in &[390u32, 598] {
+        let hz = sysctl::set_cpu_hz(mhz * 1_000_000);
+        for &hop in &[256usize, 128] {
+            let (t, total, sum) = second(&f, hop);
+            report(hop, hz, t, total);
+            if sum.is_nan() {
+                println!("  (NaN checksum)");
+            }
+        }
+    }
+    // batched projection: cycles per multiply-add, and the cost of one second of audio at each hop
+    let mut xb = [[0.0f32; CH]; FB];
+    for f in 0..FB { for c in 0..CH { xb[f][c] = rng.unit(); } }
+    let mut ob = [[0.0f32; OUT]; FB];
+    for &mhz in &[390u32, 598] {
+        let hz = sysctl::set_cpu_hz(mhz * 1_000_000);
+        let c0 = k210::cycles();
+        for _ in 0..8 { proj_batched(&xb, &mut ob); }
+        let dc = (k210::cycles() - c0) / 8;
+        let per_frame = dc / FB as u64;
+        let macs = (OUT * CH) as u64;
+        println!("proj batched x{FB} @ {mhz} MHz: {:.2} cyc/MAC, {} kcyc/frame -> hop 256 {:.1}%, hop 128 {:.1}% of a hart",
+                 per_frame as f64 / macs as f64, per_frame / 1000, per_frame as f64 * 93.75 / hz as f64 * 100.0, per_frame as f64 * 187.5 / hz as f64 * 100.0);
+    }
+    // same result as the per-frame loop?
+    let mut one = [0.0f32; OUT];
+    { let w = unsafe { &*core::ptr::addr_of!(W) }; for o in 0..OUT { let mut acc = 0.0; for c in 0..CH { acc += w[o * CH + c] * xb[2][c]; } one[o] = acc; } }
+    let d = one.iter().zip(ob[2].iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    println!("batched vs plain max diff {:.2e}", d);
+    let hz = sysctl::set_cpu_hz(598_000_000);
+    bench_wide::<8>(&mut rng, hz);
+    bench_wide::<16>(&mut rng, hz);
+    sysctl::set_cpu_hz(390_000_000);
+    println!("stack used {} bytes, guard intact {}", k210_rt::stack_used(0), k210_rt::stack_guard_intact(0));
+    println!("headbench done");
+    k210::idle()
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    println!("PANIC {info}");
+    k210::idle()
+}
+
+#[no_mangle]
+fn trap_handler(mcause: usize, mepc: usize, mtval: usize) -> ! {
+    println!("TRAP hart {} mcause {mcause:#x} mepc {mepc:#x} mtval {mtval:#x}", k210_rt::hart_id());
+    k210::idle()
+}
