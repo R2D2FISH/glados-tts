@@ -57,6 +57,13 @@ audio, SD, and later a compact Claude client. No MicroPython.
   exactly 2x (2.83): the hop-128 head is ~55% of each hart at stock 390 MHz. Per-frame-array layouts (`x[f][c]`, rows
   1.5 KB apart) swung 3.8-14.5 cycles/MAC between builds: cache-set conflicts depending on where the buffers land.
   Plan at 390 MHz: 598 passed clocktest but proved unstable in the SM64 port.
+- `headrun`: the spectral head on the board vs PyTorch (lp64f build). glados-tts `tools/k210/head_export.py` puts the
+  head weights and test lines (decoder features, F0 input, noise phases, reference audio) in /HEAD on the SD card;
+  headrun renders each like `tools/k210/head_ref.py` (projection on both harts, f64 harmonic source, reflect-padded
+  STFT, HN glue, iSTFT) and writes /HEAD/OUTn.RAW. Hop-128 dense decoder (20k): 46-50 dB SNR vs PyTorch on 3 lines. All
+  of the error is at 6-12 kHz, likely the harmonic count `floor(0.95 sr/2/f0)` flipping at a slightly different
+  sample. At 390 MHz: 111% of real time (hart 0): projection 70%, glue 18% (libm sin/cos of the noise phases),
+  f64 source 13%, STFT + iSTFT + up-sampling 11%.
 - `sdtest`, `lcdtest`, `audiotest`: M3 bring-up (SD over SPI1 DMA; ST7789 LCD over SPI0 octal DMA, 10 ms/frame; I2S mic/speaker DMA with PLL2 at 49.111 MHz).
 
 **Float-heavy images (the TTS head) build for `tools/riscv64gc-k210-none-elf.json` (lp64f ABI).** The K210 FPU doesn't

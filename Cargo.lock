@@ -210,6 +210,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "headrun"
+version = "0.1.0"
+dependencies = [
+ "dock",
+ "embedded-sdmmc",
+ "k210",
+ "k210-rt",
+ "libm",
+]
+
+[[package]]
 name = "heapless"
 version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
