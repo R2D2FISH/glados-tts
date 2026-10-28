@@ -101,6 +101,24 @@ def equalize(fls, calib_maps, ch):
     return fls, in_scale, out_scale
 
 
+def compile_decoder(dec, cfg, fls, maps, n_calib, ch, width, pct=100.0, cle=1.0):
+    """Equalize, compile and range the KPU chain from folded input maps (the first n_calib calibrate). QAT nets use
+    the ranges they trained against and no cross-layer equalization. -> (chain, fq, in_scale, out_scale, H)."""
+    fq, in_scale, out_scale = equalize(fls, maps[:n_calib], ch)
+    calib = [m * in_scale[:, None, None] for m in maps[:n_calib]]
+    if cle is not None and not cfg.get('qat'):           # rescaling channels would void the QAT ranges
+        fq = kpu.equalize_chain(fq, calib, cle)
+    H = max(m.shape[1] for m in maps)
+    post = None
+    if cfg.get('qat'):                                    # the ranges the QAT run trained against (not the last layer:
+        post = [(float(dec.fq_inp.lo), float(dec.fq_inp.hi))]  # its channels carry export-time output scales)
+        for blk in list(dec.a) + list(dec.b):
+            post += [(float(f.lo), float(f.hi)) for f in blk.fq]
+        post[-1] = None
+    chain = kpu.compile_chain(fq, calib, H, width, pct, post_ranges=post)
+    return chain, fq, in_scale, out_scale, H
+
+
 def snr(ref, got):
     return 10 * np.log10(np.sum(ref.astype(np.float64) ** 2) / max(np.sum((ref.astype(np.float64) - got) ** 2), 1e-20))
 
@@ -148,18 +166,7 @@ def main():
           + (' [QAT: PyTorch runs fake-quantized, the float chain does not]' if cfg.get('qat') else ''))
     # 2. calibrate, equalize, compile, simulate
     maps = [kpu.fold_time(x, args.width, halo) for x in xs]
-    fq, in_scale, out_scale = equalize(fls, maps[:args.calib], ch)
-    calib = [m * in_scale[:, None, None] for m in maps[:args.calib]]
-    if args.cle is not None and not cfg.get('qat'):        # rescaling channels would void the QAT ranges
-        fq = kpu.equalize_chain(fq, calib, args.cle)
-    H = max(m.shape[1] for m in maps)
-    post = None
-    if cfg.get('qat'):                                    # the ranges the QAT run trained against (not the last layer:
-        post = [(float(dec.fq_inp.lo), float(dec.fq_inp.hi))]  # its channels carry export-time output scales)
-        for blk in list(dec.a) + list(dec.b):
-            post += [(float(f.lo), float(f.hi)) for f in blk.fq]
-        post[-1] = None
-    chain = kpu.compile_chain(fq, calib, H, args.width, args.pct, post_ranges=post)
+    chain, fq, in_scale, out_scale, H = compile_decoder(dec, cfg, fls, maps, args.calib, ch, args.width, args.pct, args.cle)
     print(f'compiled: {len(chain.layers)} layers, blob {len(chain.blob) / 1e6:.2f} MB, map {H} x {args.width}')
     if args.bundle:
         cases = [(f'decoder {utts[j]} H{maps[j].shape[1]}', chain.iq.q(maps[j] * in_scale[:, None, None]))
