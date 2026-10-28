@@ -523,3 +523,21 @@ not moved yet. Re-check at 20k/30k.
   the full originals and old StyleTTS2 epochs stay on the HDD. Audio caches default to `/dev/shm/glados-cache`.
 - SSD is tight (~46 GB free): keep only latest.pt + best per run. Revert: `GLADOS_DATA=~/hdd/machine-learning/tts`
   (or change the default) and repoint the two symlinks.
+
+### Decoder "chorus" / low metallic sizzle -> spectral head at 2x frame rate (2026-10-27)
+- User on the dense vs whole-line-norm A/B (30k): both have a "chorus" effect, and the lower registers sizzle and aren't smooth.
+  The slow-envelope score missed it. The whole-line norm only traded low bands (+0.3..0.6 dB worse) against high bands
+  (-0.3..0.4 better), stable 20k->30k; run stopped at 48.6k.
+- Metric that sees it: harmonic-to-valley ratio per harmonic (`student/arm_env/harm_valley.py`; 2048-pt analysis, refined F0).
+  Harmonics 1-4: teacher 24.3-24.7 dB, hop-256 dense decoder 21.9-22.0, plateaued from 30k to 45k (pre-GAN 2.5k: 20.2).
+- Swap tests (`arm_env/phase_diag.py`): teacher magnitude through the decoder's phase path 21.0, decoder magnitude with
+  teacher phase 22.3, head's phase correction r removed 23.3 (user: "instantaneous", r gives body), r smoothed in time or
+  frequency doesn't help. Aperiodicity noise isn't involved (gate closed on voiced harmonics). Cause: per-frame phase
+  disagreement at 50% overlap smears energy into the gaps between low harmonics, plus a too-flat M.
+- The teacher (HiFiGAN + NSF source, waveform domain) never chooses a phase per frame. Its losses (log-mel spectral
+  convergence, 128 mels, 1024/2048/512) are no finer than ours; it adds MSD and a WavLM discriminator.
+- Fix: `--head-up 2` (SpectralHead upsamples features x2 + depthwise 3-tap identity init; iSTFT hop 128, 75% overlap).
+  The hop-256 head merely interpolated: 27.7 dB (overshoot). Fine-tuned from the dense baseline's latest.pt
+  (`run_dense_h128.sh`, lr 1e-4, GAN from step 0): 25.3 at 2.5k-7.5k. Blind A/B on 8 lines, h128 at 10k vs hop-256 at 40k:
+  user preferred h128 (line 5 clean "sine" vs "broken up"; faint chorus left on line 2). Hop-256 also improved a lot
+  30k->40k. Device cost: head + iSTFT run 2x as often (K210 CPU); measure before porting.

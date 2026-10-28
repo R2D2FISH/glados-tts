@@ -24,7 +24,7 @@ from scipy.io import wavfile
 
 from tools.student.data import Stats, load_split, use_preset_centroids
 from tools.student.disc import Discriminators, MelLoss, d_loss, fm_loss, g_loss
-from tools.student.model import MICRO_MAX, POS_CH, PhonemeNet, SpectralHead, StyleProj, hn_glue, make_decoder, istft_glue, position_channels, smooth_f0, style_channels
+from tools.student.model import MICRO_MAX, POS_CH, PhonemeNet, SpectralHead, StyleProj, hn_glue, make_decoder, istft_glue, position_channels, smooth_f0, style_channels, upsample_frames
 from tools.student.k210_f0net import load as load_stage1
 from tools.student import packed
 from tools.paths import CACHE, fix
@@ -187,10 +187,11 @@ def synth(dec, head, aligned, f0e, hop, length=None, style=None, bf16=False):
         head.last_delta = delta
         h = h[:, :-1]
         f0e = torch.cat([f0e[:, :1] + delta.to(f0e.dtype), f0e[:, 1:]], 1)
+    up = getattr(head, 'up', 1)                                          # head at up x the frame rate (hop / up)
     if head.hn_sr:                                                       # eval: the same noise phase every call
         g = None if head.training else torch.Generator(h.device).manual_seed(0)
-        return hn_glue(h.float(), f0e, hop, head.hn_sr, length=length, generator=g)
-    return istft_glue(h.float(), hop, length=length)
+        return hn_glue(h.float(), upsample_frames(f0e.float(), up), hop // up, head.hn_sr, length=length, generator=g)
+    return istft_glue(h.float(), hop // up, length=length)
 
 
 def main():
@@ -198,6 +199,7 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--stage1', required=True, help='stage-1 checkpoint (PhonemeNet, StyleProj, stats)')
     ap.add_argument('--work', default='corpus_work')
+    ap.add_argument('--head-up', type=int, default=1, help='spectral head at this many x the frame rate (iSTFT hop / head-up)')
     ap.add_argument('--cache-dir', default=str(CACHE), help='int16 audio cache (regenerable; RAM by default)')
     ap.add_argument('--train', default='presets_train')
     ap.add_argument('--val', default='presets_eval')
@@ -276,7 +278,7 @@ def main():
     assert not args.dec_norm or args.dec_kind == 'dense', '--dec-norm needs --dec-kind dense'
     dec = make_decoder(vars(args)).to(dev)
     head = SpectralHead(ch=args.ch, hn_sr=args.sr if args.hn else 0, micro=args.micro or bool(args.micro_gan),
-                        micro_noise=args.micro_gan).to(dev)
+                        micro_noise=args.micro_gan, up=args.head_up).to(dev)
     disc = Discriminators().to(dev)
     mel = MelLoss(args.sr).to(dev)
     micro_p = list(head.micro.parameters()) if args.micro_gan else []
@@ -303,7 +305,7 @@ def main():
             head.load_plain(ck['head'])
         else:
             hm, _ = head.load_state_dict(ck['head'], strict=False)
-            assert all(k.startswith('micro.') for k in hm), hm
+            assert all(k.startswith(('micro.', 'up_dw.')) for k in hm), hm
             missing = list(missing) + hm               # new head parameters: the generator optimiser starts fresh
         disc.load_state_dict(ck['disc']); opt_d.load_state_dict(ck['opt_d'])
         if 'enc_phon' in ck and args.train_encoder:

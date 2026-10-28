@@ -90,7 +90,7 @@ def main():
         _, phon, f0net, sproj = load_stage1(args.stage1 or cfg['stage1'])
         phon, f0net, sproj = phon.to(dev), f0net.to(dev), sproj.to(dev)
     dec = make_decoder(cfg).to(dev).eval()
-    head = SpectralHead(ch=cfg['ch'], hn_sr=cfg['sr'] if cfg.get('hn') else 0, micro=bool(cfg.get('micro')) or bool(cfg.get('micro_gan')), micro_noise=cfg.get('micro_gan') or 0).to(dev).eval()
+    head = SpectralHead(ch=cfg['ch'], hn_sr=cfg['sr'] if cfg.get('hn') else 0, micro=bool(cfg.get('micro')) or bool(cfg.get('micro_gan')), micro_noise=cfg.get('micro_gan') or 0, up=cfg.get('head_up', 1)).to(dev).eval()
     dec.load_state_dict(ck['dec']); head.load_state_dict(ck['head'])
     rows = [json.loads(l) for l in open(args.manifest, encoding='utf-8')]
     by = defaultdict(list)

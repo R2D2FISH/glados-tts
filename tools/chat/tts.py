@@ -40,7 +40,7 @@ class StudentVoice:
         ck = torch.load(Path(decoder).expanduser(), map_location='cpu', weights_only=False)
         cfg = ck['config']
         self.dec = make_decoder(cfg).to(self.dev).eval()
-        self.head = SpectralHead(ch=cfg['ch'], hn_sr=cfg['sr'] if cfg.get('hn') else 0, micro=bool(cfg.get('micro')) or bool(cfg.get('micro_gan')), micro_noise=cfg.get('micro_gan') or 0).to(self.dev).eval()
+        self.head = SpectralHead(ch=cfg['ch'], hn_sr=cfg['sr'] if cfg.get('hn') else 0, micro=bool(cfg.get('micro')) or bool(cfg.get('micro_gan')), micro_noise=cfg.get('micro_gan') or 0, up=cfg.get('head_up', 1)).to(self.dev).eval()
         self.dec.load_state_dict(ck['dec']); self.head.load_state_dict(ck['head'])
         self.phon, self.f0net, self.sproj, cb, cd = load_coded(Path(f0net).expanduser(), self.dev)
         self.f0net.code_dim = cd

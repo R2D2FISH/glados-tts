@@ -203,7 +203,7 @@ def main():
         taps.load_state_dict(s1['taps'])
         print('learned taps:', taps.k)
     dec = make_decoder(cfg).to(device)
-    head = SpectralHead(ch=cfg['ch'], hn_sr=cfg['sr'] if cfg.get('hn') else 0, micro=bool(cfg.get('micro')) or bool(cfg.get('micro_gan')), micro_noise=cfg.get('micro_gan') or 0).to(device)
+    head = SpectralHead(ch=cfg['ch'], hn_sr=cfg['sr'] if cfg.get('hn') else 0, micro=bool(cfg.get('micro')) or bool(cfg.get('micro_gan')), micro_noise=cfg.get('micro_gan') or 0, up=cfg.get('head_up', 1)).to(device)
     dec.load_state_dict(ck['dec']); head.load_state_dict(ck['head'])
     dec.eval(); head.eval()
     if args.cents is None:

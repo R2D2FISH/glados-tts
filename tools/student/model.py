@@ -406,10 +406,22 @@ class SpectralHead(nn.Module):
     hn_sr > 0: harmonic-plus-noise head (hn_glue): the (cos, sin) pair is a phase correction on top of an
     F0-driven harmonic source, plus a per-bin aperiodicity gate logit."""
 
-    def __init__(self, ch=256, bins=N_BINS, hn_sr=0, micro=False, micro_noise=0):
+    def __init__(self, ch=256, bins=N_BINS, hn_sr=0, micro=False, micro_noise=0, up=1):
         super().__init__()
         self.bins, self.hn_sr = bins, hn_sr
         self.proj = nn.Conv1d(ch, bins * (4 if hn_sr else 3), 1)
+        # up > 1 (2026-10-27): the head runs at up x the decoder's frame rate, so the iSTFT overlap-adds at hop / up
+        # (75% overlap at up=2). At 50% the per-frame phase disagreements of the HN glue smeared energy into the gaps
+        # between low harmonics (the user's "chorus" / metallic low sizzle); the hop-256 head merely interpolated x2
+        # already took the 1st-4th harmonic valleys from 21.9 to 28.4 dB (teacher 24.7). Features are interpolated
+        # linearly, then a depthwise 3-tap conv (identity at init) lets the new mid-frames differ.
+        assert up == 1 or not micro, 'head up-sampling with microprosody is not implemented'
+        self.up = up
+        self.up_dw = None
+        if up > 1:
+            self.up_dw = nn.Conv1d(ch, ch, 3, padding=1, groups=ch)
+            with torch.no_grad():
+                self.up_dw.weight.zero_(); self.up_dw.weight[:, 0, 1] = 1.0; self.up_dw.bias.zero_()
         # microprosody (2026-10-24): the teacher's decoder adds its own ~20 c of structured pitch wobble (consonant
         # transitions, vowel-intrinsic pitch) on top of its F0 input; F0Net's contour is smooth, and an HN decoder fed
         # it was gritty (announcer +0.87 dB) while the same decoder fed the target's measured pitch was clean
@@ -429,6 +441,8 @@ class SpectralHead(nn.Module):
         self.last_delta, self.gen = None, None        # gen: a torch.Generator for reproducible jitter at eval
 
     def forward(self, feats):
+        if self.up > 1:
+            feats = self.up_dw(upsample_frames(feats, self.up))
         out = self.proj(feats)
         if self.micro is None:
             return out
@@ -554,6 +568,12 @@ def tremor(e, T):
         out.append(xt)
     y = torch.stack(out, -1)[..., -T:]
     return y / 1.316                    # the stationary rms of the process for unit innovations (simulated)
+
+
+def upsample_frames(x, up):
+    """[N, C, T] frame sequence -> [N, C, up (T - 1) + 1]: frame centres kept, linear in between (istft's centred
+    frames at hop / up then span the same samples as T frames at hop)."""
+    return x if up == 1 else F.interpolate(x, size=up * (x.shape[-1] - 1) + 1, mode='linear', align_corners=True)
 
 
 def hn_glue(head, f0e, hop, sr, bins=N_BINS, length=None, generator=None):
