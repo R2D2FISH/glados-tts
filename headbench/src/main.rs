@@ -518,10 +518,190 @@ fn report(hop: usize, hz: u32, t: Times, total: u64) {
     );
 }
 
+/// FPU throughput with no memory traffic: N independent fmadd.s chains, 4096 rounds. Returns cycles per fmadd.
+#[inline(never)]
+fn fpu_rate<const N: usize>() -> f64 {
+    let mut a = [1.0f32; N];
+    let (x, y) = (core::hint::black_box(0.999_999f32), core::hint::black_box(1e-7f32));
+    let c0 = k210::cycles();
+    for _ in 0..4096 {
+        for v in a.iter_mut() {
+            *v = fma(*v, x, y);
+        }
+    }
+    let dc = k210::cycles() - c0;
+    core::hint::black_box(&a);
+    dc as f64 / (4096 * N) as f64
+}
+
+/// True register-only throughput: an asm loop of 8 independent `op` instructions on ft0..ft7 (+ 2 integer loop
+/// instructions), 4096 iterations. Cycles per FP instruction.
+macro_rules! asm_rate {
+    ($op:literal) => {{
+        let n: usize = 4096;
+        let c0 = k210::cycles();
+        unsafe {
+            core::arch::asm!(
+                "fmv.w.x ft8, zero", "fmv.w.x ft9, zero",
+                "fmv.w.x ft0, zero", "fmv.w.x ft1, zero", "fmv.w.x ft2, zero", "fmv.w.x ft3, zero",
+                "fmv.w.x ft4, zero", "fmv.w.x ft5, zero", "fmv.w.x ft6, zero", "fmv.w.x ft7, zero",
+                "2:",
+                concat!($op, " ft0, ft0, ft8, ft9"), concat!($op, " ft1, ft1, ft8, ft9"),
+                concat!($op, " ft2, ft2, ft8, ft9"), concat!($op, " ft3, ft3, ft8, ft9"),
+                concat!($op, " ft4, ft4, ft8, ft9"), concat!($op, " ft5, ft5, ft8, ft9"),
+                concat!($op, " ft6, ft6, ft8, ft9"), concat!($op, " ft7, ft7, ft8, ft9"),
+                "addi {n}, {n}, -1", "bnez {n}, 2b",
+                n = inout(reg) n => _,
+                out("ft0") _, out("ft1") _, out("ft2") _, out("ft3") _, out("ft4") _, out("ft5") _, out("ft6") _, out("ft7") _,
+                out("ft8") _, out("ft9") _, options(nostack, nomem),
+            );
+        }
+        (k210::cycles() - c0) as f64 / (4096.0 * 8.0)
+    }};
+}
+
+macro_rules! asm_rate2 {
+    ($op:literal) => {{
+        let n: usize = 4096;
+        let c0 = k210::cycles();
+        unsafe {
+            core::arch::asm!(
+                "fmv.w.x ft8, zero",
+                "fmv.w.x ft0, zero", "fmv.w.x ft1, zero", "fmv.w.x ft2, zero", "fmv.w.x ft3, zero",
+                "fmv.w.x ft4, zero", "fmv.w.x ft5, zero", "fmv.w.x ft6, zero", "fmv.w.x ft7, zero",
+                "2:",
+                concat!($op, " ft0, ft0, ft8"), concat!($op, " ft1, ft1, ft8"), concat!($op, " ft2, ft2, ft8"), concat!($op, " ft3, ft3, ft8"),
+                concat!($op, " ft4, ft4, ft8"), concat!($op, " ft5, ft5, ft8"), concat!($op, " ft6, ft6, ft8"), concat!($op, " ft7, ft7, ft8"),
+                "addi {n}, {n}, -1", "bnez {n}, 2b",
+                n = inout(reg) n => _,
+                out("ft0") _, out("ft1") _, out("ft2") _, out("ft3") _, out("ft4") _, out("ft5") _, out("ft6") _, out("ft7") _,
+                out("ft8") _, options(nostack, nomem),
+            );
+        }
+        (k210::cycles() - c0) as f64 / (4096.0 * 8.0)
+    }};
+}
+
+/// Load throughput, asm: 8 independent flw per iteration. `stride` bytes between iterations (0 = the same 32 bytes,
+/// L1-resident; 32 = streaming through `buf`). Cycles per flw.
+fn asm_load_rate(buf: &[f32], stride: usize, iters: usize) -> f64 {
+    let p = buf.as_ptr();
+    let c0 = k210::cycles();
+    unsafe {
+        core::arch::asm!(
+            "2:",
+            "flw ft0, 0({p})", "flw ft1, 4({p})", "flw ft2, 8({p})", "flw ft3, 12({p})",
+            "flw ft4, 16({p})", "flw ft5, 20({p})", "flw ft6, 24({p})", "flw ft7, 28({p})",
+            "add {p}, {p}, {s}",
+            "addi {n}, {n}, -1", "bnez {n}, 2b",
+            p = inout(reg) p => _, s = in(reg) stride, n = inout(reg) iters => _,
+            out("ft0") _, out("ft1") _, out("ft2") _, out("ft3") _, out("ft4") _, out("ft5") _, out("ft6") _, out("ft7") _,
+            options(nostack, readonly),
+        );
+    }
+    (k210::cycles() - c0) as f64 / (iters * 8) as f64
+}
+
+/// Register-only integer multiply-add: 8 independent `mul` + `add` pairs.
+fn asm_imac() -> f64 {
+    let n: usize = 4096;
+    let c0 = k210::cycles();
+    unsafe {
+        core::arch::asm!(
+            "li t0, 3", "li t1, 0", "li t2, 0", "li t3, 0", "li t4, 0", "li t5, 0", "li t6, 0", "li a6, 0", "li a7, 0",
+            "2:",
+            "mul s2, t0, t1", "add t1, t1, s2", "mul s3, t0, t2", "add t2, t2, s3",
+            "mul s4, t0, t3", "add t3, t3, s4", "mul s5, t0, t4", "add t4, t4, s5",
+            "mul s6, t0, t5", "add t5, t5, s6", "mul s7, t0, t6", "add t6, t6, s7",
+            "mul s8, t0, a6", "add a6, a6, s8", "mul s9, t0, a7", "add a7, a7, s9",
+            "addi {n}, {n}, -1", "bnez {n}, 2b",
+            n = inout(reg) n => _,
+            out("t0") _, out("t1") _, out("t2") _, out("t3") _, out("t4") _, out("t5") _, out("t6") _, out("a6") _, out("a7") _,
+            out("s2") _, out("s3") _, out("s4") _, out("s5") _, out("s6") _, out("s7") _, out("s8") _, out("s9") _,
+            options(nostack, nomem),
+        );
+    }
+    (k210::cycles() - c0) as f64 / (4096.0 * 8.0)
+}
+
+/// fmul.s / fadd.s throughput: 8 independent chains each, cycles per instruction.
+#[inline(never)]
+fn fmul_fadd_rate() -> (f64, f64) {
+    let mut a = [1.0f32; 8];
+    let x = core::hint::black_box(0.999_999f32);
+    let c0 = k210::cycles();
+    for _ in 0..4096 {
+        for v in a.iter_mut() {
+            let r: f32;
+            unsafe { core::arch::asm!("fmul.s {0}, {1}, {2}", out(freg) r, in(freg) *v, in(freg) x, options(pure, nomem, nostack)) };
+            *v = r;
+        }
+    }
+    let m = (k210::cycles() - c0) as f64 / (4096.0 * 8.0);
+    core::hint::black_box(&a);
+    let c0 = k210::cycles();
+    for _ in 0..4096 {
+        for v in a.iter_mut() {
+            let r: f32;
+            unsafe { core::arch::asm!("fadd.s {0}, {1}, {2}", out(freg) r, in(freg) *v, in(freg) x, options(pure, nomem, nostack)) };
+            *v = r;
+        }
+    }
+    let ad = (k210::cycles() - c0) as f64 / (4096.0 * 8.0);
+    core::hint::black_box(&a);
+    (m, ad)
+}
+
+/// Integer multiply-add throughput (i32 mul + add, as an int16 fixed-point MAC would be): 8 chains.
+#[inline(never)]
+fn imac_rate() -> f64 {
+    let mut a = [1i32; 8];
+    let x = core::hint::black_box(3i32);
+    let y = core::hint::black_box(7i32);
+    let c0 = k210::cycles();
+    for _ in 0..4096 {
+        for v in a.iter_mut() {
+            *v = v.wrapping_add(x.wrapping_mul(y ^ *v));
+        }
+    }
+    let r = (k210::cycles() - c0) as f64 / (4096.0 * 8.0);
+    core::hint::black_box(&a);
+    r
+}
+
+/// Load throughput: sum a 1.58 MB array (W) with 8 accumulators, cycles per 4-byte load.
+#[inline(never)]
+fn load_rate() -> f64 {
+    let w = unsafe { &*core::ptr::addr_of!(W) };
+    let mut s = [0.0f32; 8];
+    let c0 = k210::cycles();
+    for ch in w.chunks_exact(8) {
+        for k in 0..8 {
+            s[k] += ch[k];
+        }
+    }
+    let dc = k210::cycles() - c0;
+    core::hint::black_box(&s);
+    dc as f64 / w.len() as f64
+}
+
 #[no_mangle]
 fn main() -> ! {
     dock::console(115_200);
     println!("\nheadbench: spectral head + HN glue + iSTFT, f32 on hart 0");
+    println!("fpu: fmadd.s cycles each with 1 / 4 / 8 / 16 independent chains: {:.2} / {:.2} / {:.2} / {:.2}",
+             fpu_rate::<1>(), fpu_rate::<4>(), fpu_rate::<8>(), fpu_rate::<16>());
+    println!("mem: streaming 1.58 MB of f32 (W), cycles per load {:.2}", load_rate());
+    println!("asm (registers only, 8 independent): fmadd.s {:.2}, fmul.s {:.2}, fadd.s {:.2} cycles each; int mul+add {:.2} cycles per pair",
+             asm_rate!("fmadd.s"), asm_rate2!("fmul.s"), asm_rate2!("fadd.s"), asm_imac());
+    {
+        let w = unsafe { &*core::ptr::addr_of!(W) };
+        let n_stream = w.len() / 8;
+        println!("asm loads: L1-resident {:.2}, streaming 1.58 MB {:.2} cycles per flw",
+                 asm_load_rate(w, 0, 4096), asm_load_rate(w, 32, n_stream));
+    }
+    let (m, ad) = fmul_fadd_rate();
+    println!("fpu: fmul.s {:.2}, fadd.s {:.2} cycles each (8 chains); int mul+add {:.2} cycles per MAC (8 chains)", m, ad, imac_rate());
     let mut rng = Rng(7);
     let w = unsafe { &mut *core::ptr::addr_of_mut!(W) };
     for v in w.iter_mut() {

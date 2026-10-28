@@ -62,8 +62,12 @@ audio, SD, and later a compact Claude client. No MicroPython.
   headrun renders each like `tools/k210/head_ref.py` (projection on both harts, f64 harmonic source, reflect-padded
   STFT, HN glue, iSTFT) and writes /HEAD/OUTn.RAW. Hop-128 dense decoder (20k): 46-50 dB SNR vs PyTorch on 3 lines. All
   of the error is at 6-12 kHz, likely the harmonic count `floor(0.95 sr/2/f0)` flipping at a slightly different
-  sample. At 390 MHz: 111% of real time (hart 0): projection 70%, glue 18% (libm sin/cos of the noise phases),
-  f64 source 13%, STFT + iSTFT + up-sampling 11%.
+  sample. **40% of real time at stock 390 MHz** (from 111%): projection 21% (both harts), per-frame STFT + glue +
+  irfft 9% (both harts, hart 0 overlap-adds), harmonic source 6% (f64 phase; exp / sigmoid per head frame), rest 3.5%.
+  What mattered (headbench asm probes): `fmadd.s` issues 1 per cycle, an L1 `flw` costs 1.4 cycles and a streaming one 3.2,
+  integer `mul` about 5 (so no fixed point). The compiled projection put each load next to its fmadd and stalled the
+  in-order core (6.3 cycles/MAC). `dot2x8` issues all 10 loads of an input before its 16 fmadds: about 1.9. Fast
+  exp / sincos polynomials (~1e-7) and hardware fsqrt replace libm in the glue.
 - `sdtest`, `lcdtest`, `audiotest`: M3 bring-up (SD over SPI1 DMA; ST7789 LCD over SPI0 octal DMA, 10 ms/frame; I2S mic/speaker DMA with PLL2 at 49.111 MHz).
 
 **Float-heavy images (the TTS head) build for `tools/riscv64gc-k210-none-elf.json` (lp64f ABI).** The K210 FPU doesn't
