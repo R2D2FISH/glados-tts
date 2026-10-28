@@ -14,28 +14,26 @@ static NET: &[u8] = include_bytes!("../net.bin");
 /// Compiled net on the SD card (pushed with glados-tts tools/k210/sdsync.py); used instead of the
 /// built-in copy when present.
 const SD_DIR: &str = "MODELS";
-const SD_NET: &str = "F0DEAD.KPN";
-const NETBUF_MAX: usize = 2 << 20;
-static mut NETBUF: [u8; NETBUF_MAX] = [0; NETBUF_MAX];
+const SD_NETS: [&str; 2] = ["DECODER.KPN", "F0DEAD.KPN"]; // the first one present is used
+const NETBUF_MAX: usize = 4 << 20; // the HN decoder's bundle is 3.5 MB (2.6 MB blob)
+#[repr(C, align(256))]
+struct NetBuf([u8; NETBUF_MAX]);
+static mut NETBUF: NetBuf = NetBuf([0; NETBUF_MAX]);
 
-fn load_sd() -> Option<&'static [u8]> {
+fn load_sd() -> Option<(&'static mut [u8], &'static str)> {
     let (vm, _) = dock::sd().ok()?;
     let vol = vm.open_volume(VolumeIdx(0)).ok()?;
     let root = vol.open_root_dir().ok()?;
     let dir = root.open_dir(SD_DIR).ok()?;
-    let e = dir.find_directory_entry(SD_NET).ok()?;
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(NETBUF) };
+    let (e, name) = SD_NETS.iter().find_map(|n| dir.find_directory_entry(*n).ok().map(|e| (e, *n)))?;
+    let buf = unsafe { &mut (*core::ptr::addr_of_mut!(NETBUF)).0 };
     let n = (e.size as usize).min(NETBUF_MAX);
     // no FastReader::tune here: its ~0.14 s costs more than it saves on one 631 KB read
     let mut r = dock::sd::FastReader::new(&vm).ok()?;
     let got = r.read(&e, 0, &mut buf[..n]).ok()?; // CMD18 per contiguous cluster run
-    Some(&buf[..got])
+    Some((&mut buf[..got], name))
 }
 
-const BLOB_MAX: usize = 1536 * 1024;
-#[repr(C, align(256))]
-struct Blob([u8; BLOB_MAX]);
-static mut BLOB: Blob = Blob([0; BLOB_MAX]);
 const MAX_LAYERS: usize = 64;
 const OUT_MAX: usize = 1024 * 1024;
 #[repr(C, align(64))]
@@ -52,22 +50,24 @@ fn main() -> ! {
     let hz = kpu::init();
     k210::dmac::init();
     let c0 = k210::cycles();
-    let net = match load_sd() {
-        Some(n) => {
+    let net: &'static mut [u8] = match load_sd() {
+        Some((n, name)) => {
             let ms = (k210::cycles() - c0) * 1000 / sysctl::cpu_hz() as u64;
-            println!("\nkpunet: net from SD /{SD_DIR}/{SD_NET}: {} bytes in {ms} ms", n.len());
+            println!("\nkpunet: net from SD /{SD_DIR}/{name}: {} bytes in {ms} ms", n.len());
             n
         }
         None => {
-            println!("\nkpunet: no /{SD_DIR}/{SD_NET} on the SD card, using the built-in net.bin");
-            NET
+            println!("\nkpunet: no {SD_NETS:?} in /{SD_DIR} on the SD card, using the built-in net.bin");
+            let buf = unsafe { &mut (*core::ptr::addr_of_mut!(NETBUF)).0 };
+            buf[..NET.len()].copy_from_slice(NET);
+            &mut buf[..NET.len()]
         }
     };
     assert_eq!(&net[..4], b"KPN2");
     let f = |i: usize| u32_at(net, 4 + 4 * i);
     let (n_layers, n_cases, blob_len, src, dst, c_in, c_out, h_max, wid) = (f(0), f(1), f(2), f(3), f(4), f(5), f(6), f(7), f(8));
     println!("kpunet: KPU {hz} Hz, {n_layers} layers, blob {blob_len} B, {c_in} -> {c_out} ch, compiled {h_max} x {wid}, {n_cases} cases");
-    assert!(n_layers <= MAX_LAYERS && blob_len <= BLOB_MAX);
+    assert!(n_layers <= MAX_LAYERS);
     let mut layers = [[0u64; 12]; MAX_LAYERS];
     let mut p = 40;
     for l in layers[..n_layers].iter_mut() {
@@ -76,12 +76,17 @@ fn main() -> ! {
             p += 8;
         }
     }
-    let bp = k210::dmac::uncached(unsafe { core::ptr::addr_of_mut!(BLOB.0) } as *mut u8);
-    for (i, &b) in net[p..p + blob_len].iter().enumerate() {
-        unsafe { bp.add(i).write_volatile(b) };
+    // the blob in place (no second copy: the decoder's is 2.6 MB of 6): back to a 256-byte boundary inside the
+    // 256-aligned bundle buffer, over the header and layer words already parsed above, then rewritten through the
+    // uncached alias so the KPU reads exactly what the CPU wrote (no dirty cache lines in between)
+    let at = p & !255;
+    net.copy_within(p..p + blob_len, at);
+    let bp = k210::dmac::uncached(net[at..].as_mut_ptr());
+    for i in 0..blob_len {
+        unsafe { bp.add(i).write_volatile(net[at + i]) };
     }
     let blob = kpu::bus_addr(bp);
-    p = (p + blob_len + 7) & !7;
+    p = (p + blob_len + 7) & !7; // the cases still sit after the blob's original place
     let ob = k210::dmac::uncached(unsafe { core::ptr::addr_of_mut!(OUT.0) } as *mut u8);
     let us = |c: u64| c * 1_000_000 / sysctl::cpu_hz() as u64;
     let mut passed = 0;

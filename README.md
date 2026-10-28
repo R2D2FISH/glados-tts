@@ -49,6 +49,12 @@ audio, SD, and later a compact Claude client. No MicroPython.
 - `sdprobe`: bit-bangs the card's native SD bus and maps DAT0-3 to pads. Result: only DAT0 (26) and
   DAT3 (29) reach the K210; DAT1/DAT2 are not wired, so 4-bit SD needs two wires soldered from the TF
   socket to free pads. SD stays SPI (1 data line in each direction). The card must be freshly powered.
+- `kpunet` also runs the TTS student's HN decoder (glados-tts `tools/student/k210_decoder.py --bundle`, /MODELS/DECODER.KPN,
+  tried before F0DEAD.KPN): RepDW 384x16 after quantization-aware training, 33 layers, 2.6 MB blob, time folded into
+  rows of 128 frames. Bit-exact against the simulator on the board (2/2 lines). KPU time 88 ms for a 3.1 s line,
+  137 ms for ~6.8 s (~40 ms weight streaming + ~12 ms per folded row), about 2-3% of real time. The 3.5 MB bundle
+  doesn't fit twice, so the blob is realigned in place to 256 bytes inside the bundle buffer and rewritten through
+  the uncached alias.
 - `headbench`: CPU cost of the TTS student's spectral head (384 -> 4 x 257 projection, harmonic source, 512-point
   real FFT pair, HN glue, overlap-add), per second of 24 kHz audio at iSTFT hop 256 and 128. Naive f32 loop: hop 256
   is 164% of a hart at 390 MHz, 92% of it the projection (16 cycles/MAC: one dependent fmadd chain, 1.58 MB of weights
