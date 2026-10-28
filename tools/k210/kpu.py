@@ -428,13 +428,16 @@ class Chain:
 
 
 def compile_chain(fls: List[FloatLayer], calib: List[np.ndarray], h: int, w: int, pct: float = 100.0,
-                  bias_correct: bool = True) -> Chain:
+                  bias_correct: bool = True, post_ranges=None) -> Chain:
     """Quantize a plain chain of convs on [C, h, w] maps (calibration maps any size), allocate AI SRAM
     (input at line 0, outputs ping-pong between two regions) and encode it into one blob.
     `pct`: percentile of |activation| used for the ranges (100 = min/max). `bias_correct`: after each
     layer, run the int8 chain so far on the calibration maps and remove each channel's mean
     pre-activation error against the float net from its BN add (rounding of weights, biases and
-    shifts otherwise accumulates into a steady offset)."""
+    shifts otherwise accumulates into a steady offset). `post_ranges`: per layer, an activation-output (lo, hi) to use
+    instead of the calibration's (None entries calibrate), e.g. the ranges a quantization-aware run learned. With
+    post_ranges, the calibration activations are also quantized between layers (to each layer's output QParam), so
+    ranges and bias correction follow the network as it trained: a QAT net need not work unquantized."""
     def rng(arrs):
         v = np.concatenate([a.ravel() for a in arrs])
         if pct >= 100:
@@ -448,14 +451,16 @@ def compile_chain(fls: List[FloatLayer], calib: List[np.ndarray], h: int, w: int
     for fl in fls:
         outs = [float_layer(fl, x) for x in xs]
         fn, kinks = ACTS[fl.act]
+        post = post_ranges[len(layers)] if post_ranges is not None and post_ranges[len(layers)] is not None else rng([o[1] for o in outs])
         L, _, q = from_float(fl.w, fl.b, fl.depthwise, h, w, q, rng([o[0] for o in outs]),
-                             rng([o[1] for o in outs]), fn=lambda v, fn=fn: float(fn(np.float64(v))), kinks=kinks)
+                             post, fn=lambda v, fn=fn: float(fn(np.float64(v))), kinks=kinks)
+        L.oq = q                                              # output quantization (diagnostics)
         if bias_correct:
             err = sum((simulate(L, xq, bn_out=True) / L.act_in_scale - o[0]).sum((1, 2)) for xq, o in zip(xqs, outs))
             err /= sum(o[0][0].size for o in outs)
             L.bn_add = L.bn_add - np.round(err * L.act_in_scale).astype(np.int64)
         layers.append(L)
-        xs = [o[1] for o in outs]
+        xs = [o[1] for o in outs] if post_ranges is None else [q.dq(q.q(o[1])) for o in outs]
         xqs = [simulate(L, xq) for xq in xqs]
     sizes = [map_lines(L.c_in, h, w) for L in layers] + [map_lines(layers[-1].c_out, h, w)]
     region = max(sizes)

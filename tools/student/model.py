@@ -71,6 +71,10 @@ class RepDWBlock(nn.Module):
         self.pw_id = nn.BatchNorm1d(ch)
         self.act = nn.LeakyReLU(0.1) if act == 'leaky' else nn.ReLU()
         self.deployed = None                      # (dw, pw) after reparameterize()
+        self.fq = None                            # enable_qat: fake quantization after each activation
+
+    def _q(self, i, y):
+        return y if self.fq is None else self.fq[i](y)
 
     def forward(self, x, film=None):              # film: (g1, b1, g2, b2), each [N, ch, 1]
         if self.deployed is not None:
@@ -78,18 +82,18 @@ class RepDWBlock(nn.Module):
             a = dw(x)
             if film is not None:
                 a = a * film[0] + film[1]
-            a = pw(self.act(a))
+            a = pw(self._q(0, self.act(a)))
             if film is not None:
                 a = a * film[2] + film[3]
-            return self.act(a)
+            return self._q(1, self.act(a))
         a = self.dw3_bn(self.dw3(x)) + self.dw1_bn(self.dw1(x)) + self.dw_id(x)
         if film is not None:
             a = a * film[0] + film[1]
-        y = self.act(a)
+        y = self._q(0, self.act(a))
         a = self.pw_bn(self.pw(y)) + self.pw_id(y)
         if film is not None:
             a = a * film[2] + film[3]
-        return self.act(a)
+        return self._q(1, self.act(a))
 
     @torch.no_grad()
     def fold_film(self, film):
@@ -123,6 +127,49 @@ class RepDWBlock(nn.Module):
         self.deployed = nn.ModuleList([dw, pw])
         for name in ('dw3', 'dw3_bn', 'dw1', 'dw1_bn', 'dw_id', 'pw', 'pw_bn', 'pw_id'):
             delattr(self, name)
+
+
+class FakeQuant(nn.Module):
+    """Quantization-aware training (2026-10-27): uint8 asymmetric fake quantization over one range per tensor (or one
+    per channel with `channels`), as the KPU quantizes every layer's output (tools/k210/kpu.py). Ranges are running
+    min / max (momentum 0.01, first batch sets them) while training, frozen in eval. Straight-through gradient. A
+    plain int8 export of the dense 384x6 decoder lost the features to ~15 dB SNR (k210_decoder.py): error builds
+    up layer by layer when 384 channels share one 8-bit range."""
+
+    def __init__(self, channels=0, momentum=0.01):
+        super().__init__()
+        n = max(channels, 1)
+        self.channels, self.momentum = channels, momentum
+        self.register_buffer('lo', torch.zeros(n)); self.register_buffer('hi', torch.zeros(n))
+        self.register_buffer('seen', torch.zeros((), dtype=torch.bool))
+
+    def forward(self, x):
+        if self.training:
+            with torch.no_grad():
+                xf = x.detach().float()
+                lo, hi = (xf.amin((0, 2)), xf.amax((0, 2))) if self.channels else (xf.min()[None], xf.max()[None])
+                if not bool(self.seen):
+                    self.lo.copy_(lo); self.hi.copy_(hi); self.seen.fill_(True)
+                else:
+                    self.lo.lerp_(lo, self.momentum); self.hi.lerp_(hi, self.momentum)
+        if not bool(self.seen):
+            return x
+        lo, hi = (self.lo[None, :, None], self.hi[None, :, None]) if self.channels else (self.lo, self.hi)
+        scale = 255.0 / (hi - lo).clamp(min=1e-6)
+        xq = torch.round((x.float() - lo) * scale).clamp(0, 255) / scale + lo
+        return x + (xq.to(x.dtype) - x).detach()
+
+
+def enable_qat(dec):
+    """Attach KPU-style fake quantization to a DecoderNet: input (per channel, as the CPU-side input scaling), the
+    1x1 input projection's output, and both activations of every RepDW block (dw -> act, pw -> act)."""
+    assert isinstance(dec, DecoderNet) and dec.down is None, 'QAT: plain RepDW DecoderNet only'
+    dec.fq_in = FakeQuant(dec.inp.in_channels)
+    dec.fq_inp = FakeQuant()
+    for blk in list(dec.a) + list(dec.b):
+        assert isinstance(blk, RepDWBlock)
+        blk.fq = nn.ModuleList([FakeQuant(), FakeQuant()])
+    return dec
 
 
 def make_block(ch, kind, act='leaky'):
@@ -275,6 +322,7 @@ class DecoderNet(nn.Module):
         if film:
             self.film = nn.Sequential(nn.Linear(STYLE_DIM, film), nn.ReLU(), nn.Linear(film, blocks * 4 * ch))
             nn.init.zeros_(self.film[2].weight); nn.init.zeros_(self.film[2].bias)
+        self.fq_in = self.fq_inp = None           # enable_qat
 
     def films(self, style):
         """style [N, 256] -> per-block (g1, b1, g2, b2), each [N, ch, 1]"""
@@ -283,7 +331,10 @@ class DecoderNet(nn.Module):
         return [tuple(1 + v[:, b, i] if i % 2 == 0 else v[:, b, i] for i in range(4)) for b in range(n_blk)]
 
     def forward(self, aligned, f0e, style=None):
-        x = self.inp(torch.cat([aligned, f0e], 1))
+        z = torch.cat([aligned, f0e], 1)
+        x = self.inp(z if self.fq_in is None else self.fq_in(z))
+        if self.fq_inp is not None:
+            x = self.fq_inp(x)
         fl = self.films(style) if self.film is not None and style is not None else [None] * (len(self.a) + len(self.b))
         for blk, f in zip(self.a, fl[:len(self.a)]):
             x = blk(x, f)
@@ -398,7 +449,8 @@ def make_decoder(cfg):
     if cfg.get('dec_kind', 'repdw') == 'dense':
         return DenseDecoderNet(ch=cfg['ch'], blocks=cfg['blocks'], reinject=not cfg.get('no_reinject', False),
                                norm=cfg.get('dec_norm', False))
-    return DecoderNet(ch=cfg['ch'], blocks=cfg['blocks'], film=cfg.get('dec_film', 0))
+    dec = DecoderNet(ch=cfg['ch'], blocks=cfg['blocks'], film=cfg.get('dec_film', 0))
+    return enable_qat(dec) if cfg.get('qat') else dec
 
 
 class SpectralHead(nn.Module):

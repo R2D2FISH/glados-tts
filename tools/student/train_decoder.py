@@ -199,6 +199,7 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--stage1', required=True, help='stage-1 checkpoint (PhonemeNet, StyleProj, stats)')
     ap.add_argument('--work', default='corpus_work')
+    ap.add_argument('--qat', action='store_true', help='KPU-style uint8 fake quantization in the decoder (RepDW DecoderNet)')
     ap.add_argument('--head-up', type=int, default=1, help='spectral head at this many x the frame rate (iSTFT hop / head-up)')
     ap.add_argument('--cache-dir', default=str(CACHE), help='int16 audio cache (regenerable; RAM by default)')
     ap.add_argument('--train', default='presets_train')
@@ -299,7 +300,8 @@ def main():
     elif args.finetune:
         ck = torch.load(Path(args.finetune).expanduser(), map_location=dev, weights_only=False)
         missing, _ = dec.load_state_dict(ck['dec'], strict=False)
-        assert all(k.startswith('film.') for k in missing), missing
+        assert all(k.startswith(('film.', 'fq_')) or '.fq.' in k for k in missing), missing
+        missing = [k for k in missing if not (k.startswith('fq_') or '.fq.' in k)]   # QAT buffers: optimiser state still fits
         plain_to_hn = args.hn and ck['head']['proj.weight'].shape[0] != head.proj.weight.shape[0]
         if plain_to_hn:
             head.load_plain(ck['head'])
