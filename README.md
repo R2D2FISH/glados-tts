@@ -41,7 +41,7 @@ audio, SD, and later a compact Claude client. No MicroPython.
 - `fsd`: M4 SD file service over k210-link (host: `glados-tts/tools/k210/sdsync.py`).
 - `clocktest`: CPU clock sweep 200..637 MHz, both harts hashing 1 MiB each + an FPU chain at every step,
   10 s soak at the top. This Dock: clean through 637 MHz (soak 0 errors, work 1.63x stock), 650 MHz traps
-  (illegal instruction, same pc each time). Stock is 390 MHz; 598 MHz leaves a margin, 637 is the edge.
+  (illegal instruction, same pc each time). Stock is 390 MHz; 637 is the edge here, but the SM64 port found 598 unstable under real load, so no overclock is known safe yet.
 - `boottest`: the SM64 port's start-up (3.7 MB image, hart 1 on 192 KB, console, `set_cpu_hz`,
   `kpu::init`, LCD, AI SRAM, hart 1), one marker character per step. It found the start-up hang: the
   PLL1 lock wait in `kpu::init` required both lock bits (since 77fc502), and bit 1 can keep dropping,
@@ -52,8 +52,11 @@ audio, SD, and later a compact Claude client. No MicroPython.
 - `headbench`: CPU cost of the TTS student's spectral head (384 -> 4 x 257 projection, harmonic source, 512-point
   real FFT pair, HN glue, overlap-add), per second of 24 kHz audio at iSTFT hop 256 and 128. Naive f32 loop: hop 256
   is 164% of a hart at 390 MHz, 92% of it the projection (16 cycles/MAC: one dependent fmadd chain, 1.58 MB of weights
-  per frame). Each weight reused across 8 frames: 3.8 cycles/MAC (16 frames: no further gain, compute-bound), so the
-  whole hop-128 head is ~62% of one hart at 598 MHz.
+  per frame). Fix: 8 frames interleaved (`x[c][f]`) with 2 rows x 8 frames of accumulators: 5.65 cycles/MAC at
+  opt-level 3 (named-scalar version 6.3, the same at any opt-level), and split by output rows across both harts
+  exactly 2x (2.83): the hop-128 head is ~55% of each hart at stock 390 MHz. Per-frame-array layouts (`x[f][c]`, rows
+  1.5 KB apart) swung 3.8-14.5 cycles/MAC between builds: cache-set conflicts depending on where the buffers land.
+  Plan at 390 MHz: 598 passed clocktest but proved unstable in the SM64 port.
 - `sdtest`, `lcdtest`, `audiotest`: M3 bring-up (SD over SPI1 DMA; ST7789 LCD over SPI0 octal DMA, 10 ms/frame; I2S mic/speaker DMA with PLL2 at 49.111 MHz).
 
 Development never writes the SPI flash: images are ISP-loaded into SRAM by the host daemon in the

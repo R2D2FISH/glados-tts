@@ -9,6 +9,9 @@ codegen-units = 1
 debug = true
 panic = "abort"
 
+[profile.release.package.headbench]
+opt-level = 3
+
 [profile.dev]
 opt-level = 1
 panic = "abort"

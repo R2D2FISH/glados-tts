@@ -277,6 +277,53 @@ fn proj_wide<const FBW: usize>(x: &[[f32; CH]; FBW], out: &mut [[f32; OUT]; FBW]
 static mut XB: [[f32; CH]; 16] = [[0.0; CH]; 16];
 static mut OB: [[f32; OUT]; 16] = [[0.0; OUT]; 16];
 
+/// proj_wide::<8> on rows o0..o1 of the static 8-frame buffers (XB / OB), for the two-hart split.
+#[inline(never)]
+fn wide8_rows(o0: usize, o1: usize) {
+    let w = unsafe { &*core::ptr::addr_of!(W) };
+    let x = unsafe { &*(core::ptr::addr_of!(XB) as *const [[f32; CH]; 8]) };
+    let out = unsafe { &mut *(core::ptr::addr_of_mut!(OB) as *mut [[f32; OUT]; 8]) };
+    for o in o0..o1 {
+        let r = &w[o * CH..o * CH + CH];
+        let mut a = [0.0f32; 8];
+        for c in 0..CH {
+            let wv = r[c];
+            for f in 0..8 {
+                a[f] = fma(wv, x[f][c], a[f]);
+            }
+        }
+        for f in 0..8 {
+            out[f][o] = a[f];
+        }
+    }
+}
+
+static MODE: AtomicU32 = AtomicU32::new(0); // hart 1's job: 0 = proj_2x8 upper half, 1 = wide8_rows upper half
+
+fn bench_wide8_dual(hz: u32) {
+    let macs = (OUT * CH) as f64;
+    let c0 = k210::cycles();
+    for _ in 0..4 { wide8_rows(0, OUT); }
+    let one = (k210::cycles() - c0) as f64 / 4.0 / 8.0;
+    let ref700 = unsafe { (*core::ptr::addr_of!(OB))[3][700] };
+    MODE.store(1, Ordering::Release);
+    let c0 = k210::cycles();
+    for _ in 0..4 {
+        let g = GO.load(Ordering::Relaxed) + 1;
+        GO.store(g, Ordering::Release);
+        wide8_rows(0, OUT / 2);
+        while DONE.load(Ordering::Acquire) != g {}
+    }
+    let two = (k210::cycles() - c0) as f64 / 4.0 / 8.0;
+    MODE.store(0, Ordering::Release);
+    let d = (ref700 - unsafe { (*core::ptr::addr_of!(OB))[3][700] }).abs();
+    for (name, pf) in [("wide x8, hart 0 alone", one), ("wide x8, both harts  ", two)] {
+        println!("proj {name} @ {} MHz: {:.2} cyc/MAC (wall) -> hop 256 {:.1}%, hop 128 {:.1}% of a second", hz / 1_000_000,
+                 pf / macs, pf * 93.75 / hz as f64 * 100.0, pf * 187.5 / hz as f64 * 100.0);
+    }
+    println!("  row 700 split vs single diff {:.1e}", d);
+}
+
 fn bench_wide<const FBW: usize>(rng: &mut Rng, hz: u32) {
     // static buffers: 16 frames of in + out is 90 KB, past the 64 KB stack
     let xb: &mut [[f32; CH]; FBW] = unsafe { &mut *(core::ptr::addr_of_mut!(XB) as *mut [[f32; CH]; FBW]) };
@@ -287,6 +334,134 @@ fn bench_wide<const FBW: usize>(rng: &mut Rng, hz: u32) {
     let per_frame = (k210::cycles() - c0) / 4 / FBW as u64;
     println!("proj wide x{FBW} @ {} MHz: {:.2} cyc/MAC -> hop 256 {:.1}%, hop 128 {:.1}% of a hart", hz / 1_000_000,
              per_frame as f64 / (OUT * CH) as f64, per_frame as f64 * 93.75 / hz as f64 * 100.0, per_frame as f64 * 187.5 / hz as f64 * 100.0);
+}
+
+/// 8 frames interleaved (xt[c][f]: one cache line holds input c of all 8 frames), 2 weight rows x 8 frames of
+/// accumulators: each loaded input feeds two rows, 26 instructions per 16 MACs. Output rows o0..o1 (even count).
+#[inline(never)]
+fn proj_2x8(xt: &[[f32; 8]; CH], out: &mut [[f32; 8]; OUT], o0: usize, o1: usize) {
+    let w = unsafe { &*core::ptr::addr_of!(W) };
+    let mut o = o0;
+    while o < o1 {
+        let (r0, r1) = (&w[o * CH..o * CH + CH], &w[(o + 1) * CH..(o + 1) * CH + CH]);
+        let (mut a, mut b) = ([0.0f32; 8], [0.0f32; 8]);
+        for c in 0..CH {
+            let (w0, w1, xv) = (r0[c], r1[c], &xt[c]);
+            for f in 0..8 {
+                a[f] = fma(w0, xv[f], a[f]);
+                b[f] = fma(w1, xv[f], b[f]);
+            }
+        }
+        out[o] = a;
+        out[o + 1] = b;
+        o += 2;
+    }
+}
+
+/// proj_2x8 with the 16 accumulators as named scalars (the array version's speed swung 2.5x with opt-level as the
+/// compiler kept or spilled them). Rows o0..o1 (even count).
+#[inline(never)]
+fn proj_2x8s(xt: &[[f32; 8]; CH], out: &mut [[f32; 8]; OUT], o0: usize, o1: usize) {
+    let w = unsafe { &*core::ptr::addr_of!(W) };
+    let mut o = o0;
+    while o < o1 {
+        let (r0, r1) = (&w[o * CH..o * CH + CH], &w[(o + 1) * CH..(o + 1) * CH + CH]);
+        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = (0f32, 0f32, 0f32, 0f32, 0f32, 0f32, 0f32, 0f32);
+        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7) = (0f32, 0f32, 0f32, 0f32, 0f32, 0f32, 0f32, 0f32);
+        for c in 0..CH {
+            let (w0, w1) = (r0[c], r1[c]);
+            let x = &xt[c];
+            a0 = fma(w0, x[0], a0); b0 = fma(w1, x[0], b0);
+            a1 = fma(w0, x[1], a1); b1 = fma(w1, x[1], b1);
+            a2 = fma(w0, x[2], a2); b2 = fma(w1, x[2], b2);
+            a3 = fma(w0, x[3], a3); b3 = fma(w1, x[3], b3);
+            a4 = fma(w0, x[4], a4); b4 = fma(w1, x[4], b4);
+            a5 = fma(w0, x[5], a5); b5 = fma(w1, x[5], b5);
+            a6 = fma(w0, x[6], a6); b6 = fma(w1, x[6], b6);
+            a7 = fma(w0, x[7], a7); b7 = fma(w1, x[7], b7);
+        }
+        out[o] = [a0, a1, a2, a3, a4, a5, a6, a7];
+        out[o + 1] = [b0, b1, b2, b3, b4, b5, b6, b7];
+        o += 2;
+    }
+}
+
+static mut XT: [[f32; 8]; CH] = [[0.0; 8]; CH];
+static mut OT: [[f32; 8]; OUT] = [[0.0; 8]; OUT];
+
+// hart 1 runs the upper half of the rows each time GO advances
+use core::sync::atomic::{AtomicU32, Ordering};
+static GO: AtomicU32 = AtomicU32::new(0);
+static DONE: AtomicU32 = AtomicU32::new(0);
+const SPLIT: usize = OUT / 2 / 2 * 2;
+
+fn hart1() -> ! {
+    let mut seen = 0;
+    loop {
+        let g = GO.load(Ordering::Acquire);
+        if g != seen {
+            seen = g;
+            let xt = unsafe { &*core::ptr::addr_of!(XT) };
+            let ot = unsafe { &mut *core::ptr::addr_of_mut!(OT) };
+            match MODE.load(Ordering::Acquire) { 1 => wide8_rows(OUT / 2, OUT), 2 => proj_2x8s(xt, ot, SPLIT, OUT), _ => proj_2x8(xt, ot, SPLIT, OUT) }
+            DONE.store(g, Ordering::Release);
+        }
+    }
+}
+
+fn bench_2x8s(hz: u32) {
+    let xt = unsafe { &*core::ptr::addr_of!(XT) };
+    let ot = unsafe { &mut *core::ptr::addr_of_mut!(OT) };
+    let macs = (OUT * CH) as f64;
+    let c0 = k210::cycles();
+    for _ in 0..4 { proj_2x8s(xt, ot, 0, OUT); }
+    let one = (k210::cycles() - c0) as f64 / 4.0 / 8.0;
+    let r = ot[700];
+    MODE.store(2, Ordering::Release);
+    let c0 = k210::cycles();
+    for _ in 0..4 {
+        let g = GO.load(Ordering::Relaxed) + 1;
+        GO.store(g, Ordering::Release);
+        proj_2x8s(xt, ot, 0, SPLIT);
+        while DONE.load(Ordering::Acquire) != g {}
+    }
+    let two = (k210::cycles() - c0) as f64 / 4.0 / 8.0;
+    MODE.store(0, Ordering::Release);
+    let w = unsafe { &*core::ptr::addr_of!(W) };
+    let mut plain = 0.0f32; for c in 0..CH { plain += w[700 * CH + c] * xt[c][5]; }
+    for (name, pf) in [("2x8 scalars, hart 0 alone", one), ("2x8 scalars, both harts  ", two)] {
+        println!("proj {name} @ {} MHz: {:.2} cyc/MAC (wall) -> hop 256 {:.1}%, hop 128 {:.1}% of a second", hz / 1_000_000,
+                 pf / macs, pf * 93.75 / hz as f64 * 100.0, pf * 187.5 / hz as f64 * 100.0);
+    }
+    println!("  row 700: split vs single {:.1e}, vs plain loop {:.1e}", (r[5] - ot[700][5]).abs(), (plain - ot[700][5]).abs());
+}
+
+fn bench_2x8(rng: &mut Rng, hz: u32) {
+    let xt = unsafe { &mut *core::ptr::addr_of_mut!(XT) };
+    for c in 0..CH { for f in 0..8 { xt[c][f] = rng.unit(); } }
+    let ot = unsafe { &mut *core::ptr::addr_of_mut!(OT) };
+    let macs = (OUT * CH) as f64;
+    let show = |name: &str, cyc_per_pass: u64| {
+        let per_frame = cyc_per_pass as f64 / 8.0;
+        println!("{name} @ {} MHz: {:.2} cyc/MAC (wall) -> hop 256 {:.1}%, hop 128 {:.1}% of a second", hz / 1_000_000,
+                 per_frame / macs, per_frame * 93.75 / hz as f64 * 100.0, per_frame * 187.5 / hz as f64 * 100.0);
+    };
+    let c0 = k210::cycles();
+    for _ in 0..4 { proj_2x8(xt, ot, 0, OUT); }
+    show("proj 2x8, hart 0 alone ", (k210::cycles() - c0) / 4);
+    let check = ot[700];
+    let c0 = k210::cycles();
+    for _ in 0..4 {
+        let g = GO.load(Ordering::Relaxed) + 1;
+        GO.store(g, Ordering::Release);
+        proj_2x8(xt, ot, 0, SPLIT);
+        while DONE.load(Ordering::Acquire) != g {}
+    }
+    show("proj 2x8, both harts   ", (k210::cycles() - c0) / 4);
+    let d = check.iter().zip(ot[700].iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let w = unsafe { &*core::ptr::addr_of!(W) };
+    let mut plain = 0.0f32; for c in 0..CH { plain += w[700 * CH + c] * xt[c][3]; }
+    println!("  row 700: hart-split vs single diff {:.1e}, vs plain loop {:.1e}", d, (plain - ot[700][3]).abs());
 }
 
 /// One second of audio at `hop`: (stage cycles, total cycles, checksum).
@@ -380,7 +555,7 @@ fn main() -> ! {
         }
         println!("  bin {k:3}: fft ({:9.4}, {:9.4})  dft ({:9.4}, {:9.4})", xr[k], xi[k], er, ei);
     }
-    for &mhz in &[390u32, 598] {
+    for &mhz in &[390u32] {
         let hz = sysctl::set_cpu_hz(mhz * 1_000_000);
         for &hop in &[256usize, 128] {
             let (t, total, sum) = second(&f, hop);
@@ -394,7 +569,7 @@ fn main() -> ! {
     let mut xb = [[0.0f32; CH]; FB];
     for f in 0..FB { for c in 0..CH { xb[f][c] = rng.unit(); } }
     let mut ob = [[0.0f32; OUT]; FB];
-    for &mhz in &[390u32, 598] {
+    for &mhz in &[390u32] {
         let hz = sysctl::set_cpu_hz(mhz * 1_000_000);
         let c0 = k210::cycles();
         for _ in 0..8 { proj_batched(&xb, &mut ob); }
@@ -409,9 +584,16 @@ fn main() -> ! {
     { let w = unsafe { &*core::ptr::addr_of!(W) }; for o in 0..OUT { let mut acc = 0.0; for c in 0..CH { acc += w[o * CH + c] * xb[2][c]; } one[o] = acc; } }
     let d = one.iter().zip(ob[2].iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     println!("batched vs plain max diff {:.2e}", d);
-    let hz = sysctl::set_cpu_hz(598_000_000);
+    let hz = sysctl::set_cpu_hz(390_000_000);
     bench_wide::<8>(&mut rng, hz);
-    bench_wide::<16>(&mut rng, hz);
+    k210_rt::start_hart1(hart1);
+    for &mhz in &[390u32] {
+        let hz = sysctl::set_cpu_hz(mhz * 1_000_000);
+        bench_2x8(&mut rng, hz);
+        bench_2x8s(hz);
+        bench_wide::<8>(&mut rng, hz);     // fills XB with fresh inputs
+        bench_wide8_dual(hz);
+    }
     sysctl::set_cpu_hz(390_000_000);
     println!("stack used {} bytes, guard intact {}", k210_rt::stack_used(0), k210_rt::stack_guard_intact(0));
     println!("headbench done");
