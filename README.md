@@ -59,6 +59,16 @@ audio, SD, and later a compact Claude client. No MicroPython.
   Plan at 390 MHz: 598 passed clocktest but proved unstable in the SM64 port.
 - `sdtest`, `lcdtest`, `audiotest`: M3 bring-up (SD over SPI1 DMA; ST7789 LCD over SPI0 octal DMA, 10 ms/frame; I2S mic/speaker DMA with PLL2 at 49.111 MHz).
 
+**Float-heavy images (the TTS head) build for `tools/riscv64gc-k210-none-elf.json` (lp64f ABI).** The K210 FPU doesn't
+NaN-box: `fsd` of a register holding an f32 stores 0. The stock target is lp64d, so a function prologue saving a
+callee-saved FP register with `fsd` silently zeroes any f32 its caller kept there across the call. That probably
+caused one bad `headbench` run (wrong FFT, NaNs) that vanished on rebuild. Under lp64f those saves are `fsw`/`flw`;
+in `headbench` the only `fsd` left on `fs*` registers is `_trap`'s deliberate dual-width save. Same build as the SM64 port:
+
+    CARGO_TARGET_DIR=target/lp64f RUSTFLAGS="-C link-arg=-Tlink.x" RUSTC_BOOTSTRAP=1 cargo build --release -p headbench \
+      --target tools/riscv64gc-k210-none-elf.json -Z json-target-spec -Z build-std=core,compiler_builtins \
+      -Z build-std-features=compiler-builtins-mem
+
 Development never writes the SPI flash: images are ISP-loaded into SRAM by the host daemon in the
 glados-tts repo (`python -m tools.k210.k210d --boot2 target/boot2.bin --sram target/<name>.bin`).
 
