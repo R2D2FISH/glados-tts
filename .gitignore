@@ -6,3 +6,13 @@ onnx/
 /corpus/
 /corpus_work
 .pytest_cache/
+# build outputs (build.sh)
+/target/
+/dist/
+**/target/
+# training workspace (tools/paths.py GLADOS_DATA): corpus, caches, runs
+/work/
+# per-machine optimizer state (optimize.sh)
+/optimize/local/
+# legacy checkpoints, fetched by tools/fetch_models.py
+/models/**/*.pt

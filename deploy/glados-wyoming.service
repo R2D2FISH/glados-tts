@@ -1,0 +1,29 @@
+# systemd unit for the Wyoming server.
+#   sudo install -m755 dist/glados-wyoming /usr/local/bin/
+#   sudo install -m644 deploy/glados-wyoming.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now glados-wyoming
+# Then add the Wyoming Protocol integration in Home Assistant: host = this machine, port = 10200.
+[Unit]
+Description=GLaDOS TTS (Wyoming protocol)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/glados-wyoming --uri tcp://0.0.0.0:10200
+Restart=on-failure
+DynamicUser=yes
+Nice=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

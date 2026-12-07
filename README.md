@@ -1,145 +1,129 @@
-# GLaDOS Text-to-speech (TTS) Voice Generator
-Neural network based TTS Engine.
+# GLaDOS Text-to-Speech
 
-If you want to just play around with the TTS, this works as stand-alone.
+A small, fast GLaDOS voice. A compact student model, distilled from a large GLaDOS-tuned teacher and fine-tuned on the
+real lines, runs end to end on a CPU in a few percent of real time. The same model and code also run on a
+microcontroller board (Sipeed Maix Dock, Kendryte K210), in the browser, and on Apple silicon.
+
+> **Preliminary release.** The engine, the Wyoming server and the voice are ready to use. Packaging, the per-platform
+> builds and the technical report are still in progress.
+
+> **Looking for the original 2023 model** (`glados.py`, the Flask engine, ONNX)? It lives on the
+> [`v1` tag](https://github.com/R2D2FISH/glados-tts/tree/v1).
+
+- **Voice:** five delivery presets: `sarcasm` (default), `deadpan`, `announcer`, `taunt` and `rant`. Each sentence's
+  melody comes from a word-level melody model, tuned to the A440 grid like the original performance.
+- **Speed:** about 4–6% of real time on one core of a 2013 Xeon (E5-1680 v2, AVX), and about 250–350 ms before the
+  first audio.
+- **Size:** the whole voice is 9.6 MB (`voice/glados.bin`). The server is one 10 MB binary with the voice compiled in.
+
+## Run the Wyoming server (Home Assistant)
+
+[Wyoming](https://github.com/rhasspy/wyoming) is the protocol Home Assistant uses for local speech services. The server
+supports plain and streaming synthesis, so Home Assistant can start speaking an LLM's reply before the text is
+complete.
+
 ```console
-python3 glados-tts/glados.py
+git clone --recursive https://github.com/R2D2FISH/glados-tts
+cd glados-tts
+./build.sh                    # needs Rust (https://rustup.rs) and clang
+dist/glados-wyoming           # listens on tcp://0.0.0.0:10200
 ```
 
-the TTS Engine can also be used remotely on a machine more powerful then the Pi to process in house TTS: (executed from glados-tts directory
+In Home Assistant, go to **Settings → Devices & services → Add integration → Wyoming Protocol**, enter this machine's
+address and port `10200`, then choose **glados** as the text-to-speech engine in your voice assistant. Pick the voice
+(preset) there too. Each request may name one, and requests that don't name one use the server's default.
+
+```
+glados-wyoming [--uri tcp://HOST:PORT | unix://PATH] [-p PRESET] [--no-melody] [--chunk N] [--pause MS] [-v]
+```
+
+### Docker / systemd
+
 ```console
-python3 engine-remote.py
+docker compose -f deploy/docker-compose.yml up -d     # builds and starts it on port 10200
 ```
 
-Default port is 8124
-Be sure to update settings.env variable in your main Glados-voice-assistant directory:
-```
-TTS_ENGINE_API			= http://192.168.1.3:8124/synthesize/
-```
+For a plain service, `deploy/glados-wyoming.service` is a hardened systemd unit (install steps are in the file).
 
+### Make it faster on your machine
 
-## Fast inference (ONNX) and in-browser / WebGPU
-The models can be exported to ONNX and run with ONNX Runtime, both in Python and
-fully on-device in a browser (WebGPU, with a WebAssembly fallback for phones without it).
+`./build.sh` already targets the CPU it runs on. There's more speed to find in hand-written kernels for your
+instruction set, and `optimize.sh` hands that work to a coding agent:
+
 ```console
-pip install -r requirements.txt -r requirements-onnx.txt
-python tools/export_onnx.py          # writes onnx/ (~13 s)
-python glados_onnx.py "The cake is a lie."
+./optimize.sh                 # builds a conformance reference and a baseline, then starts Claude Code on optimize/PROMPT.md
+./optimize.sh --agent none    # prepare only, then give optimize/PROMPT.md to any coding agent
 ```
 
-Recommended config: ONNX Runtime + the `hq` HiFi-GAN (the default). The small `lq`
-vocoder (recovered from `vocoder-cpu-lq.pt`, 1.5M params instead of 14M) is much
-faster but has a noticeably fluttery, wet tone. Same sentence, 4.7 s of audio, CPU:
+The agent profiles the engine, tries build options (`--cpu`, `--pgo`, extra rustc flags) and kernel versions for your
+CPU (`engine/webtts/src/kern.rs`, chosen at run time by feature detection), and keeps only changes that pass the
+conformance check: `glados-bench` against the portable build's audio, 40 dB SNR minimum, bit-exact where possible. Its
+settings and report stay in `optimize/local/`. The same hooks work by hand, as described in the comment block at the
+top of `build.sh`.
 
-| Config | 1 thread | 4 threads |
+## Other targets
+
+| Where | What | Docs |
 |---|---|---|
-| stock `glados.py` | 2814 ms (RTF 0.59) | 1222 ms (RTF 0.26) |
-| + phonemizer loaded once (now the default) | 2277 ms | 677 ms |
-| **ONNX Runtime, `hq` vocoder (default)** | **2030 ms (RTF 0.43)** | **624 ms (RTF 0.13)** |
-| ONNX Runtime, `lq` vocoder (`--vocoder lq`) | 387 ms (RTF 0.08) | 182 ms (RTF 0.04) |
+| CPU, Linux or macOS | the Wyoming server and bench (`engine/wyoming`) | this page |
+| Sipeed Maix Dock (Kendryte K210) | bare-metal Rust firmware: G2P, F0Net and decoder on the KPU, real time at 390 MHz | `engine/README.md` |
+| Browser | the same pipeline in WebAssembly (`engine/webtts`) | `engine/README.md` |
+| Apple silicon | CLI and macOS system voice, F0Net and decoder on the Neural Engine (untested on a Mac yet) | `engine/apple/README.md` |
 
-### Browser demo
-`web/` is a static page that runs the whole pipeline (text normalization,
-phonemizer, ForwardTacotron, HiFi-GAN) with onnxruntime-web. To try it locally,
-serve the repo root and open `/web/`:
-```console
-python -m http.server 8000           # then visit http://localhost:8000/web/
-```
-- It downloads ~110 MB with the `hq` vocoder (fp16 ForwardTacotron, int8 phonemizer, vocoder, dictionary),
-  cached in the browser after the first visit. `?models=<url>/` loads them from
-  another host (e.g. a Hugging Face repo). GitHub Pages can't serve Git LFS files.
-- The vocoder runs on WebGPU when available. fp16 weights are used only if the GPU
-  supports `shader-f16`; otherwise fp32. ForwardTacotron runs on WASM because
-  its GRU/LSTM layers have no WebGPU kernels.
-- On CPU-only (WASM) phones the `hq` vocoder is likely slower than real time;
-  the page offers `lq` as a fallback there.
-- WASM runs single-threaded unless the page is cross-origin isolated
-  (`Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy: require-corp`).
+All targets read the same voice files, and the Python references in `tools/k210/` serve as conformance tests for each
+backend.
 
-### Hawaiian names and custom pronunciations
-Hawaiian words (street and place names) are read with Hawaiian rules instead of English
-spelling guesses (`utils/text/hawaiian.py`): ʻokina as a glottal stop, kahakō as long
-vowels, Hawaiian stress (ka-ˌme-ha-ˈme-ha), w as v after i/e, and glides between vowels.
-A word counts as Hawaiian if it has an ʻokina or kahakō, or if it is spelled only with
-Hawaiian letters in (C)V syllables and isn't an English dictionary word, so
-"Likelike" is Hawaiian but "like" and "home" stay English. Spellings with or without
-diacritics both work (`Kapiʻolani`, `Kapi'olani`, `Kapiolani`). Turn it off with
-`Cleaner(..., hawaiian_names=False)`.
+## Training and reproducing the voice
 
-For anything the rules get wrong, add `word<TAB>phonemes` lines to `lexicon.txt`
-(phoneme symbols from `utils/text/symbols.py`). Entries override both the
-Hawaiian rules and the English phonemizer.
+The training data isn't distributed. What ships is the tooling and the instructions to rebuild it. The pipeline:
 
-### Training a faster vocoder (distillation)
-`tools/distill/` trains a small NSF-style vocoder to imitate the HQ HiFi-GAN. A sine
-source with phase-continuous harmonics produces the pitch explicitly, so the student can't warble
-the way `lq` does. A small network shapes the rest. Its pitch comes from a tiny
-predictor reading the mel, so it is a drop-in mel to audio vocoder. No recordings are needed:
-ForwardTacotron + the HQ vocoder generate the training data.
-```console
-pip install -r requirements.txt -r requirements-distill.txt
-python -m tools.distill.make_dataset --num 30000 --out distill/data.pt   # teacher on GPU, ~6 GB
-python -m tools.distill.train --data distill/data.pt --out distill/run --preset small --amp
-python -m tools.distill.export distill/run/latest.pt                    # -> onnx/vocoder-nsf.onnx
-python glados_onnx.py "The cake is a lie." --vocoder nsf
-```
-Listen to `distill/run/samples/` as it trains (`teacher_*.wav` is the target).
-Training resumes from `latest.pt` if restarted. Speed of the presets (untrained
-weights; speed doesn't depend on training), 4.7 s of audio:
+1. **Corpus:** `tools/corpus/` renders a large synthetic GLaDOS corpus from a teacher model (StyleTTS2 fine-tuned on
+   GLaDOS) and filters it against the real lines.
+2. **Student:** `tools/student/` trains the student's parts: PhonemeNet (durations and features), F0Net, the word
+   melody model, TuneGRU (A440 pitch tuning), the decoder and the spectral head.
+3. **Export:** `tools/k210/tts_export.py` writes the board's files, `tools/k210/web_export.py` writes the native
+   backend's, and `python -m tools.k210.bundle_voice pack` packs them into `voice/glados.bin`.
 
-| Vocoder | ONNX Runtime CPU, 1 thread | Browser WASM, 1 thread |
-|---|---|---|
-| `hq` | RTF 0.40 | RTF 1.61 |
-| `lq` | RTF 0.047 | RTF 0.135 |
-| NSF `base` (2.0M) | RTF 0.088 | RTF 0.278 |
-| NSF `small` (0.4M) | RTF 0.020 | RTF 0.045 |
-| NSF `tiny` (0.1M) | RTF 0.009 | RTF 0.018 |
+Training runs, caches and the corpus go under `work/` (gitignored; set `GLADOS_DATA` to put them elsewhere).
+`python -m tools.fetch_models` downloads the PyTorch checkpoints the tools need from this repository's Releases.
+Architecture and findings are in `docs/` (`ARCHITECTURE-student.md`, `ABLATION-trim.md`). `docs/dev-notes/` holds
+the raw development notes.
 
+### Building a synthetic GLaDOS corpus (teacher → student)
 
-### Building a synthetic GLaDOS corpus (teacher → ForwardTacotron)
-`tools/corpus/` turns a big, GLaDOS-fine-tuned teacher model into a large clean
-dataset for training ForwardTacotron (explicit pitch) on GLaDOS alone:
 ```console
 pip install -r requirements.txt -r requirements-corpus.txt
-python -m tools.corpus.build_text --out corpus/text.tsv --hours 60 --streets my_streets.txt
-python -m tools.corpus.generate --text corpus/text.tsv --out corpus/raw --teacher mymodule:MyTeacher
-python -m tools.corpus.filter --raw corpus/raw --reference glados_real/wavs --whisper small.en --utmos
-python -m tools.corpus.export --raw corpus/raw --out corpus/dataset \
-    --real-metadata glados_real/metadata.csv --real-wavs glados_real/wavs --nsf-data corpus/nsf_data.pt
+python -m tools.fetch_models
+python -m tools.corpus.build_text --out work/corpus/text.tsv --hours 60 --streets my_streets.txt
+python -m tools.corpus.generate --text work/corpus/text.tsv --out work/corpus/raw --teacher mymodule:MyTeacher
+python -m tools.corpus.filter --raw work/corpus/raw --reference glados_real/wavs --whisper small.en --utmos
 ```
-- **build_text**: general sentences + navigation prompts (your street names), numbers and
-  times, phonemized with this repo's front-end (Hawaiian rules, `lexicon.txt`) and picked
-  greedily to cover as many phoneme pairs as possible.
-- **generate**: any teacher via `tools/corpus/teachers.py`: a Python class with
-  `synthesize(text, phonemes)`, or `--teacher command --cmd '... {text} ... {out}'`.
-  Phoneme-input teachers receive the Hawaiian pronunciations. Resumable; `--takes N` renders
-  several versions so the filter can keep the best.
-- **filter**: per clip Whisper word errors (Hawaiian words excluded), speaker similarity
-  to the real lines, GLaDOS pitch level/spread, speaking rate, long pauses, clipping and
-  optional UTMOS naturalness. It also reports how far the teacher sits from the real voice
-  overall. Results go to `scores.tsv`.
-- **export**: `metadata.csv` (`id|speaker|text`, the `ljspeech_multi` format) + `wavs/` for
-  ForwardTacotron, with synthetic clips as `glados_synth` and real lines as `glados_real`,
-  plus `--nsf-data` for the distilled vocoder.
 
+- **build_text:** general sentences, navigation prompts (your street names), numbers and times, phonemized with the
+  repo's frontend (Hawaiian rules, `lexicon.txt`), and picked greedily to cover as many phoneme pairs as possible.
+- **generate:** any teacher, through `tools/corpus/teachers.py`: a Python class with `synthesize(text, phonemes)`, or
+  `--teacher command --cmd '... {text} ... {out}'`. Resumable. `--takes N` renders several versions so the filter can
+  keep the best.
+- **filter:** per clip, Whisper word errors, speaker similarity to the real lines, GLaDOS pitch level and spread,
+  speaking rate, pauses, clipping and optional UTMOS. Results go to `scores.tsv`.
 
-## Training (New Model)
-The Tacotron and ForwardTacotron models were trained as multispeaker models on two datasets separated into three speakers. LJSpeech (13,100 lines), and then on the heavily modified version of the Ellen McClain dataset, separated into Portal 1 and 2 voices (with punctuation and corrections added manually). The lines from the end of Portal 1 after the cores get knocked off were counted as Portal 2 lines.
+## Repository layout
 
+```
+build.sh, optimize.sh   build the host programs; optimize them for this machine with an agent
+optimize/PROMPT.md      the optimizer agent's instructions
+voice/glados.bin        the voice (WTB1 bundle of the card files)
+engine/                 Rust: webtts (the engine), wyoming (server + bench), apple, g2p, K210 firmware (ttsrun, ...)
+third_party/espeak-ng   espeak-ng 1.52.0 (submodule): the G2P's text-to-phoneme core
+tools/                  Python: corpus, student training, export, references
+deploy/                 Dockerfile, compose file, systemd unit
+docs/                   architecture, ablations, specs; dev-notes/
+```
 
-## Training (Old Model)
-The initial, regular Tacotron model was trained first on LJSpeech, and then on a heavily modified version of the Ellen McClain dataset (all non-Portal 2 voice lines removed, punctuation added).
+## License
 
-* The Forward Tacotron model was only trained on about 600 voice lines.
-* The HiFiGAN model was generated through transfer learning from the sample.
-* All models have been optimized and quantized.
+The repository is MIT licensed (`LICENSE`), except `third_party/espeak-ng` and `engine/g2p`, which are GPL-3.0-or-later.
+The G2P compiles espeak-ng's core into every program that speaks (the server, the firmware, the web and Apple
+builds), so those programs, as built and distributed, are under GPL-3.0-or-later.
 
-
-
-## Installation Instruction
-If you want to install the TTS Engine on your machine, please follow the steps
-below.
-
-1. Download the model files from [`Google Drive`](https://drive.google.com/file/d/1TRJtctjETgVVD5p7frSVPmgw8z8FFtjD/view?usp=sharing) and unzip into the repo folder
-2. Install the required Python packages, e.g., by running `pip install -r
-   requirements.txt`
+The voice is modelled on Ellen McLain's performance as GLaDOS in Valve's Portal and Portal 2.
