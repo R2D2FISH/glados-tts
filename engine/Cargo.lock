@@ -191,6 +191,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "g2p"
+version = "0.1.0"
+
+[[package]]
+name = "g2psim"
+version = "0.1.0"
+dependencies = [
+ "g2p",
+ "k210",
+ "k210-rt",
+]
+
+[[package]]
 name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -338,6 +351,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "pitchsim"
+version = "0.1.0"
+dependencies = [
+ "k210",
+ "k210-rt",
+ "libm",
+]
+
+[[package]]
+name = "play"
+version = "0.1.0"
+dependencies = [
+ "dock",
+ "embedded-sdmmc",
+ "k210",
+ "k210-rt",
+ "libm",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -437,9 +470,18 @@ version = "0.1.0"
 dependencies = [
  "dock",
  "embedded-sdmmc",
+ "g2p",
  "k210",
  "k210-rt",
  "libm",
+ "ui",
+]
+
+[[package]]
+name = "ui"
+version = "0.1.0"
+dependencies = [
+ "embedded-graphics",
 ]
 
 [[package]]

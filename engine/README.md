@@ -55,15 +55,30 @@ audio, SD, and later a compact Claude client. No MicroPython.
   137 ms for ~6.8 s (~40 ms weight streaming + ~12 ms per folded row), about 2-3% of real time. The 3.5 MB bundle
   doesn't fit twice, so the blob is realigned in place to 256 bytes inside the bundle buffer and rewritten through
   the uncached alias.
-- `ttsrun`: decoder (KPU) + spectral head (CPU, both harts) on the board, from glados-tts `tools/k210/tts_export.py`
-  (/TTS: DEC.KPN, DECQ.BIN, HEADW.BIN, LINEn.BIN holding the decoder's input map and the F0 track; inputs still computed on
-  the host). The input map is read from SD straight into the AI SRAM; the head reads the decoder's output out of the AI
+- `ttsrun`: PhonemeNet + F0Net + decoder, TuneGRU + spectral head on the board, from glados-tts `tools/k210/tts_export.py
+  --full` (/TTS: F0Pc.KPN + F0Qc.BIN per preset, TUNEG.BIN, DEC.KPN, DECQ.BIN v2, HEAD8.BIN, LINEn.BIN 'LIN3' holding frame
+  tokens, F0Net's input map and the decoder's input map; PhonemeNet still runs on the host). Since 2026-10-28 the pitch
+  path runs on the device (`src/pitch.rs`): F0Net's raw contour -> decoder_f0e -> TuneGRU (32-ch GRU, f32, frame by frame
+  with 10 frames of lookahead, reading the decoder input map's PhonemeNet codes; replaced the 800K-param conv TuneNet
+  2026-10-28: snaps like the teacher, blind A/B indistinguishable) -> the decoder's F0 channels; head projection int8. F0En.BIN dumps
+  the pitch stages; `tts_export.py --compare` checks them. Not yet run on the board. The input map is read from SD straight into the AI SRAM; the head reads the decoder's output out of the AI
   SRAM (dequantized per frame, 8 cached); noise phases are hashed per (frame, bin), so either hart draws any frame; the
   harmonic source is generated a chunk ahead into a 4K ring and the overlap-add ring streams finished samples to
   /TTS/OUTn.RAW, so memory doesn't grow with the line (4.7 MB static, 10 s line tested). 44.6-47.0 dB SNR vs the host
   reference (int8 simulation + head_ref.py). At 390 MHz: 44-46% of real time (KPU 1.6-2.9%, projection 21%,
   frames 9%, source 6%, up-sampling 4%, overlap-add 2%), plus ~18% for embedded-sdmmc writes (test only; a device
   plays over I2S).
+  Since 2026-10-28 (late) ttsrun plays each line on the speaker as it renders (`src/audio.rs`: an 8K-sample ring, DMA
+  channel 5 ping-pong by block interrupt, right-justified I2S1 at 24 kHz, gain -30 dB or /TTS/GAIN.TXT): no underruns, the
+  renderer waits on the ring ~50% of the time. `SAVE_OUT` writes /TTS/OUTn.RAW instead (for --compare). `play` plays
+  OUTn.RAW files (tone first, rate check). The speaker DAC needs `i2s::Align::Right`: standard alignment is full-scale noise.
+  Since 2026-10-28 (night) hart 1 prepares line N+1 (`prep`: G2P, PhonemeNet, maps, F0Net, TuneGRU) while N renders; the
+  decoder runs between lines. Every AI SRAM access while both harts run holds `ai()` (concurrent access hung hart 1).
+  With /TTS/BOOK.TXT (glados-tts `tools/k210/book.py`) it streams the book instead of LINEn.BIN: hart 0 reads sentences,
+  hart 1 normalizes, splits (140 tokens, fewer if the frames exceed 880) and phonemizes them (`stream_piece`). Chains
+  must be compiled for 896 frames (`tts_export --full --max-frames 896`, the default). /TTS/CAPTURE.TXT = N writes the
+  first N pieces to /TTS/Snnn.RAW instead of playing (check with glados-tts `tools/k210/cap_compare.py`). Debug consts:
+  OVERLAP, SPEAKER, SAVE_OUT (test lines + host checks). A connected speaker currently corrupts compute (power).
 - `headbench`: CPU cost of the TTS student's spectral head (384 -> 4 x 257 projection, harmonic source, 512-point
   real FFT pair, HN glue, overlap-add), per second of 24 kHz audio at iSTFT hop 256 and 128. Naive f32 loop: hop 256
   is 164% of a hart at 390 MHz, 92% of it the projection (16 cycles/MAC: one dependent fmadd chain, 1.58 MB of weights
@@ -83,6 +98,31 @@ audio, SD, and later a compact Claude client. No MicroPython.
   integer `mul` about 5 (so no fixed point). The compiled projection put each load next to its fmadd and stalled the
   in-order core (6.3 cycles/MAC). `dot2x8` issues all 10 loads of an input before its 16 fmadds: about 1.9. Fast
   exp / sincos polynomials (~1e-7) and hardware fsqrt replace libm in the glue.
+  Since 2026-10-28 the whole path after G2P runs on the device: PhonemeNet (`src/phon.rs`, int8 weights, CPU, PHONW.BIN)
+  -> durations -> frames + F0Net's 4 position channels -> both KPU input maps built in the AI SRAM (`src/maps.rs`,
+  fold_time + quantization). LINEn.BIN is 'LIN4' (phoneme tokens + preset; the host's maps ride along only as a check,
+  `tts_export.py --tokens-only` drops them). F0Qc.BIN is 'F0Q2' (adds the input map's quantization). Static memory is
+  6.15 of 6 MB with both stacks (BLOB trimmed to 2620K); lines are limited to 256 tokens.
+  Since 2026-10-28 (later) the G2P is on the device too (`g2p`, below): ttsrun reads G2P.BIN at boot (staged in BLOB
+  before DEC.KPN), runs each line's TEXTn.TXT (normalized text) through it on hart 1 and checks the tokens against
+  LINEn.BIN's. To make room only the current preset's F0Net blob is resident (F0BLOB 640K -> 112K, reloaded when the
+  preset changes) and WTS is trimmed to 1568K; 12 KB of SRAM is left.
+- `g2p`: espeak-ng 1.52.0's text -> phoneme core (14 files of libespeak-ng + ucd-tools, unmodified, from
+  `../espeak-ng-src` or ESPEAK_SRC; compiled by clang in build.rs, lp64f for the K210 target) on a freestanding libc
+  (`c/libc.c`: in-memory files, bump heap, the printf/sscanf subset espeak uses), plus glados-tts
+  `tools/corpus/frontend.py`'s logic in `c/frontend.c` (phonemizer's punctuation preserve/restore, spelled letters,
+  pronunciation overrides via the whole-sentence stand-in, the symbol filter, StyleTTS2 tokens). G2P.BIN (277 KB, from
+  glados-tts `tools/k210/g2p_check.py`) holds phontab, phonindex, phondata's 8-byte header (the rest is audio-only),
+  intonations, en_dict, the en-US voice and the frontend's tables. Costs 210 KB code, ~70 KB static, 308 KB heap, and
+  ~51 KB of stack (MakePhonemeList alone 40 KB; why it runs on hart 1). Exact by construction: identical to stock
+  phonemizer on 13,280 Gutenberg sentences and to the host frontend on those plus ~16K corpus lines (host build,
+  `c/build_host.sh`), and on QEMU (`g2psim`) for every line within the 256-token limit (longer ones are refused, not
+  truncated). Not ported: the normalizer (the host still writes normalized text) and the Hawaiian G2P (nav text).
+- `g2psim`: `g2p` on QEMU `virt`, every line's IPA + tokens dumped for `g2p_check.py --sim DIR --check`.
+- `pitchsim`: `ttsrun/src/pitch.rs` on QEMU `virt` against glados-tts `pitch_ref.py`, fed the host's F0Net output
+  (accuracy only; see its main.rs header and glados-tts `tools/k210/pitch_sim.py`). 2026-10-28: decoder_f0e bit-exact,
+  TuneNet (then TuneGRU) within 0.001 cents, decoder F0 codes all identical, on the 5 `--full` test lines. PhonemeNet 127 dB vs phon_ref with identical durations; device-built decoder maps byte-identical, F0Net maps
+  within 12 bytes (+-1 code, from the features' f32 rounding).
 - `sdtest`, `lcdtest`, `audiotest`: M3 bring-up (SD over SPI1 DMA; ST7789 LCD over SPI0 octal DMA, 10 ms/frame; I2S mic/speaker DMA with PLL2 at 49.111 MHz).
 
 **Float-heavy images (the TTS head) build for `tools/riscv64gc-k210-none-elf.json` (lp64f ABI).** The K210 FPU doesn't

@@ -7,5 +7,7 @@ edition = "2021"
 k210 = { path = "../k210" }
 k210-rt = { path = "../k210-rt" }
 dock = { path = "../dock" }
+ui = { path = "../ui" }
+g2p = { path = "../g2p" }
 libm = "0.2.16"
 embedded-sdmmc = { version = "0.10", default-features = false }

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>CFBundleDisplayName</key><string>GLaDOS</string>
+	<key>CFBundleExecutable</key><string>GladosVoiceExtension</string>
+	<key>CFBundleIdentifier</key><string>com.r2d2fish.GladosVoice.Extension</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>GladosVoiceExtension</string>
+	<key>CFBundlePackageType</key><string>XPC!</string>
+	<key>CFBundleShortVersionString</key><string>0.1</string>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
+	<key>LSMinimumSystemVersion</key><string>13.0</string>
+	<key>NSExtension</key>
+	<dict>
+		<key>NSExtensionPointIdentifier</key><string>com.apple.AudioUnit</string>
+		<key>NSExtensionPrincipalClass</key><string>GladosAudioUnitFactory</string>
+		<key>NSExtensionAttributes</key>
+		<dict>
+			<key>AudioComponents</key>
+			<array>
+				<dict>
+					<key>name</key><string>r2d2fish: GLaDOS</string>
+					<key>description</key><string>GLaDOS</string>
+					<key>factoryFunction</key><string>GladosAudioUnitFactory</string>
+					<key>manufacturer</key><string>R2DF</string>
+					<key>type</key><string>ausp</string>
+					<key>subtype</key><string>glds</string>
+					<key>version</key><integer>1</integer>
+					<key>sandboxSafe</key><true/>
+					<key>tags</key><array><string>Speech Synthesizer</string></array>
+				</dict>
+			</array>
+		</dict>
+	</dict>
+</dict>
+</plist>

@@ -1,0 +1,25 @@
+[package]
+name = "glados-apple"
+version = "0.1.0"
+edition = "2021"
+description = "The student TTS on Apple silicon (preliminary): webtts's native backend as a macOS command-line speaker"
+
+[lib]
+name = "glados_apple"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "glados"
+path = "src/main.rs"
+
+[dependencies]
+webtts = { path = "../webtts" }
+g2p = { path = "../g2p" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]

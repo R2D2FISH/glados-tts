@@ -92,7 +92,7 @@ fn main() -> ! {
     fpioa::set_function(dock::pins::SPK_WS, Function::I2S1_WS);
     i2s::init(i2s::Dev::I2s1);
     let srate = i2s::set_rate(i2s::Dev::I2s1, SPK_RATE);
-    i2s::tx_enable(i2s::Dev::I2s1, 1);
+    i2s::tx_enable(i2s::Dev::I2s1, 1, i2s::Align::Right);
     let spk = dmac::uncached(core::ptr::addr_of_mut!(SPK) as *mut u32);
     // 440 Hz by a phase accumulator + parabolic sine approximation, quiet (-20 dBFS)
     let mut ph = 0f32;

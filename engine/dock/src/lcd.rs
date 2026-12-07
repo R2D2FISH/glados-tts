@@ -174,19 +174,24 @@ impl Lcd {
     /// also used the AI SRAM, the board locked up within a few frames (sm64-k210, 2026-10). Write it
     /// through the uncached alias (`dmac::uncached`), or the DMAC may read stale lines.
     pub fn flush_from(&self, buf: &'static [u32]) {
-        assert_eq!(buf.len(), W * H / 2, "lcd: a frame is W * H / 2 words");
+        self.flush_rows(0, H, buf);
+    }
+
+    /// `flush_from` for the rows y0..y0 + n only (W * n / 2 words): a strip of the screen.
+    pub fn flush_rows(&self, y0: usize, n: usize, buf: &'static [u32]) {
+        assert_eq!(buf.len(), W * n / 2, "lcd: a strip is W * n / 2 words");
         let a = buf.as_ptr() as usize;
         let cached = if a < 0x8000_0000 { a + 0x4000_0000 } else { a }; // from the uncached alias
         assert!(cached < AI_SRAM, "lcd: frame buffer {a:#x} is in the AI SRAM; use the main SRAM");
         self.wait();
-        self.window(0, 0, W as u16 - 1, H as u16 - 1);
+        self.window(0, y0 as u16, W as u16 - 1, (y0 + n) as u16 - 1);
         gpiohs::write(DC, true);
         config(32, 0x22);
         let r = spi0();
         r.dmacr().write(|w| unsafe { w.bits(2) });
         r.ssienr().write(|w| unsafe { w.bits(1) });
         let src = dmac::uncached(buf.as_ptr() as *mut u32) as usize;
-        dmac::start(DMA_CH, Dir::MemToPeriph(Request::Ssi0Tx), src, DR, true, false, Width::B32, Burst::M4, W * H / 2);
+        dmac::start(DMA_CH, Dir::MemToPeriph(Request::Ssi0Tx), src, DR, true, false, Width::B32, Burst::M4, W * n / 2);
         r.ser().write(|w| unsafe { w.bits(SS3) });
         IN_FLIGHT.store(true, Ordering::Release);
     }

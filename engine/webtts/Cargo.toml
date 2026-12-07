@@ -1,0 +1,29 @@
+[package]
+name = "webtts"
+version = "0.1.0"
+edition = "2021"
+description = "The K210 student TTS (ttsrun's pipeline, with the KPU emulated) for the browser"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["g2p"]
+g2p = ["dep:g2p"]
+
+[dependencies]
+k210 = { path = "k210shim", package = "k210shim" }
+g2p = { path = "../g2p", optional = true }
+libm = "0.2.16"
+
+[[bin]]
+name = "webcheck"
+path = "src/check.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]

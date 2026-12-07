@@ -73,7 +73,16 @@ pub fn set_rate(d: Dev, hz: u32) -> u32 {
     pll2 / (128 * (th + 1))
 }
 
-const CCR_BASE: u32 = (2 << 3) | (1 << 5); // 32 sclk per word, standard I2S alignment, no clock gating
+const CCR_BASE: u32 = 2 << 3; // 32 sclk per word, no clock gating; the alignment goes in bits 5..7
+
+/// Frame format (ccr align_mode). The Dock's speaker DAC wants Right: the sample in the last 16 sclk before the
+/// word-select edge (Sipeed's examples; standard alignment there is decoded as full-scale noise).
+#[derive(Clone, Copy)]
+pub enum Align {
+    Standard = 1,
+    Right = 2,
+    Left = 4,
+}
 
 /// Receive on channel `ch` with 32-bit words (sign-extended), DMA requests on.
 pub fn rx_enable(d: Dev, ch: usize) {
@@ -82,7 +91,7 @@ pub fn rx_enable(d: Dev, ch: usize) {
         write_volatile(chreg(d, ch, 0x30), 1); // rff flush
         write_volatile(reg(d, 0x14), 1); // rxffr
         write_volatile(chreg(d, ch, 0x10), 5); // rcr wlen 32
-        write_volatile(reg(d, 0x10), CCR_BASE | (1 << 9) | (1 << 11)); // dma_rx_en, sign_expand_en
+        write_volatile(reg(d, 0x10), CCR_BASE | (Align::Standard as u32) << 5 | (1 << 9) | (1 << 11)); // dma_rx_en, sign_expand_en
         write_volatile(reg(d, 0x0c), 1); // cer clken
         write_volatile(chreg(d, ch, 0x28), 3); // rfcr trigger 4
         let _ = read_volatile(chreg(d, ch, 0x20)); // clear overruns
@@ -93,13 +102,13 @@ pub fn rx_enable(d: Dev, ch: usize) {
 }
 
 /// Transmit on channel `ch` with 16-bit words in 32-cycle slots, DMA requests on.
-pub fn tx_enable(d: Dev, ch: usize) {
+pub fn tx_enable(d: Dev, ch: usize, align: Align) {
     unsafe {
         write_volatile(chreg(d, ch, 0x0c), 0);
         write_volatile(reg(d, 0x18), 1); // txffr
         write_volatile(chreg(d, ch, 0x34), 1); // tff
         write_volatile(chreg(d, ch, 0x14), 2); // tcr wlen 16
-        write_volatile(reg(d, 0x10), CCR_BASE | (1 << 8)); // dma_tx_en
+        write_volatile(reg(d, 0x10), CCR_BASE | (align as u32) << 5 | (1 << 8)); // dma_tx_en
         write_volatile(reg(d, 0x0c), 1);
         write_volatile(chreg(d, ch, 0x2c), 3); // tfcr trigger 4
         write_volatile(chreg(d, ch, 0x0c), 1); // ter
