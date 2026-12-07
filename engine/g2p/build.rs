@@ -1,12 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// espeak-ng 1.52.0's text -> phoneme core (ESPEAK_SRC, default ../../espeak-ng-src) with c/'s freestanding libc and
+/// espeak-ng 1.52.0's text -> phoneme core (ESPEAK_SRC, default ../../third_party/espeak-ng) with c/'s freestanding libc and
 /// frontend, compiled by clang for the firmware's target into libg2p.a: lp64f for the K210 target
 /// (tools/riscv64gc-k210-none-elf.json), lp64d for the stock riscv64gc-unknown-none-elf.
 fn g2p(dir: &Path) {
     let here = dir.join("c");
-    let src = std::env::var("ESPEAK_SRC").map(PathBuf::from).unwrap_or_else(|_| dir.join("../../espeak-ng-src")).join("src");
+    let src = std::env::var("ESPEAK_SRC").map(PathBuf::from).unwrap_or_else(|_| dir.join("../../third_party/espeak-ng")).join("src");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let list = std::fs::read_to_string(here.join("sources.sh")).unwrap();
     let names = |var: &str| -> Vec<String> {

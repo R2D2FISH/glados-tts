@@ -5,7 +5,7 @@
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 K=$(cd "$HERE/../.." && pwd)          # glados-k210
-E=$(cd "$K/../espeak-ng-src" && pwd)
+E=$(cd "$K/../third_party/espeak-ng" && pwd)
 DEST=${1:?usage: export.sh DEST}
 export PATH=$HOME/.cargo/bin:$PATH
 

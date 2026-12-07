@@ -1,10 +1,10 @@
 #!/bin/sh
 # The device's espeak core + freestanding libc, built for the host as a shared library (only libc.h's headers, no
 # system libc) so tools/k210/g2p_check.py can test exactly the code the K210 runs against stock phonemizer.
-#   ESPEAK_SRC=../../../espeak-ng-src ./build_host.sh OUT.so
+#   ESPEAK_SRC=../../../third_party/espeak-ng ./build_host.sh OUT.so
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
-src=${ESPEAK_SRC:-$here/../../../espeak-ng-src}/src
+src=${ESPEAK_SRC:-$here/../../../third_party/espeak-ng}/src
 out=${1:-/dev/shm/libg2p_host.so}
 . "$here/sources.sh"
 clang -shared -fPIC -O2 -w -nostdlibinc -ffreestanding -fno-builtin -fno-stack-protector -nostdlib \

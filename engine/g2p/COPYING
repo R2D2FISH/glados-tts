@@ -1,0 +1,2 @@
+engine/g2p compiles espeak-ng's core (third_party/espeak-ng) and is licensed GPL-3.0-or-later, as is espeak-ng.
+The full license text: third_party/espeak-ng/COPYING.

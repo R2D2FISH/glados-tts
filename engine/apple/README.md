@@ -9,7 +9,7 @@ compiled by Core ML on first use, then cached in `~/Library/Caches/glados/`.
 ## Build (on the Mac)
 
 Needs Rust (rustup) and Xcode's command-line tools (`xcode-select --install`, for clang/ar).
-The source tree it reads: `glados-k210/{apple,webtts,g2p,ttsrun/src,ui/src}` and `espeak-ng-src` beside `glados-k210`.
+The source tree it reads: `engine/{apple,webtts,g2p,ttsrun/src,ui/src}` and `third_party/espeak-ng` (the submodule).
 
     cd glados-k210/apple
     cargo build --release                                  # target/aarch64-apple-darwin/release/glados

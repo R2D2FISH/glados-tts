@@ -108,7 +108,7 @@ audio, SD, and later a compact Claude client. No MicroPython.
   LINEn.BIN's. To make room only the current preset's F0Net blob is resident (F0BLOB 640K -> 112K, reloaded when the
   preset changes) and WTS is trimmed to 1568K; 12 KB of SRAM is left.
 - `g2p`: espeak-ng 1.52.0's text -> phoneme core (14 files of libespeak-ng + ucd-tools, unmodified, from
-  `../espeak-ng-src` or ESPEAK_SRC; compiled by clang in build.rs, lp64f for the K210 target) on a freestanding libc
+  `third_party/espeak-ng` (a submodule) or ESPEAK_SRC; compiled by clang in build.rs, lp64f for the K210 target) on a freestanding libc
   (`c/libc.c`: in-memory files, bump heap, the printf/sscanf subset espeak uses), plus glados-tts
   `tools/corpus/frontend.py`'s logic in `c/frontend.c` (phonemizer's punctuation preserve/restore, spelled letters,
   pronunciation overrides via the whole-sentence stand-in, the symbol filter, StyleTTS2 tokens). G2P.BIN (277 KB, from
