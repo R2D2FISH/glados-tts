@@ -1,0 +1,12 @@
+[package]
+name = "fsd"
+version = "0.1.0"
+edition = "2021"
+description = "M4: SD file service over k210-link (list/put/get/stat/hash/mkdir/delete)"
+
+[dependencies]
+k210 = { path = "../k210" }
+k210-rt = { path = "../k210-rt" }
+k210-link = { path = "../k210-link" }
+dock = { path = "../dock" }
+embedded-sdmmc = { version = "0.10", default-features = false }

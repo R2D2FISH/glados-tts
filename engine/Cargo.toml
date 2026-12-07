@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["k210-pac", "k210-rt", "k210", "k210-link", "dock", "hello", "boot2", "sdtest", "fsd", "lcdtest", "audiotest", "irqtest", "kputest", "kpunet", "k210-sched", "dualtest", "sdprobe", "clocktest", "rttest", "boottest", "headbench", "headrun", "ttsrun"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = true
+panic = "abort"
+
+[profile.release.package.headbench]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1
+panic = "abort"

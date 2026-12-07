@@ -1,0 +1,8 @@
+[package]
+name = "k210-sched"
+version = "0.1.0"
+edition = "2021"
+description = "Thin async scheduler for the K210's two harts: per-hart executors, cross-hart channels and signals, CLINT timers"
+
+[dependencies]
+k210-rt = { path = "../k210-rt" }

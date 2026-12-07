@@ -1,0 +1,4 @@
+[toolchain]
+channel = "stable"
+targets = ["riscv64gc-unknown-none-elf"]
+components = ["llvm-tools", "rust-src", "rustfmt", "clippy"]
