@@ -3,7 +3,7 @@ of the same preset (cosine on the mean of its words' text features, with a word-
 word-level melody (50-cent level codes), word by word at the same relative position. Every melody is a real teacher
 pattern, never an average. A baseline for the learned melody models; on the device it is a table of templates.
 
-    python -m tools.student.melody_retrieval --codes ~/hdd/machine-learning/tts/student/codes_level50.pkl
+    python -m tools.student.melody_retrieval --codes work/student/codes_level50.pkl
 """
 import argparse
 import json

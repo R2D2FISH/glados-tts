@@ -101,14 +101,14 @@ def equalize(fls, calib_maps, ch):
     return fls, in_scale, out_scale
 
 
-def compile_decoder(dec, cfg, fls, maps, n_calib, ch, width, pct=100.0, cle=1.0):
+def compile_decoder(dec, cfg, fls, maps, n_calib, ch, width, pct=100.0, cle=1.0, h_min=0):
     """Equalize, compile and range the KPU chain from folded input maps (the first n_calib calibrate). QAT nets use
     the ranges they trained against and no cross-layer equalization. -> (chain, fq, in_scale, out_scale, H)."""
     fq, in_scale, out_scale = equalize(fls, maps[:n_calib], ch)
     calib = [m * in_scale[:, None, None] for m in maps[:n_calib]]
     if cle is not None and not cfg.get('qat'):           # rescaling channels would void the QAT ranges
         fq = kpu.equalize_chain(fq, calib, cle)
-    H = max(m.shape[1] for m in maps)
+    H = max([m.shape[1] for m in maps] + [h_min])  # h_min: rows for the longest line it runs
     post = None
     if cfg.get('qat'):                                    # the ranges the QAT run trained against (not the last layer:
         post = [(float(dec.fq_inp.lo), float(dec.fq_inp.hi))]  # its channels carry export-time output scales)

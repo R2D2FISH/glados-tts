@@ -7,10 +7,10 @@ paired), minus any text already in the corpus manifests (no leakage into the hel
 corpus frontend (espeak style), one preset per item (weights below), 1.0x speed. Rows match the preset manifest
 (utt <id>_a100_p<preset>, preset, style cluster, noise_seed).
 
-    python -m tools.corpus.distill_manifest --books ~/hdd/machine-learning/tts/gutenberg --n 60000 \
+    python -m tools.corpus.distill_manifest --books work/gutenberg --n 60000 \
         --out corpus_work/manifests/distill_books.jsonl
     python -m tools.corpus render --manifest corpus_work/manifests/distill_books.jsonl --out corpus_work/render_distill \
-        --styles ~/hdd/machine-learning/tts/style_clusters/clustering.npz --prosody-only
+        --styles work/style_clusters/clustering.npz --prosody-only
 """
 import argparse
 import hashlib

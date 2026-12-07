@@ -9,7 +9,7 @@ harmonics sit at exactly the F0 our decoder's source receives. Written as a rend
 teacher-render format + 'f0e', wav/<utt>.wav) beside a work dir whose manifests link to the corpus's, so train_decoder
 reads it with --work <work> --f0e-from-feat.
 
-    python -m tools.student.relabel --out ~/hdd/machine-learning/tts/student/relabel_8x4
+    python -m tools.student.relabel --out work/student/relabel_8x4
 """
 import argparse
 import json

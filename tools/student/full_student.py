@@ -1,7 +1,7 @@
 """Hear the whole student: stage-1 PhonemeNet durations and F0Net prosody voiced by a stage-2 decoder,
 with nothing from the teacher (what the device runs; stage 2's own samples use teacher durations/F0).
 
-    python -m tools.student.full_student ~/hdd/machine-learning/tts/student/stage2_384x16/latest.pt \
+    python -m tools.student.full_student work/student/stage2_384x16/latest.pt \
         --utts 163971ba8785_a100_p2,060f0ebf64a2_a100_p1
 
 The stage-1 checkpoint is the one the decoder was trained with (its config's --stage1). F0Net's output
@@ -57,7 +57,8 @@ class Melody:
     """prosody_lm picks a 50-cent level per word from the text (and the student's own durations); the result goes to a
     level-conditioned F0Net (train_swapd --codes) as its code channels, the way it trained on the teacher's levels."""
 
-    def __init__(self, lm_ckpt, codebook, device, temperature=0.0, dcode_temp=0.0, dcode=None, fine_temp=1.0):
+    def __init__(self, lm_ckpt, codebook, device, temperature=0.0, dcode_temp=0.0, dcode=None, fine_temp=1.0,
+                 joint_crf=None, calib=None):
         from tools.student.prosody_lm import ProsodyLM
         ck = torch.load(Path(lm_ckpt).expanduser(), map_location=device, weights_only=False)
         c = ck['config']
@@ -74,6 +75,38 @@ class Melody:
         # delivery codes: commit to one reading per line, the top mode (dcode_temp 0) or one sampled with a seed from
         # the text (deterministic); `dcode` forces a mode (listening tests)
         self.dcode_temp, self.dcode_force, self.last_dcode, self.fine_temp = dcode_temp, dcode, None, fine_temp
+        # sampled lines (crf_sample.py): a CRF over the frozen model's log-probs, drawn jointly; calib = knobs on the
+        # log-probs fit toward her lines ({'T_first', 'T_mid', 'T_last', 'tilt' per 100 c on the last word})
+        self.joint, self.calib = None, calib
+        if joint_crf:
+            from tools.student.prosody_lm import WordCRF
+            cc = torch.load(Path(joint_crf).expanduser(), map_location=device, weights_only=False)
+            self.joint = WordCRF(c['n_codes'], emit_scale=True).to(device).eval(); self.joint.load_state_dict(cc['crf'])
+
+    def _sampled(self, x, segs, tokens):
+        """word codes drawn from the model's log-probs: calibrated if asked, jointly through the CRF if loaded"""
+        from tools.student.prosody_codes import FIRST
+        import torch.nn.functional as F_
+        K = self.lm.n_codes
+        lp = F_.log_softmax(self.lm(x, torch.full((1, len(segs)), K, dtype=torch.long, device=x.device), [len(segs)]), -1)[0]
+        wi = [k for k, (_, _, w) in enumerate(segs) if w]
+        out = np.zeros(len(segs), np.int64)
+        if not wi:
+            return out
+        a = lp[wi]
+        if self.calib:
+            p = self.calib; t = torch.full((len(wi), 1), p['T_mid'], device=x.device); t[0] = p['T_first']; t[-1] = p['T_last']
+            lev = torch.tensor([(k - FIRST) * self.cb['bin'] - self.cb['range'] if k >= FIRST else 0.0 for k in range(K)], device=x.device) / 100
+            a = a / t; a[-1] = a[-1] + p['tilt'] * lev
+        elif self.temperature > 0:
+            a = a / self.temperature
+        g = torch.Generator(device=x.device).manual_seed(int(np.asarray(tokens).sum() * 104729 + len(tokens) * 31 + 1))
+        if self.joint is not None:
+            c = self.joint.sample(self.joint.emit(a)[None], torch.ones(1, len(wi), dtype=torch.bool, device=x.device), g)[0]
+        else:
+            c = torch.multinomial(torch.softmax(a, -1), 1, generator=g)[:, 0]
+        out[wi] = c.cpu().numpy()
+        return out
 
     def __call__(self, tokens, frames, feats, s_frame):
         from tools.student.prosody_codes import FIRST
@@ -84,7 +117,9 @@ class Melody:
                 for a, b, w in segs]
         x = torch.stack(rows)[None].float()
         dc = None
-        if self.crf is not None:       # joint Viterbi over the words
+        if (self.joint is not None or self.calib) and not self.lm.n_dcodes:
+            seg_codes = self._sampled(x, segs, tokens)
+        elif self.crf is not None:       # joint Viterbi over the words
             y = torch.tensor([[0 if w else -100 for _, _, w in segs]], device=x.device)
             lo = self.lm(x, torch.full((1, len(segs)), self.lm.n_codes, dtype=torch.long, device=x.device), [len(segs)])
             E, _, wm, idx = self.crf.words(lo, y)
@@ -101,7 +136,10 @@ class Melody:
                     dc = self.lm.pick_dcode(x, [len(segs)], self.dcode_temp, g, self.fine_temp)
                     self.dcode_logits = self.lm.last_dcode_logits.clone()     # from text alone, before any coded pass
                 self.last_dcode = int(dc[0])
-            seg_codes = self.lm.decode(x, self.temperature, None, [len(segs)], dcode=dc)[0].cpu().numpy()
+            gs = None
+            if self.temperature > 0:   # sampled words, seeded from the text: each line always reads the same way
+                gs = torch.Generator(device=x.device).manual_seed(int(np.asarray(tokens).sum() * 104729 + len(tokens) * 31 + 1))
+            seg_codes = self.lm.decode(x, self.temperature, gs, [len(segs)], dcode=dc)[0].cpu().numpy()
         tc = np.zeros(len(tokens), np.int64)
         for (a, b, w), c in zip(segs, seg_codes):
             tc[a:b] = c if w else 0

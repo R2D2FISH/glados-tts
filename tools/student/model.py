@@ -172,6 +172,17 @@ def enable_qat(dec):
     return dec
 
 
+def enable_qat_f0(net):
+    """The same for an F0Net (2026-11-01): its int8 chain was 15-20 c off the float net. Not its output: those ranges
+    are set by the voiced pitch at export (k210_f0net.equalize), and no training removes the last rounding."""
+    assert isinstance(net, F0Net) and all(isinstance(b, RepDWBlock) for b in net.blocks), 'QAT: RepDW F0Net only'
+    net.fq_in = FakeQuant(net.inp.in_channels)
+    net.fq_inp = FakeQuant()
+    for blk in net.blocks:
+        blk.fq = nn.ModuleList([FakeQuant(), FakeQuant()])
+    return net
+
+
 def make_block(ch, kind, act='leaky'):
     return ConvBlock(ch, act) if kind == 'dense' else RepDWBlock(ch, act)
 
@@ -289,9 +300,13 @@ class F0Net(nn.Module):
         self.inp = nn.Conv1d(in_dim + style_ch + pos_ch, ch, 1)
         self.blocks = nn.Sequential(*[make_block(ch, block) for _ in range(blocks)])
         self.out = nn.Conv1d(ch, F0_OUT, 1)
+        self.fq_in = self.fq_inp = None           # enable_qat_f0
 
     def forward(self, aligned, film=None, hidden=False):
-        x = self.inp(F.dropout(aligned, self.p, self.training))
+        z = F.dropout(aligned, self.p, self.training)
+        x = self.inp(z if self.fq_in is None else self.fq_in(z))
+        if self.fq_inp is not None:
+            x = self.fq_inp(x)
         for i, blk in enumerate(self.blocks):
             x = blk(x, film[i] if film else None)
         return (self.out(x), x) if hidden else self.out(x)
@@ -309,7 +324,7 @@ class DecoderNet(nn.Module):
     """Aligned features + smoothed F0/energy -> features. Accelerator; ends at the
     last int8 feature layer (the spectral projection is SpectralHead, on the CPU)."""
 
-    def __init__(self, in_dim=192, ch=256, blocks=12, block='rep', updown=False, film=0):
+    def __init__(self, in_dim=192, ch=256, blocks=12, block='rep', updown=False, film=0, latent=0):
         super().__init__()
         self.inp = nn.Conv1d(in_dim + F0_OUT, ch, 1)
         half = blocks // 2
@@ -320,14 +335,20 @@ class DecoderNet(nn.Module):
         # fine-tune starts at the plain decoder. Folds into the blocks per preset (fold_film), like F0Net's.
         self.film = None
         if film:
-            self.film = nn.Sequential(nn.Linear(STYLE_DIM, film), nn.ReLU(), nn.Linear(film, blocks * 4 * ch))
+            # latent > 0: a learned per-line voice latent (LineLatent) appended to the style (train_decoder --dec-latent)
+            self.film = nn.Sequential(nn.Linear(STYLE_DIM + latent, film), nn.ReLU(), nn.Linear(film, blocks * 4 * ch))
             nn.init.zeros_(self.film[2].weight); nn.init.zeros_(self.film[2].bias)
         self.fq_in = self.fq_inp = None           # enable_qat
 
     def films(self, style):
-        """style [N, 256] -> per-block (g1, b1, g2, b2), each [N, ch, 1]"""
+        """style [N, 256] -> per-block (g1, b1, g2, b2), each [N, ch, 1]; style [N, S, T] (a per-frame contour
+        appended, ContourLatent) -> each [N, ch, T]"""
         n_blk, ch = len(self.a) + len(self.b), self.inp.out_channels
-        v = self.film(style).view(-1, n_blk, 4, ch, 1)
+        if style.dim() == 3:
+            N, _, T = style.shape
+            v = self.film(style.transpose(1, 2)).view(N, T, n_blk, 4, ch).permute(0, 2, 3, 4, 1)
+        else:
+            v = self.film(style).view(-1, n_blk, 4, ch, 1)
         return [tuple(1 + v[:, b, i] if i % 2 == 0 else v[:, b, i] for i in range(4)) for b in range(n_blk)]
 
     def forward(self, aligned, f0e, style=None):
@@ -449,8 +470,49 @@ def make_decoder(cfg):
     if cfg.get('dec_kind', 'repdw') == 'dense':
         return DenseDecoderNet(ch=cfg['ch'], blocks=cfg['blocks'], reinject=not cfg.get('no_reinject', False),
                                norm=cfg.get('dec_norm', False))
-    dec = DecoderNet(ch=cfg['ch'], blocks=cfg['blocks'], film=cfg.get('dec_film', 0))
+    dec = DecoderNet(ch=cfg['ch'], blocks=cfg['blocks'], film=cfg.get('dec_film', 0), latent=cfg.get('dec_latent', 0))
     return enable_qat(dec) if cfg.get('qat') else dec
+
+
+class LineLatent(nn.Module):
+    """A learned per-line voice latent (2026-11-11): the whole target line's log-mel -> two convs -> mean over time ->
+    `dim` numbers in [-1, 1]. Pooled over the whole line and squeezed to a few numbers so it carries the voice
+    (processing, timbre) and not the content; the decoder reads it through its FiLM next to the preset style.
+    At run time the latent is a constant per voice (the mean over a group of lines), folded into the blocks."""
+
+    def __init__(self, dim=8, sr=24000, n_mels=80, ch=128):
+        super().__init__()
+        import torchaudio
+        self.mel = torchaudio.transforms.MelSpectrogram(sr, n_fft=1024, hop_length=256, n_mels=n_mels)
+        self.net = nn.Sequential(nn.Conv1d(n_mels, ch, 5, padding=2), nn.ReLU(), nn.Conv1d(ch, ch, 5, padding=2), nn.ReLU())
+        self.out = nn.Linear(ch, dim)
+
+    def forward(self, wav):                          # one line [T] float -> [dim]
+        m = torch.log(self.mel(wav[None]) + 1e-5)    # [1, n_mels, frames]
+        return torch.tanh(self.out(self.net(m).mean(-1)))[0]
+
+
+class ContourLatent(nn.Module):
+    """A learned voice contour (2026-11-12): like LineLatent, but kept over time at a low rate. The target line's log-mel
+    -> two convs -> average-pooled over `pool` frames (24 = 256 ms, ~4 per second) -> `dim` numbers in [-1, 1] per
+    pooled step -> linearly interpolated back to the decoder's frames. Few numbers at a slow rate, so it can carry the
+    tone moving across the line (her resonances shifting) but not the phonemes. Read through the decoder FiLM per frame."""
+
+    def __init__(self, dim=4, pool=24, sr=24000, n_mels=80, ch=128):
+        super().__init__()
+        import torchaudio
+        self.pool = pool
+        self.mel = torchaudio.transforms.MelSpectrogram(sr, n_fft=1024, hop_length=256, n_mels=n_mels)
+        self.net = nn.Sequential(nn.Conv1d(n_mels, ch, 5, padding=2), nn.ReLU(), nn.Conv1d(ch, ch, 5, padding=2), nn.ReLU())
+        self.out = nn.Conv1d(ch, dim, 1)
+
+    def forward(self, wav, T):                       # one line [samples] float, decoder frames T -> [dim, T]
+        m = torch.log(self.mel(wav[None]) + 1e-5)    # [1, n_mels, frames]
+        h = F.avg_pool1d(self.net(m), self.pool, self.pool, ceil_mode=True)
+        z = torch.tanh(self.out(h))                  # [1, dim, steps]
+        if z.shape[-1] == 1:
+            return z[0].expand(-1, T)
+        return F.interpolate(z, size=T, mode='linear', align_corners=True)[0]
 
 
 class SpectralHead(nn.Module):
@@ -458,10 +520,13 @@ class SpectralHead(nn.Module):
     hn_sr > 0: harmonic-plus-noise head (hn_glue): the (cos, sin) pair is a phase correction on top of an
     F0-driven harmonic source, plus a per-bin aperiodicity gate logit."""
 
-    def __init__(self, ch=256, bins=N_BINS, hn_sr=0, micro=False, micro_noise=0, up=1):
+    def __init__(self, ch=256, bins=N_BINS, hn_sr=0, micro=False, micro_noise=0, up=1, rank=0):
         super().__init__()
         self.bins, self.hn_sr = bins, hn_sr
-        self.proj = nn.Conv1d(ch, bins * (4 if hn_sr else 3), 1)
+        # rank > 0 (2026-10-29): the projection factored through `rank` channels (down, no bias, then proj), for the
+        # K210 CPU: 384 -> 128 -> 1028 is 0.46x the MACs and weights. Activation-aware init: init_lowrank.
+        self.down = nn.Conv1d(ch, rank, 1, bias=False) if rank else None
+        self.proj = nn.Conv1d(rank or ch, bins * (4 if hn_sr else 3), 1)
         # up > 1 (2026-10-27): the head runs at up x the decoder's frame rate, so the iSTFT overlap-adds at hop / up
         # (75% overlap at up=2). At 50% the per-frame phase disagreements of the HN glue smeared energy into the gaps
         # between low harmonics (the user's "chorus" / metallic low sizzle); the hop-256 head merely interpolated x2
@@ -495,7 +560,7 @@ class SpectralHead(nn.Module):
     def forward(self, feats):
         if self.up > 1:
             feats = self.up_dw(upsample_frames(feats, self.up))
-        out = self.proj(feats)
+        out = self.proj(feats if self.down is None else self.down(feats))
         if self.micro is None:
             return out
         if not self.micro_noise:
@@ -508,6 +573,24 @@ class SpectralHead(nn.Module):
         # stays within 1/2x..2x her tremor (exactly 1x at init), the residual within +-JITTER_RES
         delta = TREMOR_RMS * base * torch.pow(2.0, torch.tanh(g)) + JITTER_RES * torch.tanh(r)
         return torch.cat([out, delta.to(out.dtype)], 1)              # already a log-F0 offset (synth: no tanh)
+
+    @torch.no_grad()
+    def init_lowrank(self, sd, feats):
+        """Start a rank-r head from a full head's state `sd`: the best rank-r map on the outputs for `feats`
+        [ch, N] (the full head's projection inputs, i.e. after up_dw): W ~= U_r (U_r^T W) with U from the SVD of
+        W C^(1/2), C the feature covariance; the bias absorbs the dropped part at the feature mean."""
+        r = self.down.out_channels
+        W = sd['proj.weight'][:, :, 0].double().to(feats.device)
+        X = feats.double(); mu = X.mean(1)
+        ev, Q = torch.linalg.eigh(torch.cov(X, correction=0))
+        U = torch.linalg.svd(W @ (Q * ev.clamp(min=1e-12).sqrt()), full_matrices=False)[0][:, :r]
+        D = U.T @ W
+        self.down.weight.copy_(D[:, :, None].to(self.down.weight))
+        self.proj.weight.copy_(U[:, :, None].to(self.proj.weight))
+        self.proj.bias.copy_((sd['proj.bias'].double().to(W.device) + (W - U @ D) @ mu).to(self.proj.bias))
+        for k, v in sd.items():
+            if not k.startswith('proj.'):
+                self.state_dict()[k].copy_(v)
 
     @torch.no_grad()
     def load_plain(self, sd, gate_bias=-2.0):

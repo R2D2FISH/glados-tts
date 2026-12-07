@@ -11,8 +11,8 @@ WORLD analysis (pyworld: harvest F0, CheapTrick envelope, D4C aperiodicity) on v
   tilt        envelope slope (dB/octave) from 300 Hz to 5 kHz (more negative = darker / less high-band energy)
   h1h2        level of the 1st minus the 2nd harmonic (dB, higher = breathier / thinner, lower = more pressed)
 
-    python -m tools.student.voice_quality ~/hdd/machine-learning/tts/student/stage2_384x16_ft_energy/step_020000.pt \
-        --per-preset 20 --lm ~/hdd/.../prosody_lm_level_hybrid_distill/best.pt --stage1 ~/hdd/.../stage3_level_oracle/epoch_04.pt
+    python -m tools.student.voice_quality work/student/stage2_384x16_ft_energy/step_020000.pt \
+        --per-preset 20 --lm work/student/prosody_lm_level_hybrid_distill/best.pt --stage1 work/student/stage3_level_oracle/epoch_04.pt
 """
 import argparse
 import json

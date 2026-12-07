@@ -1,7 +1,7 @@
 """Stage 2: DecoderNet + SpectralHead on teacher features (docs/SPEC.md, Training stages).
 
-    python -m tools.student.train_decoder --out ~/hdd/machine-learning/tts/student/stage2 \
-        --stage1 ~/hdd/machine-learning/tts/student/stage1_presets_pos/best.pt
+    python -m tools.student.train_decoder --out work/student/stage2 \
+        --stage1 work/student/stage1_presets_pos/best.pt
 
 Teacher forcing: the frozen stage-1 PhonemeNet (preset style) gives encoder features, length-regulated
 by the TEACHER durations; F0 / voicing / energy are the teacher's (unvoiced log-F0 interpolated across
@@ -177,6 +177,13 @@ class StudentEnergy:
         return self.cache[it.utt]
 
 
+def style_with(st, z):
+    """style [N, 256] + latent: [N, dim] -> [N, 256 + dim]; contours [N, dim, T] -> [N, 256 + dim, T]"""
+    if z.dim() == 3:
+        return torch.cat([st[:, :, None].expand(-1, -1, z.shape[-1]), z], 1)
+    return torch.cat([st, z], 1)
+
+
 def synth(dec, head, aligned, f0e, hop, length=None, style=None, bf16=False):
     if getattr(head, 'micro_noise', 0):               # eval: the same jitter every call (training: fresh)
         head.gen = None if head.training else torch.Generator(aligned.device).manual_seed(1)
@@ -246,6 +253,21 @@ def main():
     ap.add_argument('--train-encoder', type=float, default=0.0, metavar='LR_SCALE',
                     help="give the decoder its own copy of PhonemeNet and train it under the audio loss at this fraction of "
                          "--lr (0 = frozen stage-1 features); saved as 'enc_phon'. F0Net keeps the frozen original")
+    ap.add_argument('--head-rank', type=int, default=0, help='spectral head projection factored through this many channels '
+                    '(SpectralHead rank); from a full-rank --finetune it starts at the activation-aware rank-r fit')
+    ap.add_argument('--freeze-dec', action='store_true', help='train the spectral head only (decoder frozen, eval mode)')
+    ap.add_argument('--dec-latent', type=int, default=0, help='with --dec-film: a learned per-line voice latent (LineLatent, '
+                    'this many numbers) from the target line\'s own audio, appended to the FiLM input')
+    ap.add_argument('--eval-latents', default='', help='with a trained --dec-latent run in --out: the real_styles.npz '
+                    'holding each of her lines\' game; prints P1/P2 separation and the mel loss with fixed latents, then exits')
+    ap.add_argument('--latent-contour', type=int, default=0, help='with --dec-latent: keep the latent over time, one '
+                    'value per this many frames (ContourLatent; 24 = 256 ms), read per frame by the FiLM. 0: one per line')
+    ap.add_argument('--latent-noise', type=float, default=0.1, help='training: Gaussian noise on the latent')
+    ap.add_argument('--latent-drop', type=float, default=0.1, help='training: share of lines with the latent zeroed')
+    ap.add_argument('--real-work', help="her recordings (real_prep.py dir: render/feat, render/wav, manifests/real_*.jsonl) "
+                    'mixed into training and validated separately')
+    ap.add_argument('--real-refined', help='refine_f0.py output for the real lines')
+    ap.add_argument('--real-p', type=float, default=0.25, help='share of each batch drawn from her lines')
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
     out = Path(args.out).expanduser()
@@ -267,6 +289,38 @@ def main():
                        Path(args.cache_dir).expanduser() /
                        (f'audio_{args.train}_{args.sr}.npy' if work.name == 'corpus_work' else f'audio_{work.name}_{args.train}_{args.sr}.npy'))
     f0e_cache, micro_cache = {}, {}
+    real_tr, real_va, real_u = [], [], set()
+    if args.real_work:          # her lines: her audio, her aligned durations, pitch refined on her wav
+        rw = Path(args.real_work).expanduser()
+        real_tr = [it for it in load_split(rw / 'render', [rw / 'manifests/real_train.jsonl'], None, args.sr, args.hop)
+                   if int(it.frames.sum()) >= args.seg]
+        real_va = load_split(rw / 'render', [rw / 'manifests/real_val.jsonl'], None, args.sr, args.hop)
+        real_u = {it.utt for it in real_tr + real_va}
+        audio = {**audio, **load_audio(real_tr + real_va, rw / 'render', args.sr,
+                                       Path(args.cache_dir).expanduser() / f'audio_real_{rw.name}_{args.sr}.npy')}
+        print(f'her lines: {len(real_tr)} train, {len(real_va)} val', flush=True)
+    lat = None
+    if args.dec_latent:
+        assert args.dec_film, '--dec-latent feeds the decoder FiLM: set --dec-film'
+        from tools.student.model import LineLatent, ContourLatent
+        lat = (ContourLatent(args.dec_latent, args.latent_contour, args.sr) if args.latent_contour
+               else LineLatent(args.dec_latent, args.sr)).to(dev)
+
+    def latent_of(items, train_mode, Ts=None):
+        """[N, dim] from each line's whole recording (noise + dropout in training). --latent-contour: a list of
+        [dim, T] contours, one per line, T = that line's decoder frames (Ts)"""
+        wav = lambda it: torch.from_numpy(np.asarray(audio[it.utt], np.float32) / 32768.0).to(dev)
+        if args.latent_contour:
+            zs = [lat(wav(it), T) for it, T in zip(items, Ts)]
+            if train_mode:
+                keep = (torch.rand(len(items)) >= args.latent_drop).tolist()
+                zs = [(z + args.latent_noise * torch.randn_like(z)) * float(k) for z, k in zip(zs, keep)]
+            return zs
+        z = torch.stack([lat(wav(it)) for it in items])
+        if train_mode:
+            z = z + args.latent_noise * torch.randn_like(z)
+            z = z * (torch.rand(len(items), 1, device=dev) >= args.latent_drop).float()
+        return z
 
     enc = Encoder(copy.deepcopy(phon) if args.train_encoder else phon, sproj, dev)
     enc.trainable = bool(args.train_encoder)
@@ -279,11 +333,15 @@ def main():
     assert not args.dec_norm or args.dec_kind == 'dense', '--dec-norm needs --dec-kind dense'
     dec = make_decoder(vars(args)).to(dev)
     head = SpectralHead(ch=args.ch, hn_sr=args.sr if args.hn else 0, micro=args.micro or bool(args.micro_gan),
-                        micro_noise=args.micro_gan, up=args.head_up).to(dev)
+                        micro_noise=args.micro_gan, up=args.head_up, rank=args.head_rank).to(dev)
     disc = Discriminators().to(dev)
     mel = MelLoss(args.sr).to(dev)
     micro_p = list(head.micro.parameters()) if args.micro_gan else []
-    rest = [p for p in list(dec.parameters()) + list(head.parameters()) if all(p is not q for q in micro_p)]
+    if args.freeze_dec:
+        dec.requires_grad_(False)
+    rest = [p for p in ([] if args.freeze_dec else list(dec.parameters())) + list(head.parameters()) if all(p is not q for q in micro_p)]
+    rest += list(lat.parameters()) if lat is not None else []
+    lowrank_from = None                            # full-rank head state to fit once f0e_of exists
     opt_g = torch.optim.AdamW([{'params': rest}] + ([{'params': micro_p, 'lr_scale': 0.1}] if micro_p else []),
                               args.lr, betas=(0.8, 0.99), fused=dev.type == 'cuda')   # fused: no per-parameter syncs
     opt_d = torch.optim.AdamW(disc.parameters(), args.lr, betas=(0.8, 0.99), fused=dev.type == 'cuda')
@@ -291,6 +349,8 @@ def main():
     if (out / 'latest.pt').exists():
         ck = torch.load(out / 'latest.pt', map_location=dev, weights_only=False)
         dec.load_state_dict(ck['dec']); head.load_state_dict(ck['head']); disc.load_state_dict(ck['disc'])
+        if lat is not None:
+            lat.load_state_dict(ck['lat'])
         if not enc_p:                              # with --train-encoder: loaded below, once its group exists
             opt_g.load_state_dict(ck['opt_g'])
         opt_d.load_state_dict(ck['opt_d']); step = ck['step']
@@ -305,6 +365,8 @@ def main():
         plain_to_hn = args.hn and ck['head']['proj.weight'].shape[0] != head.proj.weight.shape[0]
         if plain_to_hn:
             head.load_plain(ck['head'])
+        elif args.head_rank and 'down.weight' not in ck['head']:
+            lowrank_from = ck['head']; missing = list(missing) + ['down.weight']
         else:
             hm, _ = head.load_state_dict(ck['head'], strict=False)
             assert all(k.startswith(('micro.', 'up_dw.')) for k in hm), hm
@@ -331,6 +393,8 @@ def main():
     t0, acc = time.time(), {}
 
     def f0e_of(it):
+        if it.utt in real_u and it.utt not in f0e_cache:     # her lines: no f0e in their feat; her pitch, refined
+            f0e_cache[it.utt] = teacher_f0e(it, stats, args.real_refined)
         if it.utt not in f0e_cache:
             if args.f0e_from_feat:
                 f = packed.load(work / 'render' / 'feat' / f'{it.utt}.npz')['f0e'].astype(np.float32)
@@ -362,10 +426,29 @@ def main():
         f = f0e_of(it).clone(); f[2] = stu_e(it)
         return f
 
+    if lowrank_from is not None:                        # rank-r fit on the full head's inputs over 64 training crops
+        full = SpectralHead(ch=args.ch, hn_sr=head.hn_sr, up=args.head_up).to(dev).eval()
+        full.load_state_dict(lowrank_from)
+        feats = []
+        hk = full.proj.register_forward_hook(lambda m, i, o: feats.append(i[0].transpose(0, 1).reshape(args.ch, -1)))
+        was = dec.training; dec.eval()
+        with torch.no_grad():
+            for _ in range(8):
+                items = [train[i] for i in rng.integers(len(train), size=8)]
+                for it, a in zip(items, enc(items)):
+                    s = int(rng.integers(a.shape[-1] - seg + 1))
+                    full(dec(a[None, :, s:s + seg], f0e_of(it)[None, :, s:s + seg].to(dev), torch.from_numpy(it.style)[None].to(dev)))
+        hk.remove(); dec.train(was)
+        head.init_lowrank(lowrank_from, torch.cat(feats, 1))
+        print(f'head: rank-{args.head_rank} fit on {sum(f.shape[1] for f in feats)} frames', flush=True)
+    if args.eval_latents:                               # a trained latent run: what a fixed latent does at deployment
+        eval_latents(dec, head, enc, val, f0e_val, audio, mel, args, out, log, lat, latent_of, real_tr, real_va, train)
+        return
     if args.finetune and step == 0:                     # the starting point on the same validation inputs
-        validate(dec, head, enc, val, f0e_val, audio, mel, args, out, 0, log)
+        validate(dec, head, enc, val, f0e_val, audio, mel, args, out, 0, log, lat=lat, latent_of=latent_of, real_va=real_va)
     while step < args.steps:
-        items = [train[i] for i in rng.integers(len(train), size=args.batch)]
+        items = [real_tr[rng.integers(len(real_tr))] if real_tr and rng.random() < args.real_p else train[rng.integers(len(train))]
+                 for _ in range(args.batch)]
         aligned = enc(items)
         xs, fs, ys, ms, whole = [], [], [], [], []
         for it, a in zip(items, aligned):
@@ -385,9 +468,19 @@ def main():
             ys.append(torch.from_numpy(y))
         x, f, y = torch.stack(xs), torch.stack(fs).to(dev), torch.stack(ys).to(dev)[:, None]
         st = torch.from_numpy(np.stack([it.style for it in items])).to(dev)
+        if lat is not None and args.latent_contour:     # the line's own contour, cropped like the input
+            zs = latent_of(items, True, [a.shape[-1] for a, _, _ in whole])
+            st = style_with(st, torch.stack([z[:, s0:s0 + seg] for z, (_, _, s0) in zip(zs, whole)]))
+        elif lat is not None:              # the line's own voice latent rides along with the style into the FiLM
+            st = torch.cat([st, latent_of(items, True)], 1)
         for g in opt_g.param_groups + opt_d.param_groups:
             g['lr'] = args.lr * decay(step) * g.get('lr_scale', 1.0)       # the jitter channel learns 10x slower
         dec_step = dec
+        if args.freeze_dec:            # fixed decoder: eval mode (QAT ranges stay put), no graph
+            dec.eval()
+            def dec_step(*a):
+                with torch.no_grad():
+                    return dec(*a)
         if args.dec_norm:              # whole lines through the decoder (line statistics), then the same crops
             Tm = -(-max(a.shape[-1] for a, _, _ in whole) // 64) * 64     # few distinct shapes for cudnn.benchmark
             xa = torch.stack([F.pad(a, (0, Tm - a.shape[-1])) for a, _, _ in whole])
@@ -424,7 +517,8 @@ def main():
                 p_.grad = g_
         else:
             loss.backward()
-        torch.nn.utils.clip_grad_norm_(list(dec.parameters()) + list(head.parameters()) + enc_p, 100.0)
+        torch.nn.utils.clip_grad_norm_(list(dec.parameters()) + list(head.parameters()) + enc_p
+                                       + (list(lat.parameters()) if lat is not None else []), 100.0)
         opt_g.step()
         step += 1
         logs = (('mel', lm), ) + ((('micro_c', lmi * 1200 / math.log(2)),) if args.micro and not args.micro_gan else ())
@@ -438,43 +532,148 @@ def main():
             log.write(json.dumps(rec) + '\n'); log.flush()
             acc, t0 = {}, time.time()
         if step % args.val_every == 0 or step == args.steps:
-            validate(dec, head, enc, val, f0e_val, audio, mel, args, out, step, log)
+            validate(dec, head, enc, val, f0e_val, audio, mel, args, out, step, log, lat=lat, latent_of=latent_of, real_va=real_va)
             state = {'dec': dec.state_dict(), 'head': head.state_dict(), 'disc': disc.state_dict(),
                      'opt_g': opt_g.state_dict(), 'opt_d': opt_d.state_dict(), 'step': step,
-                     'config': vars(args), 'stats': cfg1['stats']}
+                     'config': vars(args), 'stats': cfg1['stats'], **({'lat': lat.state_dict()} if lat is not None else {})}
             if enc_p:
                 state['enc_phon'] = enc.phon.state_dict()
             torch.save(state, out / 'latest.pt')
             if step % (4 * args.val_every) == 0:
-                torch.save({k: state[k] for k in ('dec', 'head', 'step', 'config', 'stats', 'enc_phon') if k in state},
+                torch.save({k: state[k] for k in ('dec', 'head', 'step', 'config', 'stats', 'enc_phon', 'lat') if k in state},
                            out / f'step_{step:06d}.pt')
 
 
 @torch.no_grad()
-def validate(dec, head, enc, val, f0e_of, audio, mel, args, out, step, log, n=40, n_wav=6):
+def validate(dec, head, enc, val, f0e_of, audio, mel, args, out, step, log, n=40, n_wav=6, lat=None, latent_of=None, real_va=()):
     dec.eval(); head.eval(); torch.backends.cudnn.benchmark = False
+    if lat is not None:
+        lat.eval()
     hop, half = args.hop, args.hop // 2
     sd = out / 'samples' / f'step_{step:06d}'
     sd.mkdir(parents=True, exist_ok=True)
+
+    def run(picks, tag, z_mode, n_save):
+        losses = []
+        for i, it in enumerate(picks):
+            a = enc([it])[0][None]
+            T = a.shape[-1]
+            st = torch.from_numpy(it.style)[None].to(a.device)
+            if lat is not None:
+                st = style_with(st, _z(latent_of, z_mode, it, T, args, a.device))
+            y_hat = synth(dec, head, a, f0e_of(it)[None].to(a.device), hop, (T - 1) * hop, st)[0]
+            w = audio[it.utt][half:half + (T - 1) * hop] / 32768.0
+            y = torch.zeros_like(y_hat); y[:len(w)] = torch.from_numpy(np.asarray(w, np.float32))
+            losses.append(float(mel(y_hat[None], y[None])))
+            if i < n_save:
+                wavfile.write(sd / f'{it.utt}_{tag}.wav', args.sr, (y_hat.clamp(-1, 1).cpu().numpy() * 32767).astype(np.int16))
+                ref = out / 'samples' / 'reference' / f'{it.utt}.wav'
+                if not ref.exists():
+                    ref.parent.mkdir(parents=True, exist_ok=True)
+                    wavfile.write(ref, args.sr, (y.cpu().numpy() * 32767).astype(np.int16))
+        return round(float(np.mean(losses)), 4)
+
     # spread the listening set over the presets
     picks = sorted(val, key=lambda it: it.utt)[:: max(1, len(val) // n)][:n]
-    losses = []
-    for i, it in enumerate(picks):
-        a = enc([it])[0][None]
-        T = a.shape[-1]
-        y_hat = synth(dec, head, a, f0e_of(it)[None].to(a.device), hop, (T - 1) * hop, torch.from_numpy(it.style)[None].to(a.device))[0]
-        w = audio[it.utt][half:half + (T - 1) * hop] / 32768.0
-        y = torch.zeros_like(y_hat); y[:len(w)] = torch.from_numpy(np.asarray(w, np.float32))
-        losses.append(float(mel(y_hat[None], y[None])))
-        if i < n_wav:
-            wavfile.write(sd / f'{it.utt}_student.wav', args.sr, (y_hat.clamp(-1, 1).cpu().numpy() * 32767).astype(np.int16))
-            if not (out / 'samples' / 'teacher' / f'{it.utt}.wav').exists():
-                (out / 'samples' / 'teacher').mkdir(parents=True, exist_ok=True)
-                wavfile.write(out / 'samples' / 'teacher' / f'{it.utt}.wav', args.sr, (y.cpu().numpy() * 32767).astype(np.int16))
-    rec = {'step': step, 'val_mel': round(float(np.mean(losses)), 4)}
+    rec = {'step': step, 'val_mel': run(picks, 'student', 'own', n_wav)}
+    if real_va:
+        rec['val_mel_her'] = run(real_va, 'her_own', 'own', 8)
+        if lat is not None:
+            rec['val_mel_her_no_latent'] = run(real_va, 'her_none', 'none', 8)
     print('VAL', rec, flush=True)
     log.write(json.dumps(rec) + '\n'); log.flush()
     dec.train(); head.train(); torch.backends.cudnn.benchmark = True
+    if lat is not None:
+        lat.train()
+
+
+@torch.no_grad()
+def eval_latents(dec, head, enc, val, f0e_of, audio, mel, args, out, log, lat, latent_of, real_tr, real_va, train):
+    """Latents of her training lines by game, then her held-out lines rendered with: their own latent, zero, the mean
+    of all her lines, their game's mean, the other game's mean (the swap test). Teacher lines: own, zero, teacher mean."""
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.model_selection import cross_val_score
+    rs = np.load(Path(args.eval_latents).expanduser())
+    game = dict(zip(map(str, rs['ids']), map(str, rs['games'])))
+    if lat is None:                                     # a run without a latent: the same lines, for comparison
+        p1_va = [it for it in real_va if game[it.utt] == 'glados_p1']
+        p2_va = [it for it in real_va if game[it.utt] != 'glados_p1']
+        rec = {f'her_{t}': _run_mode(dec, head, enc, items, f0e_of, audio, mel, args, None, None, None,
+                                     out / 'samples' / 'eval_latents' / 'plain') for t, items in (('p1', p1_va), ('p2', p2_va))}
+        print('EVAL', json.dumps(rec), flush=True)
+        return
+    lat.eval()
+    if args.latent_contour:     # per line: the contour's mean (the constant a reader could feed); contours kept
+        Tl = lambda it: len(audio[it.utt]) // args.hop
+        cont = {it.utt: latent_of([it], False, [Tl(it)])[0].cpu().numpy() for it in real_tr + real_va}
+        np.savez(out / 'contours.npz', **cont)
+        zs = lambda items: np.stack([latent_of([it], False, [Tl(it)])[0].mean(-1).cpu().numpy() for it in items])
+        within = np.mean([c.std(-1).mean() for c in cont.values()])
+        print('contour: mean within-line sd', round(float(within), 3), flush=True)
+    else:
+        zs = lambda items: torch.cat([latent_of([it], False) for it in items]).cpu().numpy()
+    z_her = zs(real_tr)
+    g_her = np.array([game[it.utt] == 'glados_p1' for it in real_tr])
+    rng = np.random.default_rng(0)
+    t_items = [train[i] for i in rng.choice(len(train), 400, replace=False)]
+    z_t = zs(t_items)
+    acc = cross_val_score(LogisticRegression(max_iter=2000, class_weight='balanced'), z_her, g_her, cv=5,
+                          scoring='balanced_accuracy')
+    m = {'p1': z_her[g_her].mean(0), 'p2': z_her[~g_her].mean(0), 'all': z_her.mean(0), 'teacher': z_t.mean(0)}
+    sd = z_her.std(0).mean()
+    print('latent std per dim', np.round(z_her.std(0), 3), 'teacher', np.round(z_t.std(0), 3))
+    print('P1/P2 balanced acc (5-fold)', round(float(acc.mean()), 3),
+          '| |p1-p2| / mean sd', round(float(np.linalg.norm(m['p1'] - m['p2']) / sd), 2),
+          '| |her-teacher| / sd', round(float(np.linalg.norm(m['all'] - m['teacher']) / sd), 2))
+    np.savez(out / 'latents.npz', z_her=z_her, p1=g_her, z_teacher=z_t, **{f'mean_{k}': v for k, v in m.items()})
+    T = lambda v: (lambda it: torch.from_numpy(v)[None].to(next(dec.parameters()).device))
+    own_game = lambda it: T(m['p1' if game[it.utt] == 'glados_p1' else 'p2'])(it)
+    swap = lambda it: T(m['p2' if game[it.utt] == 'glados_p1' else 'p1'])(it)
+    p1_va = [it for it in real_va if game[it.utt] == 'glados_p1']
+    p2_va = [it for it in real_va if game[it.utt] != 'glados_p1']
+    picks = sorted(val, key=lambda it: it.utt)[:: max(1, len(val) // 40)][:40]
+    modes = {'own': 'own', 'zero': None, 'mean_all': T(m['all']), 'mean_game': own_game, 'swap': swap}
+    vd = out / 'samples' / 'eval_latents'
+    rec = {}
+    import shutil
+    for k, z in modes.items():                    # validate()'s renderer, one mode at a time
+        for tag, items in (('p1', p1_va), ('p2', p2_va)):
+            rec[f'her_{tag}_{k}'] = _run_mode(dec, head, enc, items, f0e_of, audio, mel, args, lat, latent_of, z,
+                                              vd / k if tag == 'p1' or k in ('mean_game', 'swap', 'own') else None)
+    for k, z in (('own', 'own'), ('zero', None), ('teacher_mean', T(m['teacher']))):
+        rec[f'teacher_{k}'] = _run_mode(dec, head, enc, picks, f0e_of, audio, mel, args, lat, latent_of, z, None)
+    print('EVAL', json.dumps(rec), flush=True)
+    log.write(json.dumps({'eval_latents': rec}) + '\n'); log.flush()
+
+
+def _z(latent_of, z_mode, it, T, args, dev):
+    """the latent for one line: 'own' (its own, a contour [1, dim, T] with --latent-contour), a function (a constant
+    [1, dim]), or None (zeros)"""
+    if z_mode == 'own':
+        return latent_of([it], False, [T])[0][None] if args.latent_contour else latent_of([it], False)
+    if callable(z_mode):
+        return z_mode(it)
+    return torch.zeros(1, args.dec_latent, device=dev)
+
+
+def _run_mode(dec, head, enc, items, f0e_of, audio, mel, args, lat, latent_of, z_mode, save_dir, n_save=12):
+    dec.eval(); head.eval()
+    hop, half = args.hop, args.hop // 2
+    losses = []
+    for i, it in enumerate(items):
+        a = enc([it])[0][None]
+        T = a.shape[-1]
+        st = torch.from_numpy(it.style)[None].to(a.device)
+        if lat is not None:
+            st = style_with(st, _z(latent_of, z_mode, it, T, args, a.device))
+        y_hat = synth(dec, head, a, f0e_of(it)[None].to(a.device), hop, (T - 1) * hop, st)[0]
+        w = audio[it.utt][half:half + (T - 1) * hop] / 32768.0
+        y = torch.zeros_like(y_hat); y[:len(w)] = torch.from_numpy(np.asarray(w, np.float32))
+        losses.append(float(mel(y_hat[None], y[None])))
+        if save_dir is not None and i < n_save:
+            save_dir.mkdir(parents=True, exist_ok=True)
+            wavfile.write(save_dir / f'{it.utt}.wav', args.sr, (y_hat.clamp(-1, 1).cpu().numpy() * 32767).astype(np.int16))
+    return round(float(np.mean(losses)), 4)
 
 
 if __name__ == '__main__':

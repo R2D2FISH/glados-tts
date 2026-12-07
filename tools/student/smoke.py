@@ -1,6 +1,6 @@
 """Smoke test of the untrained student skeleton (docs/SPEC.md, "Smoke test").
 
-    python -m tools.student.smoke --out ~/hdd/machine-learning/tts/student/smoke --nncase
+    python -m tools.student.smoke --out work/student/smoke --nncase
 
 Builds the Student at the starting sizes with random weights and random BN
 statistics, checks that deploy() (BN folding + RepDW reparameterization) leaves

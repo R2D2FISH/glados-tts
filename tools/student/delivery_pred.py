@@ -6,7 +6,7 @@ Compares the ridge with a small attention-pooled conv net over the encoder seque
 alone and on corpus + the prosody-only distillation lines (render_distill, which also store the teacher's style).
 Validation: presets_eval, same R2 as train_swapd.utterance_styles prints.
 
-    python -m tools.student.delivery_pred --out ~/hdd/machine-learning/tts/student/delivery_pred
+    python -m tools.student.delivery_pred --out work/student/delivery_pred
 """
 import argparse
 import json

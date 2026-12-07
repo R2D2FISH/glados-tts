@@ -8,8 +8,8 @@ a per-channel exponentially decaying WKV recurrence, numerically stable form; sq
 state, a few small matrix-vector products per word: runs on the K210's CPU. Loss: cross-entropy on word segments,
 previous codes teacher-forced; decoding is greedy (or low temperature).
 
-    python -m tools.student.prosody_lm --out ~/hdd/machine-learning/tts/student/prosody_lm \
-        --codes ~/hdd/machine-learning/tts/student/codes_k64.pkl
+    python -m tools.student.prosody_lm --out work/student/prosody_lm \
+        --codes work/student/codes_k64.pkl
 """
 import argparse
 import json
@@ -29,6 +29,26 @@ from tools.student import packed
 from tools.paths import DATA
 
 
+def wkv_parallel(k, v, w, u, max_elems=48_000_000):
+    """The RWKV-4 time-mix sums without the Python time loop (which made training CPU-bound: ~10 tiny kernels per
+    step per word). out_t = sum_i a_ti v_i / sum_i a_ti with log a_ti = (t-1-i) w + k_i for i < t, u + k_t at i = t,
+    none for i > t: a per-channel softmax over i. [N, T, d] each; T is a sentence's segments (tens), so the
+    [N, T, T, d] logits are small; the batch is split if they would not be."""
+    N, T, d = k.shape
+    i = torch.arange(T, device=k.device)
+    lag = (i[:, None] - 1 - i[None, :]).to(k.dtype)                       # [t, i]
+    causal = i[None, :] < i[:, None]; diag = i[None, :] == i[:, None]
+    step = max(1, max_elems // max(T * T * d, 1))
+    outs = []
+    for s in range(0, N, step):
+        kk, vv = k[s:s + step], v[s:s + step]
+        lo = lag[None, :, :, None] * w + kk[:, None, :, :]                 # [n, t, i, d]
+        lo = torch.where(diag[None, :, :, None], (u + kk)[:, None, :, :].expand_as(lo), lo)
+        lo = lo.masked_fill(~(causal | diag)[None, :, :, None], float('-inf'))
+        outs.append((torch.softmax(lo, 2) * vv[:, None, :, :]).sum(2))
+    return torch.cat(outs)
+
+
 class TimeMix(nn.Module):
     def __init__(self, d):
         super().__init__()
@@ -36,6 +56,7 @@ class TimeMix(nn.Module):
         self.decay = nn.Parameter(torch.linspace(-3, 1, d))      # w = -exp(decay): per-channel memory length
         self.first = nn.Parameter(torch.zeros(d))                # u: bonus for the current step
         self.k, self.v, self.r, self.o = (nn.Linear(d, d, bias=False) for _ in range(4))
+        self.loop = False      # True: the step-by-step recurrence (reference); False: the same sums in parallel
 
     def forward(self, x):                                        # [N, T, d]
         xx = F.pad(x, (0, 0, 1, -1))                             # token shift: previous step
@@ -43,6 +64,8 @@ class TimeMix(nn.Module):
         v = self.v(x * self.mix_v + xx * (1 - self.mix_v))
         r = torch.sigmoid(self.r(x * self.mix_r + xx * (1 - self.mix_r)))
         w, u = -torch.exp(self.decay), self.first
+        if not self.loop:
+            return self.o(r * wkv_parallel(k, v, w, u))
         N, T, d = x.shape
         aa = x.new_zeros(N, d); bb = x.new_zeros(N, d); pp = x.new_full((N, d), -1e30)
         out = []
@@ -149,8 +172,12 @@ class RelAttnBlock(AttnBlock):
 
 class ProsodyLM(nn.Module):
     def __init__(self, in_dim, n_codes, d=128, layers=2, hidden=256, code_dim=32, ar=True, dropout=0.1, prefill=True,
-                 arch='rwkv', delivery_dim=0, n_peak=0, deliv_dropout=0.0, n_dcodes=0, dcode_hier=None):
+                 arch='rwkv', delivery_dim=0, n_peak=0, deliv_dropout=0.0, n_dcodes=0, dcode_hier=None, n_scodes=0):
         super().__init__()
+        # per-segment state codes (phrase_states.py oracle): one of K states per segment, set as cur_scode [N, T]
+        # before each call
+        self.scode_emb = nn.Embedding(n_scodes, d) if n_scodes else None
+        self.cur_scode = None
         # delivery codes (delivery_codes.py): the line's committed reading, one of K modes, added to every segment
         # (index K = none); dcode_head predicts the mode from a pass that doesn't see it
         self.n_dcodes = n_dcodes
@@ -204,6 +231,8 @@ class ProsodyLM(nn.Module):
         if self.dcode_emb is not None:
             dc = dcode if dcode is not None else torch.full((x.shape[0],), self.n_dcodes, dtype=torch.long, device=x.device)
             x = x + self.dcode_emb(dc)[:, None, :]
+        if self.scode_emb is not None and self.cur_scode is not None:
+            x = x + self.scode_emb(self.cur_scode[:, :x.shape[1]])
         if self.prefill:
             N, T, _ = x.shape
             lens = lens if lens is not None else [T] * N
@@ -321,10 +350,36 @@ class WordCRF(nn.Module):
     model's logits, a learned code-to-code transition table, exact joint decoding by Viterbi. The coordination the
     autoregressive model was meant to give, without feeding back its own picks (which drifted)."""
 
-    def __init__(self, n):
+    def __init__(self, n, emit_scale=False):
         super().__init__()
         self.trans = nn.Parameter(torch.zeros(n, n))
         self.start, self.end = nn.Parameter(torch.zeros(n)), nn.Parameter(torch.zeros(n))
+        # on top of a frozen per-word model (crf_sample.py): its log-probs are the emissions, times a learned scale
+        self.scale = nn.Parameter(torch.ones(())) if emit_scale else None
+
+    def emit(self, E):
+        return E * self.scale if self.scale is not None else E
+
+    @torch.no_grad()
+    def sample(self, E, m, gen=None):
+        """Exact joint draws (forward filtering, backward sampling): [N, L, K] emissions, [N, L] mask -> [N, L].
+        Viterbi gives the single most likely line, which narrows the melody the way greedy picks do."""
+        N, L, K = E.shape
+        a = self.start[None] + E[:, 0]; alphas = [a]
+        for t in range(1, L):
+            nxt = torch.logsumexp(a[:, :, None] + self.trans[None] + E[:, t, None, :], 1)
+            a = torch.where(m[:, t][:, None], nxt, a); alphas.append(a)
+        last = (m.sum(1) - 1).clamp(min=0)
+        out = torch.zeros(N, L, dtype=torch.long, device=E.device)
+        draw = lambda lp: torch.multinomial(torch.softmax(lp, -1), 1, generator=gen)[:, 0]
+        cur = draw(torch.stack([alphas[int(l)][i] for i, l in enumerate(last)]) + self.end[None])
+        for i, l in enumerate(last): out[i, l] = cur[i]
+        for t in range(L - 2, -1, -1):
+            act = t < last                                       # rows still inside their sentence at t + 1
+            nxt_c = out[:, t + 1]
+            c = draw(alphas[t] + self.trans[:, nxt_c].T)
+            out[:, t] = torch.where(act, c, out[:, t])
+        return out
 
     @staticmethod
     def words(lo, y):
@@ -451,6 +506,10 @@ def main():
     ap.add_argument('--dcode-null', type=float, default=0.3, help='share of batches run without the code: they train the '
                     'code head (it must not see the code) and the unconditional melody')
     ap.add_argument('--dcode-w', type=float, default=1.0)
+    ap.add_argument('--no-batch-cache', action='store_true', help='rebuild every batch each step (the old behaviour; '
+                    'the cache keeps all batches on the device, ~3 GB for the full distillation set)')
+    ap.add_argument('--seg-codes', help='phrase_states.py pkl: a state per segment, given at train AND eval (oracle test)')
+    ap.add_argument('--distill-frac', type=float, default=1.0, help='train on this share of the distillation lines (learning curve)')
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
     out = Path(args.out).expanduser(); out.mkdir(parents=True, exist_ok=True)
@@ -460,6 +519,32 @@ def main():
     peaks, n_peak = (cb['token_shapes'], cb['n_shapes']) if cb.get('peak_mode') else (None, 0)
     dcb = pickle.load(open(Path(args.deliv_codes).expanduser(), 'rb')) if args.deliv_codes else None
     dct = (lambda us: torch.tensor([dcb['code'][u] for u in us], device=dev)) if dcb else None
+    scb = pickle.load(open(Path(args.seg_codes).expanduser(), 'rb')) if args.seg_codes else None
+
+    sc_cache, mb_cache = {}, {}
+
+    def set_scode(m, us, T):
+        if scb is None:
+            return
+        key = tuple(us)
+        if key not in sc_cache:
+            sc = torch.zeros(len(us), T, dtype=torch.long)
+            for i, u in enumerate(us):
+                s = scb['seg'].get(u)
+                if s is not None:
+                    sc[i, :len(s)] = torch.from_numpy(s.astype(np.int64))[:T]
+            sc_cache[key] = sc.to(dev)
+        m.cur_scode = sc_cache[key]
+
+    def mb(us):
+        """make_batch, cached on the device: batches are fixed slices of a length-sorted list, so every epoch reuses
+        the same ones (only their order is shuffled) and the per-line Python work runs once (the CPU was the limit)"""
+        if args.no_batch_cache:
+            return make_batch(us, F_, codes, dev, peaks)
+        key = tuple(us)
+        if key not in mb_cache:
+            mb_cache[key] = make_batch(us, F_, codes, dev, peaks)
+        return mb_cache[key]
     c1, phon, _, sproj = load_stage1(args.stage1)
     phon, sproj = phon.to(dev).eval(), sproj.to(dev).eval()
     w = Path(args.work); keep = Path(c1['out']) / 'keep_all.txt'
@@ -477,6 +562,8 @@ def main():
         psteer = []
         if args.adaptive_mix:
             psteer, extra = extra[:1000], extra[1000:]
+        if args.distill_frac < 1.0:      # learning curve: a fixed share of the distillation lines (hash order = unbiased)
+            extra = sorted(extra, key=lambda it: it.utt)[:int(len(extra) * args.distill_frac)]
         print(f'+ {len(extra)} distillation lines' + (f', {len(pval)} held out as prose val' if pval else ''), flush=True)
         train = train + extra
     else:
@@ -508,7 +595,8 @@ def main():
     print(f'{len(train)} train / {len(val)} val; segment features in {time.time() - t0:.0f} s', flush=True)
     model = ProsodyLM(F_[train[0].utt][0].shape[1], n_codes, args.d, args.layers, args.hidden, ar=not args.no_ar, prefill=not args.no_prefill,
                       arch=args.arch, delivery_dim=args.delivery_dim, n_peak=n_peak, deliv_dropout=args.deliv_dropout,
-                      n_dcodes=dcb['k'] if dcb else 0, dcode_hier=dcb.get('hier') if dcb else None).to(dev)
+                      n_dcodes=dcb['k'] if dcb else 0, dcode_hier=dcb.get('hier') if dcb else None,
+                      n_scodes=scb['k'] if scb else 0).to(dev)
     dtarget, dinfo = None, None
     if args.delivery_dim:
         from sklearn.decomposition import PCA
@@ -556,7 +644,7 @@ def main():
         with torch.no_grad():
             for i in range(0, len(uu), args.batch):
                 us = uu[i:i + args.batch]
-                x, y, lens, *yp = make_batch(us, F_, codes, dev, peaks)
+                x, y, lens, *yp = mb(us)
                 lo, dv, pk = model(x, shifted(y, n_codes), lens, return_peak=True)
                 m = y >= 0
                 c = F.cross_entropy(lo[m], y[m], reduction='sum').item()
@@ -580,7 +668,8 @@ def main():
             bl = [order[i:i + args.batch] for i in range(0, len(order), args.batch)]
         rng.shuffle(bl)
         for us in bl:
-            x, y, lens, *yp = make_batch(us, F_, codes, dev, peaks)
+            x, y, lens, *yp = mb(us)
+            set_scode(model, us, x.shape[1])
             prev = shifted(y, n_codes)
             frac = args.ss * min(1.0, (epoch - 1 + tn / len(bl)) / max(1, args.epochs * 0.7))
             if frac > 0 and model.ar:          # exposure bias: free-running picks drifted (16.7% teacher-fed vs 8.4%)
@@ -645,7 +734,8 @@ def main():
             with torch.no_grad():
                 for i in range(0, len(uu), args.batch):
                     us = uu[i:i + args.batch]
-                    x, y, lens, *yp = make_batch(us, F_, codes, dev, peaks)
+                    x, y, lens, *yp = mb(us)
+                    set_scode(model, us, x.shape[1])
                     dpred = None
                     if dcb is not None:      # runtime path: the code picked from text; also the true code, and none
                         m0 = y >= 0

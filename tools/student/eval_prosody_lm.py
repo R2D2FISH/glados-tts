@@ -6,7 +6,7 @@ sequences, agreement in the direction of word-to-word moves (up / down / level w
 the sentence offset removed, and the spread of word-to-word moves; --teacher prints the same for the teacher's own
 0.9x render against its 1.0x one.
 
-    python -m tools.student.eval_prosody_lm ~/hdd/machine-learning/tts/student/prosody_lm_level_ar/best.pt ...
+    python -m tools.student.eval_prosody_lm work/student/prosody_lm_level_ar/best.pt ...
 """
 import argparse
 import pickle

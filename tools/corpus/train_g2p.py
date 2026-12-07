@@ -1,8 +1,8 @@
 """Train a deep-phonemizer (forward transformer) on espeak-style IPA.
 
-    python -m tools.corpus.train_g2p --data ~/hdd/machine-learning/tts/g2p/english.tsv \\
-        --data ~/hdd/machine-learning/tts/g2p/hawaiian_public.tsv \\
-        --out ~/hdd/machine-learning/tts/g2p/public --epochs 40
+    python -m tools.corpus.train_g2p --data work/g2p/english.tsv \\
+        --data work/g2p/hawaiian_public.tsv \\
+        --out work/g2p/public --epochs 40
 
 Data files are lang<TAB>word<TAB>ipa (tools/corpus/g2p_data.py). Languages are
 en_us and haw; the frontend asks for haw only for words its classifier calls

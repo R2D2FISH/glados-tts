@@ -11,7 +11,7 @@ Fit on the corpus lines (GLaDOS's own delivery modes; the prose sits elsewhere i
 space of the deviation; every line (prose included) gets its nearest mode. Reported: cluster sizes, the share of
 the corpus val lines' deviation the centroid explains (R2, the delivery_r2 definition), presets per mode.
 
-    python -m tools.student.delivery_codes --k 16 64 --out ~/hdd/machine-learning/tts/student/deliv_codes
+    python -m tools.student.delivery_codes --k 16 64 --out work/student/deliv_codes
 writes <out>_k<K>.pkl: {'k', 'code': {utt: int}, 'centroids' [K, 128] (deviation space), 'mean_s', 'pca'}
 
 --hier C F (delivery_k_sweep.py, 2026-10-24: k-means boundaries are stable up to 8 modes (ARI 0.99) and arbitrary

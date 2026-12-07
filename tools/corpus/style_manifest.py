@@ -1,6 +1,6 @@
 """Manifest of corpus lines re-rendered with a delivery-style cluster's style.
 
-    python -m tools.corpus.style_manifest --clusters ~/hdd/machine-learning/tts/style_clusters/clustering.npz \\
+    python -m tools.corpus.style_manifest --clusters work/style_clusters/clustering.npz \\
         --out corpus_work/manifests/styles.jsonl
 
 Each row copies a base/ft_nav line (normal speaking rate) and adds 'style': the

@@ -15,7 +15,7 @@ frames, hold B; least squares over (s, L). Labels:
   other   none of the above fits (rms > FIT_RMS)
 Scores the teacher's contour and F0Net's own output (teacher durations and voicing) on the held-out lines.
 
-    python -m tools.student.ornaments ~/hdd/machine-learning/tts/student/stage3_level_oracle/epoch_04.pt
+    python -m tools.student.ornaments work/student/stage3_level_oracle/epoch_04.pt
     python -m tools.student.ornaments <coded F0Net> --lm <prosody_lm best.pt>    # codes from the melody model instead
 """
 import argparse

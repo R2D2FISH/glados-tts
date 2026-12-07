@@ -1,7 +1,7 @@
 """Stage 3a: fine-tune F0Net against a per-feature swap discriminator (docs/HANDOFF-student.md, session 4).
 
-    python -m tools.student.train_swapd --out ~/hdd/machine-learning/tts/student/stage3_swapd \
-        --init ~/hdd/machine-learning/tts/student/stage1_presets_pos/best.pt
+    python -m tools.student.train_swapd --out work/student/stage3_swapd \
+        --init work/student/stage1_presets_pos/best.pt
 
 The discriminator sees the decoder's input contours (log-F0, voicing, energy; prepared and smoothed the way
 the decoder gets them) in which each channel is independently a patchwork of teacher and student segments, and
@@ -24,7 +24,7 @@ import torch.nn.functional as F
 
 from tools.student.adv import LF0_MEAN, LF0_STD
 from tools.student.data import Stats, batches, collate, load_split, use_preset_centroids
-from tools.student.model import POS_CH, STYLE_CH, F0Net, PhonemeNet, StyleProj, position_channels, smooth_f0, style_channels
+from tools.student.model import POS_CH, STYLE_CH, F0Net, PhonemeNet, StyleProj, enable_qat_f0, position_channels, smooth_f0, style_channels
 from tools.student.notes import C2, NoteTargets, TapHead, apply_taps, note_loss, spread_loss
 from tools.student.train_predictors import evaluate, regulate, shape_loss, masks
 from tools.student import packed
@@ -243,6 +243,7 @@ def main():
                          "style (upper bound; not available at runtime) or a ridge prediction of the line's within-preset "
                          "deviation from its averaged phoneme-encoder features. The encoder (and so the decoder's input) "
                          "keeps the preset centre either way.")
+    ap.add_argument('--qat', action='store_true', help='KPU-style uint8 fake quantization in F0Net (enable_qat_f0)')
     ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
     out = Path(args.out).expanduser()
@@ -270,6 +271,9 @@ def main():
         from tools.student.prosody_codes import FIRST
         cb = pickle.load(open(Path(args.codes).expanduser(), 'rb'))
         codes = cb['token_codes']
+        n0 = len(train), len(val)
+        train, val = [it for it in train if it.utt in codes], [it for it in val if it.utt in codes]  # the corpus has grown since the codebook
+        print(f'codes for {len(train)} / {n0[0]} train, {len(val)} / {n0[1]} val', flush=True)
         shapes, n_shapes = (cb['token_shapes'], cb['n_shapes']) if cb.get('mode') == 'level_shape' else (None, 0)
         if cb.get('mode') in ('level', 'level_shape'):   # word base level as a number (+ voiced-word, break flags)
             code_dim, code_emb = 3 + n_shapes, None      # + one-hot word shape (shape_codes.py)
@@ -300,6 +304,8 @@ def main():
     if w.shape[1] < f0net.inp.in_channels:       # code channels start at zero weight: the run starts at stage 1
         ck['f0']['inp.weight'] = torch.cat([w, w.new_zeros(w.shape[0], f0net.inp.in_channels - w.shape[1], w.shape[2])], 1)
     phon.load_state_dict(ck['phoneme']); f0net.load_state_dict(ck['f0']); sproj.load_state_dict(ck['style_proj'])
+    if args.qat:
+        enable_qat_f0(f0net).to(device)
     phon.eval(); sproj.eval()
     for p in list(phon.parameters()) + list(sproj.parameters()):
         p.requires_grad_(False)

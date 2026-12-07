@@ -8,7 +8,7 @@ word's 8-point level-removed contour (prosody_codes.descriptors). Reports per-se
 direction agreement of word-to-word moves (25-cent dead band), offset-removed level error, word-move spread, and
 shape error (rms over the 8 points, level removed) plus slope-sign agreement on words with a clear slope.
 
-    python -m tools.student.eval_f0_words ~/hdd/.../stage1_presets_pos/best.pt ~/hdd/.../stage3_level_oracle/epoch_04.pt
+    python -m tools.student.eval_f0_words work/student/stage1_presets_pos/best.pt work/student/stage3_level_oracle/epoch_04.pt
 """
 import argparse
 import copy
@@ -36,6 +36,9 @@ def load(path, device):
     f0 = F0Net(block=c['block'], style_ch=STYLE_CH, pos_ch=(POS_CH if c.get('pos') else 0) + code_dim)
     film = dict(film_f0=(len(f0.blocks), f0.inp.out_channels), film_dur=(len(phon.dur), phon.dur_in.out_channels)) if c.get('film') else {}
     sp = StyleProj(**film)
+    if any('fq' in k for k in ck['f0']):        # train_swapd --qat
+        from tools.student.model import enable_qat_f0
+        enable_qat_f0(f0)
     phon.load_state_dict(ck['phoneme']); f0.load_state_dict(ck['f0']); sp.load_state_dict(ck['style_proj'])
     cb = pickle.load(open(Path(c['codes']).expanduser(), 'rb')) if c.get('codes') else None
     return [m.to(device).eval() for m in (phon, f0, sp)] + [cb, code_dim]

@@ -14,8 +14,8 @@ with enough words:
 The accepted split with the largest reconstruction gain is applied; repeat until none qualifies. Then a few rounds of
 text-prior reassignment: each word goes to the shape minimising squared shape distance - lam * log p_probe(shape|text).
 
-    python -m tools.student.shape_codes --levels ~/hdd/machine-learning/tts/student/codes_level50.pkl \
-        --out ~/hdd/machine-learning/tts/student/codes_level50_shape.pkl
+    python -m tools.student.shape_codes --levels work/student/codes_level50.pkl \
+        --out work/student/codes_level50_shape.pkl
 """
 import argparse
 import os

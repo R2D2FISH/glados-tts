@@ -1,6 +1,6 @@
 """Hear a stage-1 student: its durations, F0 and energy voiced by the teacher's decoder.
 
-    python -m tools.student.preview ~/hdd/machine-learning/tts/student/stage1_presets/best.pt \
+    python -m tools.student.preview work/student/stage1_presets/best.pt \
         --manifest corpus_work/manifests/presets_eval.jsonl --per-preset 2
 
 Writes <ckpt dir>/samples/<preset>_<utt>_{teacher,student}.wav: the teacher's own render

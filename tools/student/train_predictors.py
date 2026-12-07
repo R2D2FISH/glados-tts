@@ -1,6 +1,6 @@
 """Stage 1: train PhonemeNet + F0Net against teacher targets (docs/SPEC.md, Training stages).
 
-    python -m tools.student.train_predictors --out ~/hdd/machine-learning/tts/student/stage1
+    python -m tools.student.train_predictors --out work/student/stage1
 
 Losses: L1 on log-duration (teacher frames), L1 on log-F0 over voiced frames, BCE on
 voicing, L1 on standardized energy. F0Net sees encoder features length-regulated

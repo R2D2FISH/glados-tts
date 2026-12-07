@@ -10,7 +10,7 @@ token is its own segment with code BREAK. Descriptor: the word's teacher log-F0 
 notes.fuzzy_kf), in cents relative to the utterance's voiced median, sampled at NPTS points over 10-90% of its voiced
 span (the teacher's pitch at voicing edges is unreliable: endpoint spread was ~2x the inner points'). Words with < MIN_VOICED voiced frames get code UNVOICED. Codes: BREAK=0, UNVOICED=1, clusters 2...
 
-    python -m tools.student.prosody_codes --out ~/hdd/machine-learning/tts/student/codes_k64.npz --k 64
+    python -m tools.student.prosody_codes --out work/student/codes_k64.npz --k 64
 
 --mode level (the user's factorisation, 2026-10-22): the code is the word's absolute base level only, the median
 of its inner voiced log-F0 in cents relative to its preset's median over the training set, in --bin cent bins

@@ -1,8 +1,8 @@
 """Training data for a deep-phonemizer that writes the teacher's espeak-style IPA.
 
-    python -m tools.corpus.g2p_data english --out ~/hdd/machine-learning/tts/g2p
-    python -m tools.corpus.g2p_data hawaiian --out ~/hdd/machine-learning/tts/g2p \\
-        --dict ~/hdd/machine-learning/tts/hawaiian_dict/parker.tsv ...
+    python -m tools.corpus.g2p_data english --out work/g2p
+    python -m tools.corpus.g2p_data hawaiian --out work/g2p \\
+        --dict work/hawaiian_dict/parker.tsv ...
 
 english   the deep-phonemizer's own word list (CMUdict-derived) plus every harvested
           street-name token, phonemized by espeak-ng exactly as the frontend does,

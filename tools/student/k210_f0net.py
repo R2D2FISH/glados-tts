@@ -1,6 +1,6 @@
 """F0Net on the K210 KPU with our own compiler (tools/k210/kpu.py), one weight set per tone preset.
 
-    python -m tools.student.k210_f0net ~/hdd/machine-learning/tts/student/stage1_presets_pos/best.pt \
+    python -m tools.student.k210_f0net work/student/stage1_presets_pos/best.pt \
         [--bundle ../glados-k210/kpunet/net.bin --bundle-preset deadpan]
 
 Per preset: RepDW blocks folded, the preset's FiLM folded into the convs, the constant style channels
@@ -84,21 +84,35 @@ def utterance_inputs(phon, sproj, cluster, tokens, sr, hop):
     return torch.cat([aligned, pos], 0).double().numpy()
 
 
-def run_float(fls, x):
-    for fl in fls:
+def run_float(fls, x, ranges=None):
+    """`ranges`: per layer an output (lo, hi) to fake-quantize to, or None (qat_ranges): a QAT net only works quantized."""
+    for i, fl in enumerate(fls):
         x = kpu.float_layer(fl, x)[1]
+        if ranges is not None and ranges[i] is not None:
+            lo, hi = ranges[i]
+            scale = 255.0 / max(hi - lo, 1e-6)
+            x = np.clip(np.round((x - lo) * scale), 0, 255) / scale + lo
     return x
 
 
-def equalize(fls, calib_maps, voiced_thr=np.log(60.0), logit_clip=8.0):
+def qat_ranges(f0net):
+    """What train_swapd --qat learned, per layer of float_layers (the output's are set by equalize), or None."""
+    if f0net.fq_inp is None:
+        return None
+    r = lambda fq: (float(fq.lo[0]), float(fq.hi[0]))
+    return [r(f0net.fq_inp)] + [r(q) for blk in f0net.blocks for q in blk.fq] + [None]
+
+
+def equalize(fls, calib_maps, voiced_thr=np.log(60.0), logit_clip=8.0, ranges=None):
     """Fold per-channel input scales into layer 0 and per-channel output affines into the last layer.
     Returns (fls', in_scale [C], out_scale [3], out_shift [3])."""
     x = np.concatenate([m.reshape(m.shape[0], -1) for m in calib_maps], 1)
     in_scale = 1.0 / np.maximum(np.abs(x).max(1), 1e-3)
-    y = np.concatenate([run_float(fls, m).reshape(3, -1) for m in calib_maps], 1)
-    lf0 = y[0][y[0] > voiced_thr]                 # unvoiced frames' log-F0 is unconstrained in training
-    lo = np.array([np.percentile(lf0, 0.1), -logit_clip, np.percentile(y[2], 0.01)])
-    hi = np.array([np.percentile(lf0, 99.9), logit_clip, np.percentile(y[2], 99.99)])
+    y = np.concatenate([run_float(fls, m, ranges).reshape(3, -1) for m in calib_maps], 1)
+    lf0 = y[0][y[1] > 0]                          # unvoiced frames' log-F0 is unconstrained in training and unused after
+    margin = 100 * np.log(2) / 1200               # 100 cents: a melody's peaks may pass the calibration lines' range
+    lo = np.array([lf0.min() - margin, -logit_clip, np.percentile(y[2], 0.01)])
+    hi = np.array([lf0.max() + margin, logit_clip, np.percentile(y[2], 99.99)])
     out_scale, out_shift = 2.0 / (hi - lo), -(hi + lo) / (hi - lo)       # channel -> [-1, 1]
     fls = copy.deepcopy(fls)
     fls[0].w = fls[0].w / in_scale[None, :, None, None]
@@ -117,6 +131,24 @@ def metrics(ref, got):
 
 def smooth(y):
     return smooth_f0(torch.as_tensor(y)[None]).numpy()[0]
+
+
+def compile_preset(f0net, sproj, cluster, xs, n_calib, width=64, pct=100.0, cle=1.0, max_frames=0):
+    """One preset's F0Net on the KPU from utterance_inputs maps (the first n_calib calibrate).
+    -> dict(chain, fls, in_scale, out_scale, out_shift, halo, H); output = (unfold(dq(y)) - out_shift) / out_scale."""
+    halo = len(f0net.blocks)
+    net, s_frame = preset_f0net(f0net, sproj, cluster)
+    fls = float_layers(net, s_frame)
+    maps = [kpu.fold_time(x, width, halo) for x in xs]
+    ranges = qat_ranges(f0net)
+    fq, in_scale, out_scale, out_shift = equalize(fls, maps[:n_calib], ranges=ranges)
+    calib = [m * in_scale[:, None, None] for m in maps[:n_calib]]
+    if cle is not None and ranges is None:     # equalization rescales channels: the learned ranges would no longer hold
+        fq = kpu.equalize_chain(fq, calib, cle)
+    H = max([m.shape[1] for m in maps] + [kpu.fold_rows(max_frames, width, halo)])  # max_frames: the longest line it runs
+    # the output's 8 bits cover each channel's [-1, 1] (equalize), not unvoiced frames' wild log-F0: it saturates there
+    chain = kpu.compile_chain(fq, calib, H, width, pct, post_ranges=(ranges or [None] * len(fq))[:-1] + [(-1.0, 1.0)])
+    return dict(chain=chain, fls=fls, in_scale=in_scale, out_scale=out_scale, out_shift=out_shift, halo=halo, H=H, width=width)
 
 
 def main():

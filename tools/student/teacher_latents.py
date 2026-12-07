@@ -10,7 +10,7 @@ Per line, from the exact tokens the teacher rendered (render*/feat/<utt>.npz) an
                  text plus the line's delivery
 both float16, mean over each segment's tokens.
 
-    python -m tools.student.teacher_latents --out ~/hdd/machine-learning/tts/student/teacher_latents
+    python -m tools.student.teacher_latents --out work/student/teacher_latents
 """
 import argparse
 import json

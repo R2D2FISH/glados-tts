@@ -1,7 +1,7 @@
 """K210 KPU model: quantization (nncase 0.2 formulas), AI SRAM layout, a bit-exact simulator and the
 12-word layer encoding, for our own bare-metal runtime (glados-k210, `k210::kpu`). No kmodel.
 
-Reference: ~/hdd/machine-learning/tts/k210/ref/KPU_RECIPE.md (SDK kpu.h + nncase v0.2.0-beta4).
+Reference: work/k210/ref/KPU_RECIPE.md (SDK kpu.h + nncase v0.2.0-beta4).
 Address fields in encoded layers (BN table, activation table, weights) hold offsets into the layer
 blob; the runtime adds the blob's KPU address (uncached alias, = cached address - 0x4000_0000).
 

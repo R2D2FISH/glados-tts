@@ -9,7 +9,7 @@ Refined here with pyworld.stonemask, starting from the teacher track (voicing ke
 at frame n = n * hop / sr (torch.stft center=True). Needed rotation (40 eval lines, rad/frame, 0-1/1-2/2-5 kHz):
 0.34/1.08/1.47 -> 0.17/0.52/1.03.
 
-    python -m tools.student.refine_f0 --out ~/hdd/machine-learning/tts/student/f0_refined
+    python -m tools.student.refine_f0 --out work/student/f0_refined
 writes <utt>.npy (float32 Hz per student frame, 0 = unvoiced) for every presets_train / presets_eval line.
 """
 import argparse
