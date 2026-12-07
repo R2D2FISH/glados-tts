@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = ["g2p"]
 g2p = ["dep:g2p"]
+timing = [] # Engine.timing: per-stage prep time (host builds; std::time is not in the browser build)
 
 [dependencies]
 k210 = { path = "k210shim", package = "k210shim" }

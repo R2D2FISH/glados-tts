@@ -16,6 +16,7 @@ mod reveal;
 pub mod kpu_emu;
 pub mod native;
 pub mod melody;
+pub mod kern;
 
 use k210::kpu;
 use kpu_emu::{Chain, Scratch};
@@ -229,6 +230,34 @@ impl F0Net {
     }
 }
 
+/// Where prep's time goes (the native path), summed over calls: feature `timing` (host builds; the bench reads it).
+#[derive(Default, Clone)]
+pub struct Timing {
+    pub ns: [u64; 5],
+    #[cfg(feature = "timing")]
+    last: Option<std::time::Instant>,
+}
+
+impl Timing {
+    pub const STAGES: [&'static str; 5] = ["phonemenet+maps", "melody", "f0net", "tunegru", "decoder"];
+    #[inline]
+    fn start(&mut self) {
+        #[cfg(feature = "timing")]
+        {
+            self.last = Some(std::time::Instant::now());
+        }
+    }
+    #[inline]
+    fn lap(&mut self, _i: usize) {
+        #[cfg(feature = "timing")]
+        if let Some(l) = self.last {
+            let n = std::time::Instant::now();
+            self.ns[_i] += (n - l).as_nanos() as u64;
+            self.last = Some(n);
+        }
+    }
+}
+
 /// A prepared line: the decoder's input map is in the AI SRAM.
 pub struct Prepped {
     pub t: usize,
@@ -285,6 +314,8 @@ pub struct Engine {
     pub f0_map_override: Option<Vec<u8>>,
     /// debug (webcheck): TuneGRU's input codes [t][p], as read from the decoder map
     pub codes: Vec<u8>,
+    /// prep's per-stage time (feature `timing`)
+    pub timing: Timing,
 }
 
 impl Engine {
@@ -357,7 +388,7 @@ impl Engine {
             wdec: file("WDEC.BIN").map(native::Net::parse),
             melody: file("MELO.BIN").map(melody::Melody::parse),
             wf0l: (0..N_PRESETS).map(|c| file(&format!("WF0L{c}.BIN")).map(native::Net::parse)).collect(),
-            use_melody: true, melody_temp: melody::MELODY_TEMP, f0_map_override: None, codes: vec![],
+            use_melody: true, melody_temp: melody::MELODY_TEMP, f0_map_override: None, codes: vec![], timing: Timing::default(),
         }
     }
 
@@ -374,6 +405,7 @@ impl Engine {
     pub fn prep(&mut self, tok: &[u16], cl: usize) -> Result<Prepped, usize> {
         assert!(tok.len() <= phon::MAX_TOK);
         let mut dur = vec![0u32; tok.len()];
+        self.timing.start();
         let feats = self.phon.run(tok, cl, &mut dur);
         let (mut nf, mut ph) = (vec![0u32; phon::MAX_TOK], vec![0u16; 4 * MAX_T]); // room for a too-long line: Err below
         let td = maps::frames(&dur, SR, HOP, &mut nf, &mut ph);
@@ -381,6 +413,7 @@ impl Engine {
             return Err(td);
         }
         let t = td;
+        self.timing.lap(0);
         let mut pos = vec![0.0f32; maps::POS_CH * t];
         maps::pos_channels(tok, &nf[..tok.len()], &ph, t, &mut pos);
         let feat = |c: usize, k: usize| feats[c * phon::LP + ph[k] as usize + 1];
@@ -429,7 +462,9 @@ impl Engine {
                     rows.push(if w { 1.0 } else { 0.0 });
                 }
                 let mut rng = melody::LineRng::from_tokens(tok.iter().map(|&t| t as u32));
+                self.timing.lap(0);
                 let codes = m.codes_sampled(&rows, self.melody_temp, &mut rng);
+                self.timing.lap(1);
                 let mut tc = vec![0usize; tok.len()];
                 for (&(a, b, w), &c) in segs.iter().zip(&codes) {
                     tc[a..b].fill(if w { c } else { 0 });
@@ -446,6 +481,7 @@ impl Engine {
             }
             let name = format!("WF0{}{cl}.BIN", if level { 'L' } else { 'P' });
             let y = self.accel.as_ref().and_then(|a| a.run(&name, &x, t)).unwrap_or_else(|| wf.run(&x, t));
+            self.timing.lap(2);
             let mut raw = vec![0.0f32; 3 * t];
             for k in 0..t {
                 for c in 0..3 {
@@ -464,6 +500,7 @@ impl Engine {
                 }
                 codes.extend_from_slice(out);
             }, &mut f0e, t);
+            self.timing.lap(3);
             let di = wd.c_in;
             let mut xd = vec![0.0f32; t * di];
             for k in 0..t {
@@ -475,6 +512,7 @@ impl Engine {
                 }
             }
             let dec = self.accel.as_ref().and_then(|a| a.run("WDEC.BIN", &xd, t)).unwrap_or_else(|| wd.run(&xd, t));
+            self.timing.lap(4);
             return Ok(Prepped { t, h: 0, f0e, tok: tok.to_vec(), dur, dec: Some(dec) });
         }
         // the KPU chains (board parity): folded maps of at most their compiled height

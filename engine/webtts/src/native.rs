@@ -156,6 +156,11 @@ impl Layer {
                         if a == [0.0; 4] {
                             continue;
                         }
+                        if nf == 4 {
+                            // the common case, one pass over the weight row for all 4 frames (kern.rs: per machine)
+                            crate::kern::axpy4(y0, y1, y2, y3, a, wr);
+                            continue;
+                        }
                         for (o, &wv) in y0.iter_mut().zip(wr) {
                             *o += a[0] * wv;
                         }

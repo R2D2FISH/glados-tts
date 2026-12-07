@@ -1,0 +1,4 @@
+# glados-k210/.cargo sets the K210 target; the server is a host program. On a Pi or an arm64 box, change this to
+# aarch64-unknown-linux-gnu (or pass --target).
+[build]
+target = "x86_64-unknown-linux-gnu"

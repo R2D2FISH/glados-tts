@@ -1,0 +1,3 @@
+[submodule "third_party/espeak-ng"]
+	path = third_party/espeak-ng
+	url = /home/r2d2-fish/machine-learning/tts/espeak-ng-src
