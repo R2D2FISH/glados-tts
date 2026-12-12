@@ -1,0 +1,77 @@
+# Benchmarks
+
+Speed is given as **percent of real time**: the compute time as a share of the audio's duration. At 5%, a 10 s reply
+takes 0.5 s to synthesize. **First audio** is the time from a request to its first playable samples.
+
+## Linux, x86-64: the Wyoming server (`glados-bench`)
+
+Machine: Intel Xeon E5-1680 v2 (Ivy Bridge, 2013; AVX, no AVX2/FMA), one core per request. Bench set: 15 lines,
+87.1 s of audio, cycling through the five presets; best of 3 passes. Measured 2026-12-11 while other jobs ran on the
+machine (run-to-run spread about ±10%).
+
+| Build | Kernel picked at run time | Real time | First audio (median) | vs reference |
+|---|---|---|---|---|
+| release binary (static musl, portable) | avx | 5.4% | 303 ms | bit-exact |
+| `./build.sh` (`--cpu native`, glibc) | avx | 4.4% | 268 ms | bit-exact |
+
+`./build.sh --pgo` gains about 2% more (4.15% against 4.24% in an earlier run).
+
+Where the time goes (native build): decoder 2.8%, head + iSTFT ("render") 1.0%, PhonemeNet + maps 0.3%, melody 0.14%,
+F0Net 0.13%, TuneGRU 0.10%, G2P 0.01%.
+
+"vs reference" compares against the audio of a portable build with the portable kernels (`build.sh --golden`): every
+build and kernel has to stay above 40 dB SNR, and the ones listed as bit-exact give identical samples.
+
+The AVX2+FMA kernel (picked on CPUs from Haswell, 2013, on) can't run on this Xeon. Its accuracy was checked on the
+release binary under qemu's AVX2 emulation: 49.4 dB minimum SNR over the 15 lines. Fused multiply-add rounds
+differently, so it isn't bit-exact. Its speed on real AVX2 hardware hasn't been measured yet.
+
+## Apple silicon: the macOS system voice and CLI (`engine/apple`)
+
+Measured 2026-11-07 on an **M5 MacBook** (macOS 26.6) and an **M1** (macOS 27.2). The decoder runs on the Neural
+Engine (all 82 layers); F0Net on Core ML's CPU; the rest in Rust.
+
+**Speed (M5, a 6.3 s sentence, warm)**
+
+| Stage | Rust only (CPU) | Core ML |
+|---|---|---|
+| prep (G2P to decoder output) | 96 ms | 23-37 ms (decoder on the ANE) |
+| render (head + iSTFT, Rust) | 32 ms | 32 ms |
+| the decoder alone, 512 frames | | ANE 0.39 ms, Core ML CPU 4.57 ms |
+
+**First audio**
+
+| Path | GLaDOS | Samantha (macOS default) | Zoe (Premium) |
+|---|---|---|---|
+| M5, library, warm | 64-87 ms (Rust only: 144 ms) | | |
+| M5, AVSpeechSynthesizer.write, fresh process | 174 ms | 246 ms | 374 ms |
+| M1, AVSpeechSynthesizer.write, fresh process | 284 ms | 919 ms | |
+
+About 130 ms of the fresh-process numbers is the speech system's own start-up (a one-word line takes 143 ms on the
+M5).
+
+**Energy (M5, a 40 s paragraph spoken in real time; the synthesizing process only)**
+
+| Voice | Energy | Per second of speech |
+|---|---|---|
+| **GLaDOS** (system voice, paced) | 0.46-0.48 J | ~12 mJ |
+| Samantha (compact, the default) | 0.58-0.60 J | ~19 mJ |
+| Zoe (Premium) | 3.27-3.31 J | ~113 mJ |
+
+GLaDOS paces its work: the first piece runs at interactive priority, the rest at background priority on the
+efficiency cores, just ahead of playback. Synthesizing everything at once on the performance cores took 2.1 J for the
+same paragraph (6.8 J without Core ML). The Neural Engine itself drew about 40 mJ.
+
+**Accuracy:** the Neural Engine path against the Rust path, 40.8-41.0 dB SNR (the decoder runs in fp16); Core ML CPU
+against Rust, 63.5 dB. F0Net stays in fp32: in fp16, TuneGRU's 12-TET snap picks different notes.
+
+**First run:** Core ML compiles one decoder model per length bucket (12 of them, 118 MB cached). On the M5 that took
+0.1-0.2 s each; on the M1 the whole set took about 50 minutes in the background, while lines whose model wasn't ready
+ran on the Rust path.
+
+## Sipeed Maix Dock (Kendryte K210, 2 RISC-V cores at 390 MHz, KPU)
+
+Everything runs on the board: G2P, PhonemeNet, melody and pitch on the second core, preparing the next line during
+playback; the decoder on the KPU; the head and iSTFT on both cores. Decoder + head: **40-46% of real time**, so the
+board speaks a book in real time. Output against the host's int8 simulation: 44-47 dB SNR. Details in
+`engine/README.md`.

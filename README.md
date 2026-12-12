@@ -1,95 +1,124 @@
 # GLaDOS Text-to-Speech
 
-A small, fast GLaDOS voice. A compact student model, distilled from a large GLaDOS-tuned teacher and fine-tuned on the
-real lines, runs end to end on a CPU in a few percent of real time. The same model and code also run on a
-microcontroller board (Sipeed Maix Dock, Kendryte K210), in the browser, and on Apple silicon.
+A small, fast GLaDOS voice for Home Assistant, the desktop, a Mac and a microcontroller.
 
-> **Preliminary release.** The engine, the Wyoming server and the voice are ready to use. Packaging, the per-platform
-> builds and the technical report are still in progress.
+A compact student model, distilled from a large GLaDOS-tuned teacher and fine-tuned on the real lines, speaks with
+five delivery presets and a word-level melody tuned to the A440 grid like the original performance. The whole voice
+is 9.6 MB, and it runs on a CPU at about 5% of real time.
 
-> **Looking for the original 2023 model** (`glados.py`, the Flask engine, ONNX)? It lives on the
+> **Preliminary release.** The engine, the Wyoming server and the voice are ready to use. The per-platform packaging
+> and the technical report are still in progress.
+>
+> Looking for the original 2023 model (`glados.py`, the Flask engine, ONNX)? It's on the
 > [`v1` tag](https://github.com/R2D2FISH/glados-tts/tree/v1).
 
-- **Voice:** five delivery presets: `sarcasm` (default), `deadpan`, `announcer`, `taunt` and `rant`. Each sentence's
-  melody comes from a word-level melody model, tuned to the A440 grid like the original performance.
-- **Speed:** about 4–6% of real time on one core of a 2013 Xeon (E5-1680 v2, AVX), and about 250–350 ms before the
-  first audio.
-- **Size:** the whole voice is 9.6 MB (`voice/glados.bin`). The server is one 10 MB binary with the voice compiled in.
+| | |
+|---|---|
+| **Voices** | `sarcasm` (default), `deadpan`, `announcer`, `taunt`, `rant` |
+| **Speed** | 4-6% of real time on one core of a 2013 Xeon; ~270-300 ms to first audio ([benchmarks](docs/BENCHMARKS.md)) |
+| **Size** | one ~11 MB binary with the voice built in |
+| **Runs on** | Linux x86-64 and arm64, macOS (Apple silicon, Neural Engine), the browser (WebAssembly), Sipeed Maix Dock (K210) |
 
-## Run the Wyoming server (Home Assistant)
+## Home Assistant (Wyoming)
 
-[Wyoming](https://github.com/rhasspy/wyoming) is the protocol Home Assistant uses for local speech services. The server
-supports plain and streaming synthesis, so Home Assistant can start speaking an LLM's reply before the text is
-complete.
+[Wyoming](https://github.com/rhasspy/wyoming) is the protocol Home Assistant uses for local speech services. The
+server supports plain and streaming synthesis, so Home Assistant can start speaking an LLM's reply before the reply is
+finished.
+
+### 1. Install
+
+**Prebuilt (Linux, x86-64 or arm64).** Static binaries with the voice built in. They run on any distribution, and on
+x86-64 they pick AVX or AVX2 code at start-up when the CPU has it.
 
 ```console
-git clone --recursive https://github.com/R2D2FISH/glados-tts
-cd glados-tts
-./build.sh                    # needs Rust (https://rustup.rs) and clang
-dist/glados-wyoming           # listens on tcp://0.0.0.0:10200
+curl -LO https://github.com/R2D2FISH/glados-tts/releases/download/v2.0.0-preview.1/glados-wyoming-x86_64-linux   # or ...-aarch64-linux
+chmod +x glados-wyoming-x86_64-linux
+./glados-wyoming-x86_64-linux                # listens on tcp://0.0.0.0:10200
 ```
 
-In Home Assistant, go to **Settings → Devices & services → Add integration → Wyoming Protocol**, enter this machine's
-address and port `10200`, then choose **glados** as the text-to-speech engine in your voice assistant. Pick the voice
-(preset) there too. Each request may name one, and requests that don't name one use the server's default.
+The release page lists SHA-256 sums (`SHA256SUMS`).
+
+**Docker.**
+
+```console
+git clone --recursive https://github.com/R2D2FISH/glados-tts && cd glados-tts
+docker compose -f deploy/docker-compose.yml up -d
+```
+
+**From source.** Needs Rust (https://rustup.rs) and clang. The build targets the CPU it runs on.
+
+```console
+git clone --recursive https://github.com/R2D2FISH/glados-tts && cd glados-tts
+./build.sh                                   # -> dist/glados-wyoming
+```
+
+**As a service.** `deploy/glados-wyoming.service` is a hardened systemd unit; the install steps are at the top of the
+file.
+
+### 2. Connect
+
+In Home Assistant: **Settings → Devices & services → Add integration → Wyoming Protocol**. Enter the server's address
+and port `10200`, then choose **glados** as the text-to-speech engine of your voice assistant and pick a voice.
+
+### Options
 
 ```
 glados-wyoming [--uri tcp://HOST:PORT | unix://PATH] [-p PRESET] [--no-melody] [--chunk N] [--pause MS] [-v]
 ```
 
-### Docker / systemd
+| Option | |
+|---|---|
+| `--uri` | where to listen (default `tcp://0.0.0.0:10200`) |
+| `-p`, `--preset` | the voice for requests that don't name one (default `sarcasm`) |
+| `--pause` | silence between sentences, ms (default 250) |
+| `--no-melody` | pitch from F0Net alone, without the word melody model |
+| `-v` | log requests and timings |
+
+## Make it faster on your machine
+
+`./build.sh` already targets the CPU it runs on, and it's fast enough for an assistant on any recent PC. For slower
+hardware, or for the fun of it, `optimize.sh` hands the tuning to a coding agent:
 
 ```console
-docker compose -f deploy/docker-compose.yml up -d     # builds and starts it on port 10200
-```
-
-For a plain service, `deploy/glados-wyoming.service` is a hardened systemd unit (install steps are in the file).
-
-### Make it faster on your machine
-
-`./build.sh` already targets the CPU it runs on. There's more speed to find in hand-written kernels for your
-instruction set, and `optimize.sh` hands that work to a coding agent:
-
-```console
-./optimize.sh                 # builds a conformance reference and a baseline, then starts Claude Code on optimize/PROMPT.md
+./optimize.sh                 # builds a reference and a baseline, then starts Claude Code on optimize/PROMPT.md
 ./optimize.sh --agent none    # prepare only, then give optimize/PROMPT.md to any coding agent
 ```
 
-The agent profiles the engine, tries build options (`--cpu`, `--pgo`, extra rustc flags) and kernel versions for your
-CPU (`engine/webtts/src/kern.rs`, chosen at run time by feature detection), and keeps only changes that pass the
-conformance check: `glados-bench` against the portable build's audio, 40 dB SNR minimum, bit-exact where possible. Its
-settings and report stay in `optimize/local/`. The same hooks work by hand, as described in the comment block at the
-top of `build.sh`.
+The agent profiles the engine, tries build options (`--cpu`, `--pgo`, rustc flags) and writes kernel versions for your
+CPU (`engine/webtts/src/kern.rs`, chosen at run time). It keeps only the changes that pass the conformance check
+(`glados-bench` against the reference audio, 40 dB SNR minimum) and measurably help. Its settings and report stay in
+`optimize/local/`. The same hooks work by hand: see the comment block at the top of `build.sh`.
 
-## Other targets
+## Other platforms
 
 | Where | What | Docs |
 |---|---|---|
-| CPU, Linux or macOS | the Wyoming server and bench (`engine/wyoming`) | this page |
-| Sipeed Maix Dock (Kendryte K210) | bare-metal Rust firmware: G2P, F0Net and decoder on the KPU, real time at 390 MHz | `engine/README.md` |
-| Browser | the same pipeline in WebAssembly (`engine/webtts`) | `engine/README.md` |
-| Apple silicon | CLI and macOS system voice, F0Net and decoder on the Neural Engine (untested on a Mac yet) | `engine/apple/README.md` |
+| macOS, Apple silicon | a system voice (Spoken Content, VoiceOver, `say`) and a CLI; the decoder on the Neural Engine | [`engine/apple`](engine/apple/README.md) |
+| Browser | the same pipeline in WebAssembly | [`engine`](engine/README.md) |
+| Sipeed Maix Dock (Kendryte K210) | bare-metal Rust firmware: everything on the board, the decoder on the KPU, real time at 390 MHz | [`engine`](engine/README.md) |
 
-All targets read the same voice files, and the Python references in `tools/k210/` serve as conformance tests for each
-backend.
+All platforms read the same voice file. The Python references in `tools/k210/` are the conformance tests for each
+backend. Measurements for each platform are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Training and reproducing the voice
 
-The training data isn't distributed. What ships is the tooling and the instructions to rebuild it. The pipeline:
+The training data isn't distributed. What ships is the tooling and the instructions to rebuild it:
 
 1. **Corpus:** `tools/corpus/` renders a large synthetic GLaDOS corpus from a teacher model (StyleTTS2 fine-tuned on
    GLaDOS) and filters it against the real lines.
 2. **Student:** `tools/student/` trains the student's parts: PhonemeNet (durations and features), F0Net, the word
    melody model, TuneGRU (A440 pitch tuning), the decoder and the spectral head.
-3. **Export:** `tools/k210/tts_export.py` writes the board's files, `tools/k210/web_export.py` writes the native
-   backend's, and `python -m tools.k210.bundle_voice pack` packs them into `voice/glados.bin`.
+3. **Export:** `tools/k210/tts_export.py` writes the board's files, `tools/k210/web_export.py` the native backend's,
+   and `python -m tools.k210.bundle_voice pack` packs them into `voice/glados.bin`.
 
 Training runs, caches and the corpus go under `work/` (gitignored; set `GLADOS_DATA` to put them elsewhere).
-`python -m tools.fetch_models` downloads the PyTorch checkpoints the tools need from this repository's Releases.
-Architecture and findings are in `docs/` (`ARCHITECTURE-student.md`, `ABLATION-trim.md`). `docs/dev-notes/` holds
-the raw development notes.
+`python -m tools.fetch_models` downloads the PyTorch checkpoints the tools need from this repository's
+[Releases](https://github.com/R2D2FISH/glados-tts/releases/tag/models-v1). The architecture and findings are in
+`docs/` ([ARCHITECTURE-student.md](docs/ARCHITECTURE-student.md), [ABLATION-trim.md](docs/ABLATION-trim.md));
+`docs/dev-notes/` holds the raw development notes.
 
-### Building a synthetic GLaDOS corpus (teacher → student)
+<details>
+<summary>Building a synthetic GLaDOS corpus (teacher → student)</summary>
 
 ```console
 pip install -r requirements.txt -r requirements-corpus.txt
@@ -107,23 +136,25 @@ python -m tools.corpus.filter --raw work/corpus/raw --reference glados_real/wavs
 - **filter:** per clip, Whisper word errors, speaker similarity to the real lines, GLaDOS pitch level and spread,
   speaking rate, pauses, clipping and optional UTMOS. Results go to `scores.tsv`.
 
+</details>
+
 ## Repository layout
 
 ```
-build.sh, optimize.sh   build the host programs; optimize them for this machine with an agent
+build.sh, optimize.sh   build the server and bench; optimize them for this machine with an agent
 optimize/PROMPT.md      the optimizer agent's instructions
-voice/glados.bin        the voice (WTB1 bundle of the card files)
+voice/glados.bin        the voice (WTB1 bundle)
 engine/                 Rust: webtts (the engine), wyoming (server + bench), apple, g2p, K210 firmware (ttsrun, ...)
 third_party/espeak-ng   espeak-ng 1.52.0 (submodule): the G2P's text-to-phoneme core
 tools/                  Python: corpus, student training, export, references
 deploy/                 Dockerfile, compose file, systemd unit
-docs/                   architecture, ablations, specs; dev-notes/
+docs/                   benchmarks, architecture, ablations, specs; dev-notes/
 ```
 
 ## License
 
-The repository is MIT licensed (`LICENSE`), except `third_party/espeak-ng` and `engine/g2p`, which are GPL-3.0-or-later.
-The G2P compiles espeak-ng's core into every program that speaks (the server, the firmware, the web and Apple
-builds), so those programs, as built and distributed, are under GPL-3.0-or-later.
+The repository is MIT licensed (`LICENSE`), except `third_party/espeak-ng` and `engine/g2p`, which are
+GPL-3.0-or-later. The G2P compiles espeak-ng's core into every program that speaks (the server, the firmware, the web
+and Apple builds), so those programs, as built and distributed, are under GPL-3.0-or-later.
 
 The voice is modelled on Ellen McLain's performance as GLaDOS in Valve's Portal and Portal 2.
