@@ -38,12 +38,15 @@ chmod +x glados-wyoming-x86_64-linux
 
 The release page lists SHA-256 sums (`SHA256SUMS`).
 
-**Docker.**
+**Docker.** The image holds just the prebuilt binary: about 11 MB.
 
 ```console
-git clone --recursive https://github.com/R2D2FISH/glados-tts && cd glados-tts
+git clone https://github.com/R2D2FISH/glados-tts && cd glados-tts
 docker compose -f deploy/docker-compose.yml up -d
 ```
+
+`deploy/Dockerfile.source` compiles it from source instead (`git clone --recursive`; the build stage uses the
+Rust toolchain image, over 1 GB, though the final image stays small).
 
 **From source.** Needs Rust (https://rustup.rs) and clang. The build targets the CPU it runs on.
 

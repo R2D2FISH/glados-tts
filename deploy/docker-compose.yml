@@ -1,11 +1,11 @@
-# docker compose -f deploy/docker-compose.yml up -d     (from the repository root)
+# docker compose -f deploy/docker-compose.yml up -d
+# Uses the prebuilt release binary (deploy/Dockerfile, ~11 MB image). To compile from source instead, from a
+# `git clone --recursive`: set `context: ..` and `dockerfile: deploy/Dockerfile.source`.
 services:
   glados-tts:
     build:
-      context: ..
-      dockerfile: deploy/Dockerfile
-      args:
-        CPU: portable   # or native: faster, but only for the machine that builds it
+      context: .
+      dockerfile: Dockerfile
     image: glados-tts
     ports:
       - "10200:10200"
