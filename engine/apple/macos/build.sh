@@ -8,9 +8,19 @@ cd "$(dirname "$0")"
 ID=${SIGN_ID:--}
 T=arm64-apple-macos13.0
 
+# The command-line tools can ship an SDK newer than their swiftc (SDK 27 vs Swift 6.3); pick the newest one that works.
+if [ -z "${SDKROOT:-}" ]; then
+    probe=$(mktemp -d)/p.swift; echo 'import Foundation' > "$probe"
+    for sdk in $(ls -d /Library/Developer/CommandLineTools/SDKs/MacOSX[0-9]*.*.sdk 2>/dev/null | sort -t X -k 3 -rV) $(xcrun --show-sdk-path); do
+        if SDKROOT=$sdk swiftc -typecheck -target $T "$probe" 2>/dev/null; then export SDKROOT=$sdk; break; fi
+    done
+    echo "== SDK ${SDKROOT:-default}"
+fi
+
 if [ -n "${REBUILD_RUST:-}" ] || [ ! -f rust/libglados_apple.a ]; then
     # cargo's output stays out of the synced folder
     export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/Library/Caches/glados-voice-target}
+    export MACOSX_DEPLOYMENT_TARGET=13.0 # the C parts (espeak-ng) too, as the app
     (cd src/glados-k210/apple && cargo build --release --lib)
     mkdir -p rust && cp "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/libglados_apple.a" rust/
 fi

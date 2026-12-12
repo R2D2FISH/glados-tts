@@ -23,6 +23,9 @@ public final class GladosAudioUnit: AVSpeechSynthesisProviderAudioUnit {
         bus = try AUAudioUnitBus(format: fmt)
         if let path = Bundle(for: GladosAudioUnit.self).path(forResource: "voice", ofType: "bin") {
             synth = glados_open(path, 3) // Core ML on the CPU + Neural Engine
+            // the speech service pulls a whole utterance at ~35x real time and plays it from its own buffer: let the
+            // voice pace itself by the wall clock (later pieces on the efficiency cores, just in time)
+            if let s = synth { glados_set_realtime(s, 1) }
         } else {
             synth = nil
         }
@@ -62,8 +65,19 @@ public final class GladosAudioUnit: AVSpeechSynthesisProviderAudioUnit {
         return { flags, _, frames, _, data, _, _ in
             let abl = UnsafeMutableAudioBufferListPointer(data)
             guard let p = abl[0].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+            // The system pulls far faster than real time, so padding a short read with zeros would put seconds of
+            // silence into the speech while the worker prepares or paces itself. Wait for samples instead (until the
+            // request is done or cancelled; bounded at 30 s against a stuck worker).
             var done: Int32 = 1
-            let n = s == nil ? 0 : glados_read(s, p, Int(frames), &done)
+            var n = 0
+            if let s = s {
+                var waited = 0
+                while true {
+                    n += glados_read(s, p + n, Int(frames) - n, &done)
+                    if n == Int(frames) || done != 0 || waited >= 30000 { break }
+                    usleep(1000); waited += 1
+                }
+            }
             if n < Int(frames) { (p + n).initialize(repeating: 0, count: Int(frames) - n) }
             abl[0].mDataByteSize = frames * 4
             if done != 0 { flags.pointee = .offlineUnitRenderAction_Complete }

@@ -13,18 +13,24 @@ struct GladosVoiceApp: App {
 final class Speaker: ObservableObject {
     let synth = AVSpeechSynthesizer()
     @Published var voices: [AVSpeechSynthesisVoice] = []
+    @Published var selected = ""
 
     func refresh() {
         AVSpeechSynthesisProviderVoice.updateSpeechVoices()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            self.voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.identifier.hasPrefix("com.r2d2fish.glados") }
+            self.voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.identifier.contains("com.r2d2fish.glados.") }
+            // the system prefixes the extension bundle id: com.r2d2fish.GladosVoice.Extension.com.r2d2fish.glados.<key>
+            if !self.voices.isEmpty && !self.voices.contains(where: { $0.identifier == self.selected }) {
+                self.selected = self.voices.first { $0.identifier.hasSuffix(".sarcasm") }?.identifier ?? self.voices[0].identifier
+            }
         }
     }
 
     func say(_ text: String, voice: String, volume: Float) {
         synth.stopSpeaking(at: .immediate)
         let u = AVSpeechUtterance(string: text)
-        u.voice = AVSpeechSynthesisVoice(identifier: voice)
+        guard let v = AVSpeechSynthesisVoice(identifier: voice) else { return } // never fall back to the system voice
+        u.voice = v
         u.volume = volume
         synth.speak(u)
     }
@@ -33,7 +39,6 @@ final class Speaker: ObservableObject {
 struct ContentView: View {
     @StateObject var sp = Speaker()
     @State var text = "Hello, and again, welcome to the Aperture Science computer-aided enrichment center."
-    @State var voice = "com.r2d2fish.glados.sarcasm"
     @State var volume: Float = 0.03 // -30 dB to start: raise it once it sounds right
 
     var body: some View {
@@ -42,7 +47,7 @@ struct ContentView: View {
                 Text("No GLaDOS voices registered yet. Keep this app in /Applications, press Refresh; see README if they never appear.")
                     .foregroundStyle(.secondary)
             }
-            Picker("Voice", selection: $voice) {
+            Picker("Voice", selection: $sp.selected) {
                 ForEach(sp.voices, id: \.identifier) { Text($0.name).tag($0.identifier) }
             }
             TextEditor(text: $text).font(.body).frame(minHeight: 120)
@@ -52,7 +57,7 @@ struct ContentView: View {
                 Text(String(format: "%.0f dB", 20 * log10(max(volume, 0.001)))).monospacedDigit().frame(width: 60)
             }
             HStack {
-                Button("Speak") { sp.say(text, voice: voice, volume: volume) }.keyboardShortcut(.return)
+                Button("Speak") { sp.say(text, voice: sp.selected, volume: volume) }.keyboardShortcut(.return)
                 Button("Stop") { sp.synth.stopSpeaking(at: .immediate) }
                 Spacer()
                 Button("Refresh voices") { sp.refresh() }

@@ -124,7 +124,7 @@ fn main() {
         let mut names: Vec<&String> = files.keys().filter(|n| n.starts_with("WF0") || *n == "WDEC.BIN").collect();
         names.sort();
         for n in names {
-            match mlspec::build(files[n]) {
+            match mlspec::build(files[n], mlspec::BUCKETS[0]) { // one bucket (T=128); the runtime builds each bucket it uses
                 Some(s) => {
                     let p = std::path::Path::new(dir).join(n.replace(".BIN", ".mlmodel"));
                     std::fs::write(&p, &s.bytes).unwrap();
@@ -167,7 +167,7 @@ fn main() {
     if let Some(u) = units {
         // the chains this preset uses
         let names: Vec<String> = ["WDEC.BIN".to_string(), format!("WF0P{}.BIN", a.preset), format!("WF0L{}.BIN", a.preset)].into();
-        let ane = coreml::Ane::load(&files, &names, u, a.verbose);
+        let ane = coreml::Ane::load(&files, &names, u, a.verbose, false);
         if ane.len() > 0 {
             prep_eng.accel = Some(Box::new(ane));
         }

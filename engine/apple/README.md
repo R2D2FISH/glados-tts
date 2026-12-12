@@ -11,7 +11,7 @@ compiled by Core ML on first use, then cached in `~/Library/Caches/glados/`.
 Needs Rust (rustup) and Xcode's command-line tools (`xcode-select --install`, for clang/ar).
 The source tree it reads: `engine/{apple,webtts,g2p,ttsrun/src,ui/src}` and `third_party/espeak-ng` (the submodule).
 
-    cd glados-k210/apple
+    cd engine/apple
     cargo build --release                                  # target/aarch64-apple-darwin/release/glados
     GLADOS_VOICE=$PWD/voice.bin cargo build --release      # or: the voice compiled into the binary (~16 MB)
 
@@ -29,7 +29,14 @@ later runs load them from the cache. `-v` prints per-piece timings.
 
 ## Status
 
-- Verified on Linux: arm64 build (qemu) gives byte-identical audio to x86; the generated Core ML specs parse under
-  Apple's protos and compute the same as the CPU nets to 1e-6 (numpy run of the spec, padded + masked).
-- **Not yet run on a Mac**: Core ML (ANE) and CoreAudio paths are type-checked only.
-- Not here yet: TuneGRU, melody, PhonemeNet and the head/iSTFT on ANE/Accelerate; the screen UI, glitches, voice switch.
+- **Run on two Macs** (2026-11-07): an M5 MacBook (macOS 26.6) and an M1 (macOS 27.2). The CLI and the system voice
+  build, install and speak. The decoder runs entirely on the Neural Engine (82 of 82 layers). F0Net runs on Core ML's
+  CPU: in fp16 its outputs move enough for TuneGRU's 12-TET snap to pick other notes. Measurements:
+  `docs/BENCHMARKS.md`.
+- Accuracy: Neural Engine vs the Rust CPU path, 40.8-41.0 dB SNR (the decoder in fp16); Core ML CPU vs Rust, 63.5 dB.
+- The first use after install compiles one Core ML model per decoder length bucket (12). That takes 0.1-0.2 s each on
+  the M5 and seconds to minutes on the M1. It runs in the background, and lines whose shape isn't compiled yet run on
+  the Rust CPU path meanwhile.
+- Verified on Linux: the arm64 build (qemu) gives byte-identical audio to x86.
+- Not here yet: TuneGRU, melody, PhonemeNet and the head/iSTFT on the ANE or Accelerate; the screen UI, glitches,
+  voice switch.

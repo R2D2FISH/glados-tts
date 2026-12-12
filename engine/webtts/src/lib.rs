@@ -272,6 +272,10 @@ pub struct Prepped {
 /// WF0Lc.BIN), x is [t][c_in]; returns [t][c_out], or None to leave the chain to native.rs.
 pub trait Accel: Send {
     fn run(&self, file: &str, x: &[f32], t: usize) -> Option<Vec<f32>>;
+    /// Prepares one more shape ahead of use, when idle; false once nothing is left to prepare.
+    fn warm(&self) -> bool {
+        false
+    }
 }
 
 pub struct Engine {
@@ -584,6 +588,14 @@ impl Engine {
 
     /// The decoder on the prepared map, then main.rs render_line (one thread): int16 samples, (t - 1) * HOP of them.
     pub fn render(&mut self, p: &Prepped) -> Vec<i16> {
+        let mut out = Vec::new();
+        self.render_into(p, &mut |c| out.extend_from_slice(c));
+        out
+    }
+
+    /// render, handing out the samples as they become final (after each block of FB head frames), so a player can
+    /// start before the line is done. The same samples as render, in order.
+    pub fn render_into(&mut self, p: &Prepped, emit: &mut dyn FnMut(&[i16])) {
         let t_dec = p.t;
         let t2 = 2 * (t_dec - 1) + 1;
         let (h2, len) = (HOP / 2, (t_dec - 1) * HOP);
@@ -641,6 +653,21 @@ impl Engine {
         let mut xt = vec![[0.0f32; FB]; CH];
         let mut zt = vec![[0.0f32; FB]; self.hdown.as_ref().map_or(0, |h| h.2)];
         let mut u = vec![[0.0f32; CH]; FB + 2];
+        // normalize by the summed squared window (exact at the edges), drop the HALF padding
+        let fin = |acc: &[f32], p: usize| -> i16 {
+            let tlo = if p + 1 > NFFT { (p + 1 - NFFT + h2 - 1) / h2 } else { 0 };
+            let thi = (p / h2).min(t2 - 1);
+            let mut env = 0.0f32;
+            for t in tlo..=thi {
+                let w = self.win[p - t * h2];
+                env += w * w;
+            }
+            let a = acc[p];
+            let y = if env > 1e-11 { a / env } else { a };
+            roundf(y.clamp(-1.0, 1.0) * 32767.0) as i16
+        };
+        let mut done = HALF; // acc[HALF..done] handed out
+        let mut chunk: Vec<i16> = Vec::with_capacity(FB * h2);
         let mut t0 = 0;
         while t0 < t2 {
             let nf = FB.min(t2 - t0);
@@ -708,20 +735,15 @@ impl Engine {
                 }
             }
             t0 += FB;
-        }
-        // normalize by the summed squared window (exact at the edges), drop the HALF padding
-        (HALF..HALF + len).map(|p| {
-            let tlo = if p + 1 > NFFT { (p + 1 - NFFT + h2 - 1) / h2 } else { 0 };
-            let thi = (p / h2).min(t2 - 1);
-            let mut env = 0.0f32;
-            for t in tlo..=thi {
-                let w = self.win[p - t * h2];
-                env += w * w;
+            // frames >= t0 add only at acc[t0 * h2..]: everything before is final
+            let upto = if t0 >= t2 { HALF + len } else { (t0 * h2).min(HALF + len) };
+            if upto > done {
+                chunk.clear();
+                chunk.extend((done..upto).map(|p| fin(&acc, p)));
+                emit(&chunk);
+                done = upto;
             }
-            let a = acc[p];
-            let y = if env > 1e-11 { a / env } else { a };
-            roundf(y.clamp(-1.0, 1.0) * 32767.0) as i16
-        }).collect()
+        }
     }
 }
 

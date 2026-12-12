@@ -26,8 +26,15 @@ fn g2p(dir: &Path) {
     } else {
         // a hosted target (webtts's native check, the Apple-silicon build): clang for that target, which may not be
         // the build machine's (Apple's clang takes the Rust triples too)
-        vec!["-O2", "-fPIC", Box::leak(format!("--target={target}").into_boxed_str()), "-include",
-             Box::leak(here.join("hosted.h").to_string_lossy().into_owned().into_boxed_str())]
+        let mut f = vec!["-O2", "-fPIC", Box::leak(format!("--target={target}").into_boxed_str()), "-include",
+             Box::leak(here.join("hosted.h").to_string_lossy().into_owned().into_boxed_str())];
+        // Apple: the same minimum macOS as the Rust code and the app (else clang takes the SDK's, and the linker warns)
+        if target.ends_with("apple-darwin") {
+            println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+            let v = std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "13.0".into());
+            f.push(Box::leak(format!("-mmacosx-version-min={v}").into_boxed_str()));
+        }
+        f
     };
     let mut objs = vec![];
     for f in &files {

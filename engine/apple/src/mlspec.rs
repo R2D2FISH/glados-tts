@@ -1,15 +1,27 @@
 //! A Core ML model (.mlmodel: the Model protobuf, NeuralNetwork type) for a WNT2 conv chain, written directly: no
-//! coremltools. The chain's f16 weights go in as they are ([co][ci/groups][k] is Core ML's conv layout with kH = 1).
+//! coremltools. The chain's f16 weights go in widened to f32 (exact; [co][ci/groups][k] is Core ML's conv layout with
+//! kH = 1): Core ML rejects a conv whose weights and bias differ in precision, and the bias is f32.
 //!
-//! Time is the width: input "x" [c_in, 1, T], output "y" [c_out, 1, T], T one of BUCKETS (enumerated shapes, which the
-//! Neural Engine runs; a range would fall back to the GPU/CPU). A line is zero-padded up to its bucket, and "mask"
-//! [1, 1, T] (1 on the line's frames) zeroes the padding before every k > 1 conv, so the line's last frames see the same
-//! zero border as on the CPU.
+//! Time is the width: input "x" [c_in, 1, T], output "y" [c_out, 1, T], one model per T in BUCKETS, each with a fixed
+//! shape (macOS 26 measured: enumerated shapes + `same` padding crash Core ML's compiler; a shape range compiles but
+//! runs on the CPU only; fixed shapes put every layer on the Neural Engine). A line is zero-padded up to its bucket, and
+//! "mask" [1, 1, T] (1 on the line's frames) zeroes the padding before every k > 1 conv, so the line's last frames see
+//! the same zero border as on the CPU.
 
 pub const BUCKETS: [usize; 12] = [128, 256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2112];
 
 pub fn bucket(t: usize) -> Option<usize> {
     BUCKETS.iter().copied().find(|&b| b >= t)
+}
+
+fn f16_to_f32(h: u16) -> f32 {
+    let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as u32, (h & 0x3ff) as u32);
+    let mag = match e {
+        0 => m as f32 * (1.0 / (1u32 << 24) as f32),
+        31 => if m == 0 { f32::INFINITY } else { f32::NAN },
+        _ => f32::from_bits(((e + 127 - 15) << 23) | (m << 13)),
+    };
+    if s == 1 { -mag } else { mag }
 }
 
 fn u32_at(b: &[u8], o: usize) -> usize {
@@ -72,14 +84,10 @@ fn pb() -> Pb {
 
 const FLOAT32: u64 = 65568; // ArrayFeatureType.ArrayDataType
 
-/// FeatureDescription of a float32 [c, 1, T] array, T any bucket.
-fn feature(name: &str, c: usize) -> Pb {
-    let mut shapes = pb();
-    for &t in &BUCKETS {
-        shapes.msg(1, std::mem::take(pb().packed_u64(1, &[c as u64, 1, t as u64])));
-    }
+/// FeatureDescription of a float32 [c, 1, t] array
+fn feature(name: &str, c: usize, t: usize) -> Pb {
     let mut arr = pb();
-    arr.packed_u64(1, &[c as u64, 1, BUCKETS[0] as u64]).uint(2, FLOAT32).msg(21, shapes);
+    arr.packed_u64(1, &[c as u64, 1, t as u64]).uint(2, FLOAT32);
     let mut ty = pb();
     ty.msg(5, arr); // FeatureType.multiArrayType
     let mut f = pb();
@@ -103,9 +111,9 @@ pub struct Spec {
     pub c_out: usize,
 }
 
-/// The .mlmodel for a WNT2 file (tools/k210/web_export.py; native.rs reads the same). None for a chain with
-/// fake-quant layers, which this builder does not map (no current voice has them).
-pub fn build(b: &[u8]) -> Option<Spec> {
+/// The .mlmodel for a WNT2 file (tools/k210/web_export.py; native.rs reads the same) at T = t (a bucket). None for a
+/// chain with fake-quant layers, which this builder does not map (no current voice has them).
+pub fn build(b: &[u8], t: usize) -> Option<Spec> {
     if b.len() < 20 || &b[..4] != b"WNT2" {
         return None;
     }
@@ -116,6 +124,7 @@ pub fn build(b: &[u8]) -> Option<Spec> {
     let mut nn = pb();
     let mut o = 20;
     let mut cur = "x".to_string();
+    let mut masks: Vec<usize> = vec![];
     for li in 0..n {
         let g = |i: usize| u32_at(b, o + 4 * i);
         let (dw, k, ci, co, act, q) = (g(0) != 0, g(1), g(2), g(3), g(4), g(5) != 0);
@@ -126,19 +135,29 @@ pub fn build(b: &[u8]) -> Option<Spec> {
         let bias: Vec<f32> = (0..co).map(|i| f32::from_le_bytes(b[o + 4 * i..o + 4 * i + 4].try_into().unwrap())).collect();
         o += 4 * co;
         let nw = co * if dw { 1 } else { ci } * k;
-        let w16 = &b[o..o + 2 * nw];
+        let w32: Vec<f32> = b[o..o + 2 * nw].chunks_exact(2).map(|h| f16_to_f32(u16::from_le_bytes([h[0], h[1]]))).collect();
         o = (o + 2 * nw).div_ceil(4) * 4;
         if k > 1 {
+            // multiply can't broadcast [1,1,T] over channels (Core ML's compiler rejects it, then crashes): widen the
+            // mask to ci channels once per channel count with a 1x1 conv of ones (exact), then multiply same shapes
+            let mc = format!("mask{ci}");
+            if !masks.contains(&ci) {
+                masks.push(ci);
+                let mut conv = pb();
+                conv.uint(1, ci as u64).uint(2, 1).uint(10, 1).packed_u64(20, &[1, 1]).packed_u64(30, &[1, 1])
+                    .packed_u64(40, &[1, 1]).msg(51, pb()).uint(70, 0).msg(90, std::mem::take(pb().packed_f32(1, &vec![1.0; ci])));
+                nn.msg(1, layer(&mc, &["mask"], &mc, 100, conv));
+            }
             let m = format!("m{li}");
-            nn.msg(1, layer(&m, &[&cur, "mask"], &m, 231, pb())); // multiply (broadcast over channels)
+            nn.msg(1, layer(&m, &[&cur, &mc], &m, 231, pb())); // multiply
             cur = m;
         }
         // ConvolutionLayerParams: outputChannels, kernelChannels, nGroups, kernelSize, stride, dilation, same, hasBias,
-        // weights (float16Value), bias (floatValue)
+        // weights, bias (both floatValue)
         let mut conv = pb();
         conv.uint(1, co as u64).uint(2, if dw { 1 } else { ci } as u64).uint(10, if dw { co } else { 1 } as u64)
             .packed_u64(20, &[1, k as u64]).packed_u64(30, &[1, 1]).packed_u64(40, &[1, 1]).msg(51, pb())
-            .uint(70, 1).msg(90, std::mem::take(pb().bytes(2, w16))).msg(91, std::mem::take(pb().packed_f32(1, &bias)));
+            .uint(70, 1).msg(90, std::mem::take(pb().packed_f32(1, &w32))).msg(91, std::mem::take(pb().packed_f32(1, &bias)));
         let c = format!("c{li}");
         let out = if li + 1 == n && act != 1 { "y".to_string() } else { c.clone() };
         nn.msg(1, layer(&c, &[&cur], &out, 100, conv));
@@ -154,7 +173,7 @@ pub fn build(b: &[u8]) -> Option<Spec> {
         }
     }
     let mut desc = pb();
-    desc.msg(1, feature("x", c_in)).msg(1, feature("mask", 1)).msg(10, feature("y", c_out));
+    desc.msg(1, feature("x", c_in, t)).msg(1, feature("mask", 1, t)).msg(10, feature("y", c_out, t));
     let mut model = pb();
     model.uint(1, 4).msg(2, desc).msg(500, nn); // specificationVersion 4 (iOS 13 / macOS 10.15)
     Some(Spec { bytes: model.0, c_in, c_out })
