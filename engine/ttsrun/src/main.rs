@@ -1347,6 +1347,12 @@ fn main() -> ! {
         rd.read(&e, 0, dst).expect("read MELQ");
         melody::Melody::parse()
     });
+    // a level-conditioned F0Net (tts_export --full --level: c_in = features + position + 3) needs the melody: without
+    // it prep's `level` closure unwraps None on hart 1 (hart 1 panics mid-prep and hart 0 waits for it for good)
+    for f in f0nets.iter().flatten() {
+        assert!(f.chain.c_in <= phon::DIM + maps::POS_CH || melo.is_some(), "F0Pc.KPN reads word-level channels: MELQ.BIN is needed");
+        assert!(f.chain.c_in <= phon::DIM + maps::POS_CH + 3, "F0Pc.KPN has more input channels than prep builds");
+    }
     screen::log_fmt(format_args!("[{:9.3}] cpu: word melody in AI SRAM", boot_t(k210::cycles() - c0)));
     let ms = (k210::cycles() - c0) * 1000 / cpu as u64;
     println!("loaded: G2P (heap {} KB, {g2p_ms} ms); decoder {} layers, blob {blob_len} B, {c_in} -> {CH} ch, compiled {} x {wid}, halo {halo}; F0Net {presets} presets (blobs up to {f0max} B); head (int8); TuneGRU; PhonemeNet; {ms} ms",

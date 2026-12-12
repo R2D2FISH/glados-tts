@@ -204,6 +204,7 @@ impl Melody {
         assert_eq!(u(), 0x514C_454D, "MELQ magic");
         let (in_dim, d, hidden, n_codes, heads, nb, first) = (u(), u(), u(), u(), u(), u(), u());
         assert!(d == D && hidden == HID && in_dim + 6 == MAX_COLS && nb <= 4, "melody built for d {D}, hidden {HID}, in 210");
+        assert!(n_codes <= 64 && first < n_codes, "melody: {n_codes} codes (run's logit buffer holds 64; codes are stored as u8)");
         let g = [f32::from_bits(u() as u32), f32::from_bits(u() as u32), f32::from_bits(u() as u32)];
         let np = u();
         assert!(np <= 8);

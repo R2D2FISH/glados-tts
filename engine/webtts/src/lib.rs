@@ -417,23 +417,11 @@ impl Engine {
         let mut pos = vec![0.0f32; maps::POS_CH * t];
         maps::pos_channels(tok, &nf[..tok.len()], &ph, t, &mut pos);
         let feat = |c: usize, k: usize| feats[c * phon::LP + ph[k] as usize + 1];
-        let level = self.use_melody && self.melody.as_ref().is_some_and(|m| m.s_frame(cl).is_some()) && self.wf0l[cl].is_some();
-        if let (Some(wf), Some(wd)) = (if level { self.wf0l[cl].as_ref() } else { self.wf0[cl].as_ref() }, self.wdec.as_ref()) {
-            // native: F0Net on [features, position (, word levels)] frames, decoder_f0e, TuneGRU on the features as the
-            // decoder input's u8 codes (what it trained on), then the decoder on [features, tuned F0 input]
-            let ci = wf.c_in;
-            let mut x = vec![0.0f32; t * ci];
-            for k in 0..t {
-                for c in 0..phon::DIM {
-                    x[k * ci + c] = feat(c, k);
-                }
-                for c in 0..maps::POS_CH {
-                    x[k * ci + phon::DIM + c] = pos[c * t + k];
-                }
-            }
-            if level {
-                // full_student.Melody: a row per segment (word or separator), its level code, 3 channels per frame
-                let m = self.melody.as_ref().unwrap();
+        // full_student.Melody: a row per segment (word or separator), its level code, 3 channels per frame (lv[c][t]),
+        // for either backend (the KPU F0Net chains carry the level channels too since tts_export --full --level)
+        let lv: Option<Vec<f32>> = match self.melody.as_ref().filter(|m| self.use_melody && m.s_frame(cl).is_some()) {
+            None => None,
+            Some(m) => {
                 let sf = m.s_frame(cl).unwrap();
                 let sep = |k: usize| (1..=16).contains(&tok[k]);
                 let mut segs = vec![];
@@ -469,14 +457,38 @@ impl Engine {
                 for (&(a, b, w), &c) in segs.iter().zip(&codes) {
                     tc[a..b].fill(if w { c } else { 0 });
                 }
-                let o = phon::DIM + maps::POS_CH;
+                let mut lv = vec![0.0f32; 3 * t];
                 for k in 0..t {
                     let c = tc[ph[k] as usize];
                     let word = (c >= m.first) as u32 as f32;
-                    let lvl = ((c as f32 - m.first as f32) * m.bin - m.range) / 600.0 * word;
-                    x[k * ci + o] = m.gain * lvl;
-                    x[k * ci + o + 1] = m.gain * word;
-                    x[k * ci + o + 2] = m.gain * (c == 0) as u32 as f32;
+                    lv[k] = m.gain * (((c as f32 - m.first as f32) * m.bin - m.range) / 600.0 * word);
+                    lv[t + k] = m.gain * word;
+                    lv[2 * t + k] = m.gain * (c == 0) as u32 as f32;
+                }
+                Some(lv)
+            }
+        };
+        let level = lv.is_some() && self.wf0l[cl].is_some();
+        if let (Some(wf), Some(wd)) = (if level { self.wf0l[cl].as_ref() } else { self.wf0[cl].as_ref() }, self.wdec.as_ref()) {
+            // native: F0Net on [features, position (, word levels)] frames, decoder_f0e, TuneGRU on the features as the
+            // decoder input's u8 codes (what it trained on), then the decoder on [features, tuned F0 input]
+            let ci = wf.c_in;
+            let mut x = vec![0.0f32; t * ci];
+            for k in 0..t {
+                for c in 0..phon::DIM {
+                    x[k * ci + c] = feat(c, k);
+                }
+                for c in 0..maps::POS_CH {
+                    x[k * ci + phon::DIM + c] = pos[c * t + k];
+                }
+            }
+            if level {
+                let lv = lv.as_ref().unwrap();
+                let o = phon::DIM + maps::POS_CH;
+                for k in 0..t {
+                    for c in 0..3 {
+                        x[k * ci + o + c] = lv[c * t + k];
+                    }
                 }
             }
             let name = format!("WF0{}{cl}.BIN", if level { 'L' } else { 'P' });
@@ -522,8 +534,18 @@ impl Engine {
         if h_f0 > f0n.chain.h_max || h > self.dec.h_max {
             return Err(td);
         }
+        // a level-conditioned chain (c_in = features + position + 3) reads the melody's channels, as ttsrun's prep does
+        let lo = phon::DIM + maps::POS_CH;
+        let extra = f0n.chain.c_in.saturating_sub(lo);
+        let lvk = if extra > 0 {
+            assert!(extra == 3 && lv.is_some(), "F0P{cl}.KPN has {extra} word-level input channels: MELO.BIN (web_export --lm) and use_melody are needed");
+            lv.as_deref()
+        } else {
+            None
+        };
         maps::fill(kpu::line_ptr(f0n.chain.src), f0n.chain.c_in, h_f0, f0n.chain.w, f0n.halo, t,
-                   |c, k| if c < phon::DIM { feat(c, k) } else { pos[(c - phon::DIM) * t + k] }, &f0n.in_scale, f0n.iq_scale, f0n.iq_zp);
+                   |c, k| if c < phon::DIM { feat(c, k) } else if c < lo { pos[(c - phon::DIM) * t + k] } else { lvk.unwrap()[(c - lo) * t + k] },
+                   &f0n.in_scale, f0n.iq_scale, f0n.iq_zp);
         self.f0_map = unsafe { core::slice::from_raw_parts(kpu::line_ptr(f0n.chain.src), kpu::map_lines(f0n.chain.c_in, h_f0, f0n.chain.w) * 64) }.to_vec();
         if let Some(m) = self.f0_map_override.take() {
             unsafe { core::ptr::copy_nonoverlapping(m.as_ptr(), kpu::line_ptr(f0n.chain.src), m.len()) };

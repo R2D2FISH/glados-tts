@@ -23,6 +23,9 @@ fn main() {
         println!("melody vs PyTorch: {ns} segments, max |logit diff| {err:.2e}, codes {}", if am(&got) == am(&want) { "identical" } else { "DIFFER" });
     }
     eng.use_melody = std::env::var("NO_MELODY").is_err();
+    if let Ok(t) = std::env::var("MELODY_TEMP") {
+        eng.melody_temp = t.parse().expect("MELODY_TEMP: a number (0 = greedy, as refs before 2026-11-11)");
+    }
     for i in 0.. {
         let Ok(b) = std::fs::read(sd.join(format!("LINE{i}.BIN"))) else { break };
         let g = |k: usize| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap()) as usize;
