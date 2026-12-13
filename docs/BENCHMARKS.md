@@ -31,18 +31,19 @@ differently, so it isn't bit-exact.
 Machine: AMD Ryzen 9 9950X (Zen 5, 2024), Linux 7.3, Rust 1.100.1, otherwise idle. The same bench set, best of 5 passes,
 one thread; the kernels forced with `GLADOS_KERNEL`. Measured 2026-12-13.
 
-| Build | Kernel | Real time | of which decoder | First audio (median) | vs reference (min SNR) |
-|---|---|---|---|---|---|
-| `--cpu portable` (glibc) | avx | 1.53% | 0.93% | 87 ms | bit-exact |
-| `--cpu portable` (glibc) | avx2+fma | 1.50% | 0.91% | 90 ms | 49.4 dB |
-| `--cpu portable` (glibc) | **avx512** | **0.73%** | 0.16% | 45 ms | 49.9 dB |
-| `--cpu native` | avx | 1.06% | 0.57% | 60 ms | bit-exact |
-| `--cpu native` | avx2+fma | 1.02% | 0.54% | 58 ms | 49.4 dB |
-| `--cpu native` | **avx512** | **0.61%** | 0.15% | 38 ms | 49.9 dB |
+| Build | Kernel | Real time | Decoder | Head + iSTFT | First audio (median) | vs reference (min SNR) |
+|---|---|---|---|---|---|---|
+| `--cpu portable` (glibc) | avx | 1.18% | 0.85% | 0.08% | 70 ms | bit-exact |
+| `--cpu portable` (glibc) | avx2+fma | 1.18% | 0.86% | 0.07% | 71 ms | 49.4 dB |
+| `--cpu portable` (glibc) | **avx512** | **0.43%** | 0.16% | 0.05% | 26 ms | 49.9 dB |
+| `--cpu native` | avx | 0.89% | 0.63% | 0.07% | 50 ms | bit-exact |
+| `--cpu native` | avx2+fma | 0.86% | 0.60% | 0.06% | 48 ms | 49.4 dB |
+| `--cpu native` | **avx512** | **0.38%** | 0.15% | 0.05% | 23 ms | 49.9 dB |
 
 The AVX-512 version runs whole layers as a register-blocked matrix product over repacked weights (`Conv` in
-`engine/webtts/src/kern.rs`) and needs only `avx512f`. The head and iSTFT ("render") are now the largest stage, 0.29% of
-real time on the native build.
+`engine/webtts/src/kern.rs`) and needs only `avx512f`. The head and iSTFT (`engine/webtts/src/head.rs`) render 8 head
+frames at once, 16 with AVX-512; one frame at a time they took 0.35% (portable build) and 0.29% (native). That stage is
+bit-exact with every kernel.
 
 ## Apple silicon: the macOS system voice and CLI (`engine/apple`)
 

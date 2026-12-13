@@ -17,6 +17,7 @@ pub mod kpu_emu;
 pub mod native;
 pub mod melody;
 pub mod kern;
+pub mod head;
 
 use k210::kpu;
 use kpu_emu::{Chain, Scratch};
@@ -26,12 +27,10 @@ const HALF: usize = NFFT / 2;
 const BINS: usize = 257;
 const CH: usize = 384;
 const OUT: usize = 4 * BINS;
-const FB: usize = 8;
 const MAX_T: usize = 2100;
 const MAX_FRAMES: usize = 880;
 pub const HOP: usize = 256;
 pub const SR: usize = 24_000;
-const NOISE_SEED: u32 = 0x9E37_79B9;
 pub const N_PRESETS: usize = 8;
 const STREAM_TOK: usize = 140;
 
@@ -49,157 +48,6 @@ pub fn leak(b: &[u8]) -> &'static [u8] {
     let s = unsafe { core::slice::from_raw_parts(p, b.len()) };
     core::mem::forget(v);
     s
-}
-
-// ---- maths (main.rs's; fsqrt is the plain sqrt here) ----
-#[inline(always)]
-fn fsqrt(x: f32) -> f32 {
-    x.sqrt()
-}
-#[inline(always)]
-fn roundf(x: f32) -> f32 {
-    libm::floorf(x + 0.5)
-}
-#[inline(always)]
-fn exp_fast(x: f32) -> f32 {
-    let x = x.clamp(-87.0, 88.0);
-    let n = roundf(x * core::f32::consts::LOG2_E);
-    let f = x - n * 0.693_145_75 - n * 1.428_606_8e-6;
-    let p = 1.0 + f * (1.0 + f * (0.5 + f * (1.0 / 6.0 + f * (1.0 / 24.0 + f * (1.0 / 120.0 + f * (1.0 / 720.0))))));
-    p * f32::from_bits((((n as i32) + 127) as u32) << 23)
-}
-#[inline(always)]
-fn sincos_fast(x: f32) -> (f32, f32) {
-    let k = roundf(x * core::f32::consts::FRAC_2_PI);
-    let r = ((x - k * 1.570_312_5) - k * 4.837_513e-4) - k * 7.549_79e-8;
-    let r2 = r * r;
-    let s = r + r * r2 * (-1.0 / 6.0 + r2 * (1.0 / 120.0 + r2 * (-1.0 / 5040.0 + r2 * (1.0 / 362_880.0))));
-    let c = 1.0 + r2 * (-0.5 + r2 * (1.0 / 24.0 + r2 * (-1.0 / 720.0 + r2 * (1.0 / 40320.0))));
-    match (k as i32) & 3 {
-        0 => (s, c),
-        1 => (c, -s),
-        2 => (-s, -c),
-        _ => (-c, s),
-    }
-}
-#[inline(always)]
-fn sin_f64(x: f64) -> f64 {
-    let k = libm::floor(x * core::f64::consts::FRAC_2_PI + 0.5);
-    let r = (x - k * 1.570_796_326_734_125_6) - k * 6.077_100_506_506_192e-11;
-    let r2 = r * r;
-    let s = r * (1.0 + r2 * (-1.0 / 6.0 + r2 * (1.0 / 120.0 + r2 * (-1.0 / 5040.0 + r2 * (1.0 / 362_880.0
-        + r2 * (-1.0 / 39_916_800.0 + r2 * (1.0 / 6_227_020_800.0 + r2 * (-1.0 / 1_307_674_368_000.0))))))));
-    let c = 1.0 + r2 * (-0.5 + r2 * (1.0 / 24.0 + r2 * (-1.0 / 720.0 + r2 * (1.0 / 40320.0 + r2 * (-1.0 / 3_628_800.0
-        + r2 * (1.0 / 479_001_600.0 + r2 * (-1.0 / 87_178_291_200.0 + r2 * (1.0 / 20_922_789_888_000.0))))))));
-    match (k as i64) & 3 {
-        0 => s,
-        1 => c,
-        2 => -s,
-        _ => -c,
-    }
-}
-#[inline(always)]
-fn noise_phase(i: u32) -> f32 {
-    let mut h = i.wrapping_add(NOISE_SEED);
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x7FEB_352D);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x846C_A68B);
-    h ^= h >> 16;
-    (h >> 8) as f32 * (core::f32::consts::TAU / 16_777_216.0)
-}
-
-// ---- real FFT pair (main.rs) ----
-struct Fft {
-    tw: [(f32, f32); HALF / 2],
-    rev: [u16; HALF],
-    rt: [(f32, f32); HALF + 1],
-}
-
-impl Fft {
-    fn new() -> Self {
-        let mut f = Fft { tw: [(0.0, 0.0); HALF / 2], rev: [0; HALF], rt: [(0.0, 0.0); HALF + 1] };
-        for k in 0..HALF / 2 {
-            let a = -2.0 * core::f64::consts::PI * k as f64 / HALF as f64;
-            f.tw[k] = (libm::cos(a) as f32, libm::sin(a) as f32);
-        }
-        let bits = HALF.trailing_zeros();
-        for i in 0..HALF {
-            f.rev[i] = ((i as u32).reverse_bits() >> (32 - bits)) as u16;
-        }
-        for k in 0..=HALF {
-            let a = -2.0 * core::f64::consts::PI * k as f64 / NFFT as f64;
-            f.rt[k] = (libm::cos(a) as f32, libm::sin(a) as f32);
-        }
-        f
-    }
-
-    fn cfft(&self, re: &mut [f32; HALF], im: &mut [f32; HALF], inv: bool) {
-        for i in 0..HALF {
-            let j = self.rev[i] as usize;
-            if j > i {
-                re.swap(i, j);
-                im.swap(i, j);
-            }
-        }
-        let mut len = 2;
-        while len <= HALF {
-            let step = HALF / len;
-            for s in (0..HALF).step_by(len) {
-                for k in 0..len / 2 {
-                    let (wr, wi0) = self.tw[k * step];
-                    let wi = if inv { -wi0 } else { wi0 };
-                    let (a, b) = (s + k, s + k + len / 2);
-                    let tr = re[b] * wr - im[b] * wi;
-                    let ti = re[b] * wi + im[b] * wr;
-                    re[b] = re[a] - tr;
-                    im[b] = im[a] - ti;
-                    re[a] += tr;
-                    im[a] += ti;
-                }
-            }
-            len <<= 1;
-        }
-    }
-
-    fn rfft(&self, x: &[f32; NFFT], xr: &mut [f32; BINS], xi: &mut [f32; BINS]) {
-        let (mut zr, mut zi) = ([0.0f32; HALF], [0.0f32; HALF]);
-        for n in 0..HALF {
-            zr[n] = x[2 * n];
-            zi[n] = x[2 * n + 1];
-        }
-        self.cfft(&mut zr, &mut zi, false);
-        for k in 0..=HALF {
-            let (ar, ai) = (zr[k % HALF], zi[k % HALF]);
-            let (br, bi) = (zr[(HALF - k) % HALF], -zi[(HALF - k) % HALF]);
-            let (er, ei) = (0.5 * (ar + br), 0.5 * (ai + bi));
-            let (dr, di) = (0.5 * (ar - br), 0.5 * (ai - bi));
-            let (or_, oi) = (di, -dr);
-            let (wr, wi) = self.rt[k];
-            xr[k] = er + or_ * wr - oi * wi;
-            xi[k] = ei + or_ * wi + oi * wr;
-        }
-    }
-
-    fn irfft(&self, xr: &[f32; BINS], xi: &[f32; BINS], x: &mut [f32; NFFT]) {
-        let (mut zr, mut zi) = ([0.0f32; HALF], [0.0f32; HALF]);
-        for k in 0..HALF {
-            let (ar, ai) = (xr[k], xi[k]);
-            let (br, bi) = (xr[HALF - k], -xi[HALF - k]);
-            let (er, ei) = (0.5 * (ar + br), 0.5 * (ai + bi));
-            let (dr, di) = (0.5 * (ar - br), 0.5 * (ai - bi));
-            let (wr, wi) = (self.rt[k].0, -self.rt[k].1);
-            let (or_, oi) = (dr * wr - di * wi, dr * wi + di * wr);
-            zr[k] = er - oi;
-            zi[k] = ei + or_;
-        }
-        self.cfft(&mut zr, &mut zi, true);
-        let s = 1.0 / HALF as f32;
-        for n in 0..HALF {
-            x[2 * n] = zr[n] * s;
-            x[2 * n + 1] = zi[n] * s;
-        }
-    }
 }
 
 struct F0Net {
@@ -292,14 +140,7 @@ pub struct Engine {
     dec_ins: Vec<f32>,
     iq_scale: f32,
     iq_zp: u32,
-    hq: &'static [i8], // head projection [OUT][CH] int8, or [OUT][rank] after the low-rank head's first factor
-    hdown: Option<(&'static [i8], Vec<f32>, usize)>, // low-rank head (HEA9): first factor [rank][CH] int8, row scales, rank
-    hs: Vec<f32>,
-    hb: Vec<f32>,
-    dw: Vec<f32>,
-    dwb: Vec<f32>,
-    fft: Fft,
-    win: [f32; NFFT],
+    head: head::Head,
     scratch: Scratch,
     /// debug (webcheck): the last F0Net input map, as built
     pub f0_map: Vec<u8>,
@@ -368,26 +209,20 @@ impl Engine {
             }
             0x39414548 => {
                 let rank = u32_at(hw, 16);
-                assert!(rank % 2 == 0);
                 let so = 20 + CH * 16;
                 let qo = (so + rank * 4 + OUT * 8 + 63) / 64 * 64;
                 let po = (qo + rank * CH + 63) / 64 * 64;
                 assert_eq!(hw.len(), po + OUT * rank, "HEAD8 size");
-                (20, so + rank * 4, i8s(po, OUT * rank), Some((i8s(qo, rank * CH), fs(so, rank), rank)))
+                (20, so + rank * 4, i8s(po, OUT * rank), Some((i8s(qo, rank * CH), fs(so, rank))))
             }
             _ => panic!("HEAD8.BIN magic"),
         };
-        let mut win = [0.0f32; NFFT];
-        for (k, w) in win.iter_mut().enumerate() {
-            *w = (0.5 - 0.5 * libm::cos(2.0 * core::f64::consts::PI * k as f64 / NFFT as f64)) as f32;
-        }
         Engine {
             accel: None,
             phon: phon::Phon::parse(file("PHONW.BIN").expect("PHONW.BIN")),
             tune: pitch::TuneG::parse(file("TUNEG.BIN").expect("TUNEG.BIN")),
-            f0nets, dec, halo, zp, inv_scale: 1.0 / scale, inv_out, in_f0, dec_ins, iq_scale, iq_zp, hq, hdown,
-            dw: fs(d0, CH * 3), dwb: fs(d0 + CH * 12, CH), hs: fs(s0, OUT), hb: fs(s0 + OUT * 4, OUT),
-            fft: Fft::new(), win, scratch: Scratch::default(), f0_map: vec![], raw: vec![],
+            f0nets, dec, halo, zp, inv_scale: 1.0 / scale, inv_out, in_f0, dec_ins, iq_scale, iq_zp,
+            head: head::Head::new(&fs(d0, CH * 3), fs(d0 + CH * 12, CH), hdown, hq, fs(s0, OUT), fs(s0 + OUT * 4, OUT)), scratch: Scratch::default(), f0_map: vec![], raw: vec![],
             wf0: (0..N_PRESETS).map(|c| file(&format!("WF0P{c}.BIN")).map(native::Net::parse)).collect(),
             wdec: file("WDEC.BIN").map(native::Net::parse),
             melody: file("MELO.BIN").map(melody::Melody::parse),
@@ -593,15 +428,14 @@ impl Engine {
         out
     }
 
-    /// render, handing out the samples as they become final (after each block of FB head frames), so a player can
+    /// render, handing out the samples as they become final (after each block of head frames), so a player can
     /// start before the line is done. The same samples as render, in order.
     pub fn render_into(&mut self, p: &Prepped, emit: &mut dyn FnMut(&[i16])) {
         let t_dec = p.t;
         let t2 = 2 * (t_dec - 1) + 1;
-        let (h2, len) = (HOP / 2, (t_dec - 1) * HOP);
         // decoder output frames: the native net's, or the KPU chain's out of the AI SRAM, dequantized (DecOut.frame)
         let dec = match &p.dec {
-            Some(d) => d.clone(),
+            Some(d) => std::borrow::Cow::Borrowed(&d[..]),
             None => {
                 self.dec.run(p.h, &mut self.scratch);
                 let (wid, halo) = (self.dec.w, self.halo);
@@ -616,7 +450,7 @@ impl Engine {
                         dec[i * CH + c] = ((q - self.zp) * self.inv_scale) * self.inv_out[c];
                     }
                 }
-                dec
+                dec.into()
             }
         };
         let up = |x: &dyn Fn(usize) -> f32, t: usize| -> f32 {
@@ -624,126 +458,10 @@ impl Engine {
             let a = if t / 2 > t_dec - 2 { 1.0 } else if t % 2 == 1 { 0.5 } else { 0.0 };
             (1.0 - a) * x(i0) + a * x(i0 + 1)
         };
-        // source_frames + the harmonic source for the whole line
+        // source_frames
         let f0f: Vec<f64> = (0..t2).map(|t| libm::exp(up(&|i| p.f0e[i], t) as f64).max(50.0)).collect();
         let vf: Vec<f64> = (0..t2).map(|t| 1.0 / (1.0 + libm::exp(-(up(&|i| p.f0e[t_dec + i], t) as f64)))).collect();
-        let mut src = vec![0.0f32; len];
-        let two_pi = 2.0 * core::f64::consts::PI;
-        let (inv_h2, k_num, w_per_hz) = (1.0 / h2 as f64, 0.95 * SR as f64 / 2.0, two_pi / SR as f64);
-        let mut cum = 0.0f64;
-        for (n, sv) in src.iter_mut().enumerate() {
-            let i0 = (n / h2).min(t2 - 2);
-            let a = n as f64 * inv_h2 - i0 as f64;
-            let f0 = (1.0 - a) * f0f[i0] + a * f0f[i0 + 1];
-            let v = (1.0 - a) * vf[i0] + a * vf[i0 + 1];
-            cum += w_per_hz * f0;
-            let phi = cum - two_pi * libm::floor(cum / two_pi);
-            let k = libm::floor(k_num / f0).max(1.0);
-            let den = sin_f64(phi * 0.5);
-            let e = if den.abs() > 1e-6 { sin_f64(k * phi * 0.5) * sin_f64((k + 1.0) * phi * 0.5) / den } else { 0.0 };
-            *sv = (e * v) as f32;
-        }
-        let src_at = |j: isize| -> f32 {
-            let j = if j < 0 { -j } else if j >= len as isize { 2 * (len as isize - 1) - j } else { j } as usize;
-            src[j]
-        };
-        // head inputs per head frame: up-sampled, depthwise 3-tap (zero padded), then the int8 projection, 8 frames at a time
-        let mut acc = vec![0.0f32; len + NFFT + h2 * FB];
-        let mut hd = vec![[0.0f32; FB]; OUT];
-        let mut xt = vec![[0.0f32; FB]; CH];
-        let mut zt = vec![[0.0f32; FB]; self.hdown.as_ref().map_or(0, |h| h.2)];
-        let mut u = vec![[0.0f32; CH]; FB + 2];
-        // normalize by the summed squared window (exact at the edges), drop the HALF padding
-        let fin = |acc: &[f32], p: usize| -> i16 {
-            let tlo = if p + 1 > NFFT { (p + 1 - NFFT + h2 - 1) / h2 } else { 0 };
-            let thi = (p / h2).min(t2 - 1);
-            let mut env = 0.0f32;
-            for t in tlo..=thi {
-                let w = self.win[p - t * h2];
-                env += w * w;
-            }
-            let a = acc[p];
-            let y = if env > 1e-11 { a / env } else { a };
-            roundf(y.clamp(-1.0, 1.0) * 32767.0) as i16
-        };
-        let mut done = HALF; // acc[HALF..done] handed out
-        let mut chunk: Vec<i16> = Vec::with_capacity(FB * h2);
-        let mut t0 = 0;
-        while t0 < t2 {
-            let nf = FB.min(t2 - t0);
-            for k in 0..FB + 2 {
-                let t = t0 as isize - 1 + k as isize;
-                for c in 0..CH {
-                    u[k][c] = if t >= 0 && (t as usize) < t2 { up(&|i| dec[i * CH + c], t as usize) } else { 0.0 };
-                }
-            }
-            for f in 0..FB {
-                for c in 0..CH {
-                    xt[c][f] = if f < nf { u[f][c] * self.dw[c * 3] + u[f + 1][c] * self.dw[c * 3 + 1] + u[f + 2][c] * self.dw[c * 3 + 2] + self.dwb[c] } else { 0.0 };
-                }
-            }
-            // low-rank head: its first factor (row-scaled, no bias) into zt, which the projection then reads
-            let (px, pk) = match &self.hdown {
-                Some((dq, ds, rank)) => {
-                    for o in (0..*rank).step_by(2) {
-                        let (mut a, mut b) = ([0.0f32; 8], [0.0f32; 8]);
-                        pitch::dot2x8_i8(xt.as_ptr() as *const f32, 32, dq[o * CH..].as_ptr(), dq[(o + 1) * CH..].as_ptr(), 1, CH, &mut a, &mut b);
-                        zt[o] = core::array::from_fn(|f| a[f] * ds[o]);
-                        zt[o + 1] = core::array::from_fn(|f| b[f] * ds[o + 1]);
-                    }
-                    (zt.as_ptr(), *rank)
-                }
-                None => (xt.as_ptr(), CH),
-            };
-            for o in (0..OUT).step_by(2) {
-                let (mut a, mut b) = ([0.0f32; 8], [0.0f32; 8]);
-                pitch::dot2x8_i8(px as *const f32, 32, self.hq[o * pk..].as_ptr(), self.hq[(o + 1) * pk..].as_ptr(), 1, pk, &mut a, &mut b);
-                let (s0, s1, c0, c1) = (self.hs[o], self.hs[o + 1], self.hb[o], self.hb[o + 1]);
-                hd[o] = core::array::from_fn(|f| a[f] * s0 + c0);
-                hd[o + 1] = core::array::from_fn(|f| b[f] * s1 + c1);
-            }
-            for f in 0..nf {
-                let t = t0 + f;
-                let mut x = [0.0f32; NFFT];
-                let base = (t * h2) as isize - HALF as isize;
-                for (k, v) in x.iter_mut().enumerate() {
-                    *v = src_at(base + k as isize) * self.win[k];
-                }
-                let (mut sr, mut si) = ([0.0f32; BINS], [0.0f32; BINS]);
-                self.fft.rfft(&x, &mut sr, &mut si);
-                let (mut yr, mut yi) = ([0.0f32; BINS], [0.0f32; BINS]);
-                for b in 0..BINS {
-                    let m = exp_fast(hd[b][f].min(8.0));
-                    let (cr, ci) = (hd[BINS + b][f], hd[2 * BINS + b][f]);
-                    let nrm = fsqrt(cr * cr + ci * ci).max(1e-6);
-                    let a = 1.0 / (1.0 + exp_fast(-hd[3 * BINS + b][f]));
-                    let mag = fsqrt(sr[b] * sr[b] + si[b] * si[b]);
-                    let hh = ((1.0 - a) * (mag / (mag + 1.0))).clamp(1e-4, 1.0 - 1e-4);
-                    let (sh, sn) = (fsqrt(hh), fsqrt(1.0 - hh));
-                    let inv = 1.0 / mag.max(1e-6);
-                    let (pr, pi) = (sr[b] * inv, si[b] * inv);
-                    let (rr, ri) = (cr / nrm, ci / nrm);
-                    let (hr, hi) = (rr * pr - ri * pi, rr * pi + ri * pr);
-                    let (us, uc) = sincos_fast(noise_phase((t * BINS + b) as u32));
-                    yr[b] = m * (sh * hr + sn * uc);
-                    yi[b] = m * (sh * hi + sn * us);
-                }
-                let mut yb = [0.0f32; NFFT];
-                self.fft.irfft(&yr, &yi, &mut yb);
-                for n in 0..NFFT {
-                    acc[t * h2 + n] += yb[n] * self.win[n];
-                }
-            }
-            t0 += FB;
-            // frames >= t0 add only at acc[t0 * h2..]: everything before is final
-            let upto = if t0 >= t2 { HALF + len } else { (t0 * h2).min(HALF + len) };
-            if upto > done {
-                chunk.clear();
-                chunk.extend((done..upto).map(|p| fin(&acc, p)));
-                emit(&chunk);
-                done = upto;
-            }
-        }
+        kern::get().render(&self.head, &head::Line { dec: &dec, f0: &f0f, vf: &vf }, emit);
     }
 }
 

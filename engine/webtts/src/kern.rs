@@ -10,6 +10,7 @@
 //! against the portable kernels' output) and for speed. Versions that only reorder the arithmetic the same way as the
 //! portable one are bit-exact; FMA or reassociation changes the last bits (the bench reports how much).
 
+use crate::head;
 use std::sync::OnceLock;
 
 /// y_q[k] += a[q] * w[k] for the 4 frames q of a dense layer's 4-frame pass (all slices w.len() long).
@@ -214,11 +215,19 @@ pub struct Kernels {
     pub name: &'static str,
     pub axpy4: Axpy4,
     pub conv: Option<Conv>,
+    render: head::Render,
+}
+
+impl Kernels {
+    pub fn render(&self, h: &head::Head, line: &head::Line, emit: &mut dyn FnMut(&[i16])) {
+        // pick() checked for the features it uses
+        unsafe { (self.render)(h, line, emit) }
+    }
 }
 
 fn pick() -> Kernels {
     let want = std::env::var("GLADOS_KERNEL").unwrap_or_default();
-    let portable = Kernels { name: "portable", axpy4: axpy4_portable, conv: None };
+    let portable = Kernels { name: "portable", axpy4: axpy4_portable, conv: None, render: head::render_portable };
     if want == "portable" {
         return portable;
     }
@@ -228,13 +237,13 @@ fn pick() -> Kernels {
         let avx = std::arch::is_x86_feature_detected!("avx");
         let avx512 = avx2 && std::arch::is_x86_feature_detected!("avx512f");
         if avx512 && (want.is_empty() || want == "avx512") {
-            return Kernels { name: "avx512", axpy4: axpy4_avx2, conv: Some(avx512::CONV) };
+            return Kernels { name: "avx512", axpy4: axpy4_avx2, conv: Some(avx512::CONV), render: head::render_avx512 };
         }
         if avx2 && (want.is_empty() || want == "avx2" || want == "avx512") {
-            return Kernels { name: "avx2+fma", axpy4: axpy4_avx2, conv: None };
+            return Kernels { name: "avx2+fma", axpy4: axpy4_avx2, conv: None, render: head::render_avx2 };
         }
         if avx && (want.is_empty() || want == "avx" || want == "avx2" || want == "avx512") {
-            return Kernels { name: "avx", axpy4: axpy4_avx, conv: None };
+            return Kernels { name: "avx", axpy4: axpy4_avx, conv: None, render: head::render_avx };
         }
     }
     portable
