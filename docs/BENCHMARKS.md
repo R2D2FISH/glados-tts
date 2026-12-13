@@ -6,18 +6,23 @@ takes 0.5 s to synthesize. **First audio** is the time from a request to its fir
 ## Linux, x86-64: the Wyoming server (`glados-bench`)
 
 Machine: Intel Xeon E5-1680 v2 (Ivy Bridge, 2013; AVX, no AVX2/FMA), one core per request. Bench set: 15 lines,
-87.1 s of audio, cycling through the five presets; best of 3 passes. Measured 2026-12-11 while other jobs ran on the
+87.1 s of audio, cycling through the five presets; best of 3-4 passes. Measured 2026-12-13 while other jobs ran on the
 machine (run-to-run spread about ±10%).
 
 | Build | Kernel picked at run time | Real time | First audio (median) | vs reference |
 |---|---|---|---|---|
-| release binary (static musl, portable) | avx | 5.4% | 303 ms | bit-exact |
-| `./build.sh` (`--cpu native`, glibc) | avx | 4.4% | 268 ms | bit-exact |
+| `--cpu portable` (glibc) | avx | 3.0% | 181 ms | bit-exact |
+| `./build.sh` (`--cpu native`, glibc) | avx | 2.9% | 176 ms | bit-exact |
 
-`./build.sh --pgo` gains about 2% more (4.15% against 4.24% in an earlier run).
+Before the AVX `Conv` kernels and the batched head (2026-12-11): 5.4% and 303 ms for the static musl release binary,
+4.4% and 268 ms for the native build. `./build.sh --pgo` no longer gains anything measurable.
 
-Where the time goes (native build): decoder 2.8%, head + iSTFT ("render") 1.0%, PhonemeNet + maps 0.3%, melody 0.14%,
-F0Net 0.13%, TuneGRU 0.10%, G2P 0.01%.
+Where the time goes (native build): decoder 1.8%, head + iSTFT ("render") 0.36%, PhonemeNet + maps 0.36%, melody
+0.17%, TuneGRU 0.12%, F0Net 0.07%, G2P 0.01%.
+
+The AVX version of the decoder's `Conv` kernels blocks 6 frames x 16 output channels in 12 of the 16 ymm registers
+(4 x 24 measured the same; 5 x 16, 4 x 16 and 3 x 32 were slower). It multiplies and adds separately in input-channel
+order, as the portable loop does, so it stays bit-exact.
 
 "vs reference" compares against the audio of a portable build with the portable kernels (`build.sh --golden`): every
 build and kernel has to stay above 40 dB SNR, and the ones listed as bit-exact give identical samples.

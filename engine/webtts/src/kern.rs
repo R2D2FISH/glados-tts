@@ -211,6 +211,121 @@ mod avx512 {
     }
 }
 
+/// AVX (no FMA, no AVX2): PR #23's register-blocked dense layer in 256-bit vectors. A block of NF frames x 16 output
+/// channels (2 ymm each) stays in registers over all the input channels; within a pack_dense tile the 16-column chunks
+/// are walked in turn. Each output adds y + x * w in input-channel order with a separate multiply and add, exactly as
+/// the portable loop does, so it stays bit-exact.
+#[cfg(target_arch = "x86_64")]
+mod avx {
+    use super::{Conv, TILE, VEC};
+    use std::arch::x86_64::*;
+
+    pub const CONV: Conv = Conv { dense, muladd, muladd3, leaky };
+    const FRAMES: usize = 6;
+    const V: usize = 8;
+    const CH: usize = 2 * V;
+
+    #[inline(always)]
+    unsafe fn lanes(n: usize) -> __m256i {
+        let i = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        // lanes < n: compare in two halves (AVX1 has no 256-bit integer compare)
+        let nn = _mm_set1_epi32(n as i32);
+        let lo = _mm_cmplt_epi32(_mm256_castsi256_si128(i), nn);
+        let hi = _mm_cmplt_epi32(_mm256_extractf128_si256(i, 1), nn);
+        _mm256_insertf128_si256(_mm256_castsi128_si256(lo), hi, 1)
+    }
+
+    /// NF frames x NV vectors of output channels; the last vector has `nlast` valid lanes. `ws` is the packed row stride.
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn chunk<const NF: usize, const NV: usize>(y: *mut f32, x: *const f32, w: *const f32, ci: usize, co: usize, ws: usize, nlast: usize) {
+        let m = lanes(nlast);
+        let full = nlast == V;
+        let mut acc = [[_mm256_setzero_ps(); NV]; NF];
+        for f in 0..NF {
+            for v in 0..NV {
+                let p = y.add(f * co + v * V);
+                acc[f][v] = if v + 1 == NV && !full { _mm256_maskload_ps(p, m) } else { _mm256_loadu_ps(p) };
+            }
+        }
+        for i in 0..ci {
+            let mut wr = [_mm256_setzero_ps(); NV];
+            for v in 0..NV {
+                wr[v] = _mm256_loadu_ps(w.add(i * ws + v * V));
+            }
+            for f in 0..NF {
+                let a = _mm256_broadcast_ss(&*x.add(f * ci + i));
+                for v in 0..NV {
+                    acc[f][v] = _mm256_add_ps(acc[f][v], _mm256_mul_ps(a, wr[v]));
+                }
+            }
+        }
+        for f in 0..NF {
+            for v in 0..NV {
+                let p = y.add(f * co + v * V);
+                if v + 1 == NV && !full { _mm256_maskstore_ps(p, m, acc[f][v]) } else { _mm256_storeu_ps(p, acc[f][v]) }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx")]
+    unsafe fn frames<const NF: usize>(y: *mut f32, x: *const f32, w: *const f32, ci: usize, co: usize) {
+        for c0 in (0..co).step_by(TILE) {
+            let n = TILE.min(co - c0);
+            let ws = n.next_multiple_of(VEC);
+            let wt = w.add(c0 * ci);
+            for cc in (0..n).step_by(CH) {
+                let m = CH.min(n - cc);
+                let (y, w) = (y.add(c0 + cc), wt.add(cc));
+                if m > V {
+                    chunk::<NF, 2>(y, x, w, ci, co, ws, m - V)
+                } else {
+                    chunk::<NF, 1>(y, x, w, ci, co, ws, m)
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx")]
+    unsafe fn dense(y: &mut [f32], x: &[f32], w: &[f32], ci: usize, co: usize) {
+        let n = x.len() / ci;
+        for f in (0..n).step_by(FRAMES) {
+            let (y, x, w) = (y.as_mut_ptr().add(f * co), x.as_ptr().add(f * ci), w.as_ptr());
+            match n - f {
+                1 => frames::<1>(y, x, w, ci, co),
+                2 => frames::<2>(y, x, w, ci, co),
+                3 => frames::<3>(y, x, w, ci, co),
+                4 => frames::<4>(y, x, w, ci, co),
+                5 => frames::<5>(y, x, w, ci, co),
+                _ => frames::<FRAMES>(y, x, w, ci, co),
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx")]
+    unsafe fn muladd(y: &mut [f32], x: &[f32], w: &[f32]) {
+        for ((y, &x), &w) in y.iter_mut().zip(x).zip(w) {
+            *y += x * w;
+        }
+    }
+
+    #[target_feature(enable = "avx")]
+    unsafe fn muladd3(y: &mut [f32], x: [&[f32]; 3], w: [&[f32]; 3]) {
+        let n = y.len();
+        let ([x0, x1, x2], [w0, w1, w2]) = (x.map(|s| &s[..n]), w.map(|s| &s[..n]));
+        for k in 0..n {
+            y[k] = ((y[k] + x0[k] * w0[k]) + x1[k] * w1[k]) + x2[k] * w2[k];
+        }
+    }
+
+    #[target_feature(enable = "avx")]
+    unsafe fn leaky(y: &mut [f32]) {
+        for v in y {
+            *v = if *v < 0.0 { *v * 0.1 } else { *v };
+        }
+    }
+}
+
 pub struct Kernels {
     pub name: &'static str,
     pub axpy4: Axpy4,
@@ -243,7 +358,7 @@ fn pick() -> Kernels {
             return Kernels { name: "avx2+fma", axpy4: axpy4_avx2, conv: None, render: head::render_avx2 };
         }
         if avx && (want.is_empty() || want == "avx" || want == "avx2" || want == "avx512") {
-            return Kernels { name: "avx", axpy4: axpy4_avx, conv: None, render: head::render_avx };
+            return Kernels { name: "avx", axpy4: axpy4_avx, conv: Some(avx::CONV), render: head::render_avx };
         }
     }
     portable
