@@ -22,7 +22,9 @@ Where the time goes (native build): decoder 1.8%, head + iSTFT ("render") 0.36%,
 
 The AVX version of the decoder's `Conv` kernels blocks 6 frames x 16 output channels in 12 of the 16 ymm registers
 (4 x 24 measured the same; 5 x 16, 4 x 16 and 3 x 32 were slower). It multiplies and adds separately in input-channel
-order, as the portable loop does, so it stays bit-exact.
+order, as the portable loop does, so it stays bit-exact. The `avx2+fma` kernel set uses the same blocks with fused
+multiply-adds: 49.9 dB minimum SNR under qemu's Haswell emulation, not yet timed on real AVX2 hardware (the 9950X
+numbers below predate it).
 
 "vs reference" compares against the audio of a portable build with the portable kernels (`build.sh --golden`): every
 build and kernel has to stay above 40 dB SNR, and the ones listed as bit-exact give identical samples.
