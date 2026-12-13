@@ -1,7 +1,8 @@
 //! The web target's own conv backend (glados-tts tools/k210/web_export.py, WNT2 files): F0Net and the decoder as
 //! chains of 1-D time convs run directly over time in f32 (no KPU folding, halo or uint8 maps), f16 weights in the
 //! file. Activations are time-major [T][C]; a dense layer accumulates 4 frames per pass over its weights, vectorized
-//! over the output channels.
+//! over the output channels. On machines with whole-layer kernels (kern.rs, `Conv`) the dense weights are packed for
+//! them at load and the layers run there instead.
 
 fn u32_at(b: &[u8], o: usize) -> usize {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize
@@ -41,6 +42,7 @@ struct Layer {
     fq: Option<(f32, f32)>,
     bias: Vec<f32>,
     w: Vec<f32>, // dense: [k][ci][co] (output channels innermost); depthwise: [k][co]
+    conv: Option<crate::kern::Conv>, // this machine's whole-layer kernels: a dense w is then [k] kern::pack_dense blocks
 }
 
 pub struct Net {
@@ -91,7 +93,11 @@ impl Net {
                     }
                 }
             }
-            layers.push(Layer { depthwise: dw, k, ci, co, leaky: act == 1, fq, bias, w });
+            let conv = crate::kern::get().conv;
+            if conv.is_some() && !dw {
+                w = w.chunks_exact(ci * co).flat_map(|tap| crate::kern::pack_dense(tap, ci, co)).collect();
+            }
+            layers.push(Layer { depthwise: dw, k, ci, co, leaky: act == 1, fq, bias, w, conv });
         }
         Net { layers, c_in, c_out, fq_in }
     }
@@ -114,6 +120,38 @@ impl Net {
 }
 
 impl Layer {
+    /// run's convolution on this machine's whole-layer kernels: y starts as the bias.
+    fn run_conv(&self, conv: &crate::kern::Conv, x: &[f32], t: usize, y: &mut [f32]) {
+        let (k, ci, co) = (self.k, self.ci, self.co);
+        let p = k / 2;
+        // the output frames whose tap j falls inside the input: f + j - p in 0..t
+        let span = |j: usize| (p.saturating_sub(j).min(t), (t + p).saturating_sub(j).min(t));
+        if !self.depthwise {
+            let n = crate::kern::packed_len(ci, co);
+            for j in 0..k {
+                let (a, b) = span(j);
+                if a < b {
+                    conv.dense(&mut y[a * co..b * co], &x[(a + j - p) * ci..(b + j - p) * ci], &self.w[j * n..(j + 1) * n], ci, co);
+                }
+            }
+            return;
+        }
+        let w = |j: usize| &self.w[j * co..(j + 1) * co];
+        for (f, out) in y.chunks_exact_mut(co).enumerate() {
+            let xr = |j: usize| &x[(f + j - p) * ci..(f + j - p + 1) * ci];
+            if k == 3 && f >= 1 && f + 1 < t {
+                conv.muladd3(out, [xr(0), xr(1), xr(2)], [w(0), w(1), w(2)]);
+                continue;
+            }
+            for j in 0..k {
+                let (a, b) = span(j);
+                if (a..b).contains(&f) {
+                    conv.muladd(out, xr(j), w(j));
+                }
+            }
+        }
+    }
+
     fn run(&self, x: &[f32], t: usize) -> Vec<f32> {
         let (k, ci, co) = (self.k, self.ci, self.co);
         let p = k / 2;
@@ -121,7 +159,9 @@ impl Layer {
         for f in 0..t {
             y[f * co..(f + 1) * co].copy_from_slice(&self.bias);
         }
-        if self.depthwise {
+        if let Some(conv) = &self.conv {
+            self.run_conv(conv, x, t, &mut y);
+        } else if self.depthwise {
             for f in 0..t {
                 let out = &mut y[f * co..(f + 1) * co];
                 for j in 0..k {
@@ -184,7 +224,9 @@ impl Layer {
                 f0 += 4;
             }
         }
-        if self.leaky || self.fq.is_some() {
+        if let (Some(conv), true, None) = (&self.conv, self.leaky, self.fq) {
+            conv.leaky(&mut y);
+        } else if self.leaky || self.fq.is_some() {
             for v in y.iter_mut() {
                 if self.leaky && *v < 0.0 {
                     *v *= 0.1;
@@ -195,5 +237,39 @@ impl Layer {
             }
         }
         y
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The whole-layer kernels against the portable loops, over the shapes where their edges are: partial tiles and
+    /// vectors, every frame remainder, and lines shorter than the filter.
+    #[test]
+    fn conv_kernels_match_portable() {
+        let Some(conv) = crate::kern::get().conv else { return };
+        let mut s = 1u32;
+        let mut rnd = |n: usize| -> Vec<f32> {
+            let mut next = || {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (s >> 8) as f32 / (1 << 23) as f32 - 1.0
+            };
+            (0..n).map(|_| next()).collect()
+        };
+        for (depthwise, ci, co) in [(false, 5, 3), (false, 7, 16), (false, 3, 47), (false, 9, 48), (false, 4, 49), (false, 6, 81), (false, 2, 112), (true, 37, 37)] {
+            for k in [1, 3, 5] {
+                let w = rnd(k * co * if depthwise { 1 } else { ci });
+                let packed = if depthwise { w.clone() } else { w.chunks_exact(ci * co).flat_map(|tap| crate::kern::pack_dense(tap, ci, co)).collect() };
+                let layer = |w, conv| Layer { depthwise, k, ci, co, leaky: true, fq: None, bias: vec![0.1; co], w, conv };
+                let (a, b) = (layer(w, None), layer(packed, Some(conv)));
+                for t in 1..=19 {
+                    let x = rnd(t * ci);
+                    for (i, (p, q)) in a.run(&x, t).iter().zip(b.run(&x, t)).enumerate() {
+                        assert!((p - q).abs() < 1e-5, "depthwise {depthwise} k {k} ci {ci} co {co} t {t} at {i}: {p} vs {q}");
+                    }
+                }
+            }
+        }
     }
 }

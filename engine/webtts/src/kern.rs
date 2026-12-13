@@ -2,7 +2,7 @@
 //!
 //! native.rs (F0Net, the decoder: most of the CPU time) calls these instead of looping itself. Each kernel has a
 //! portable version, which is the reference, and may have versions for particular instruction sets, chosen at run time
-//! by CPU feature detection (so one binary runs everywhere). `GLADOS_KERNEL=portable|avx|avx2` forces a choice (the
+//! by CPU feature detection (so one binary runs everywhere). `GLADOS_KERNEL=portable|avx|avx2|avx512` forces a choice (the
 //! bench uses it to make the golden reference).
 //!
 //! Adding a version for a machine (optimize/PROMPT.md walks an agent through it): write it here behind the right
@@ -49,14 +49,176 @@ unsafe fn axpy4_avx2(y0: &mut [f32], y1: &mut [f32], y2: &mut [f32], y3: &mut [f
     axpy4_body!(y0, y1, y2, y3, a, w, |y: f32, a: f32, w: f32| a.mul_add(w, y))
 }
 
+/// Whole-layer kernels, for instruction sets where axpy4's one weight row at a time leaves too much speed behind (it
+/// loads and stores every accumulator once per input channel). native.rs uses them in place of its own loops when a
+/// machine has them, and then keeps its dense weights packed in tiles (`pack_dense`).
+#[derive(Clone, Copy)]
+pub struct Conv {
+    /// y[f] += x[f] * W for one tap of a dense layer: y [n][co], x [n][ci], W from pack_dense.
+    dense: unsafe fn(y: &mut [f32], x: &[f32], w: &[f32], ci: usize, co: usize),
+    /// y += x * w, elementwise.
+    muladd: unsafe fn(y: &mut [f32], x: &[f32], w: &[f32]),
+    /// y += x0 * w0 + x1 * w1 + x2 * w2, elementwise, added in that order (a 3-tap depthwise frame).
+    muladd3: unsafe fn(y: &mut [f32], x: [&[f32]; 3], w: [&[f32]; 3]),
+    /// Leaky ReLU, slope 0.1.
+    leaky: unsafe fn(&mut [f32]),
+}
+
+/// Floats per vector, and output channels per tile, of the packed dense weights.
+const VEC: usize = 16;
+const TILE: usize = 3 * VEC;
+
+/// Floats one tap's packed weights take.
+pub fn packed_len(ci: usize, co: usize) -> usize {
+    ci * co.next_multiple_of(VEC)
+}
+
+/// One tap's dense weights, [ci][co] -> tiles of up to TILE output channels, each [ci][width]: a tile is read front to
+/// back. The last tile is as wide as the channels left, rounded up to whole vectors and zero padded.
+pub fn pack_dense(w: &[f32], ci: usize, co: usize) -> Vec<f32> {
+    assert_eq!(w.len(), ci * co);
+    let mut out = Vec::with_capacity(packed_len(ci, co));
+    for c0 in (0..co).step_by(TILE) {
+        let n = TILE.min(co - c0);
+        for row in w.chunks_exact(co) {
+            out.extend_from_slice(&row[c0..c0 + n]);
+            out.resize(out.len() + n.next_multiple_of(VEC) - n, 0.0);
+        }
+    }
+    out
+}
+
+impl Conv {
+    // the kernels only use features pick() checked for; the asserts are what their pointer arithmetic relies on
+    pub fn dense(&self, y: &mut [f32], x: &[f32], w: &[f32], ci: usize, co: usize) {
+        assert!(ci > 0 && co > 0 && x.len() % ci == 0 && y.len() == x.len() / ci * co && w.len() == packed_len(ci, co));
+        unsafe { (self.dense)(y, x, w, ci, co) }
+    }
+    pub fn muladd(&self, y: &mut [f32], x: &[f32], w: &[f32]) {
+        assert!(x.len() == y.len() && w.len() == y.len());
+        unsafe { (self.muladd)(y, x, w) }
+    }
+    pub fn muladd3(&self, y: &mut [f32], x: [&[f32]; 3], w: [&[f32]; 3]) {
+        assert!(x.iter().chain(&w).all(|s| s.len() == y.len()));
+        unsafe { (self.muladd3)(y, x, w) }
+    }
+    pub fn leaky(&self, y: &mut [f32]) {
+        unsafe { (self.leaky)(y) }
+    }
+}
+
+/// AVX-512F: the dense layer as a register-blocked matrix product. A tile of 8 frames x 48 output channels stays in 24
+/// registers over all the input channels (3 more hold the weights, 1 the input). Each output still adds its terms in
+/// input-channel order with fused multiply-adds, so the arithmetic is the AVX2+FMA version's.
+#[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use super::{Conv, TILE, VEC};
+    use std::arch::x86_64::*;
+
+    pub const CONV: Conv = Conv { dense, muladd, muladd3, leaky };
+    const FRAMES: usize = 8;
+
+    /// The lanes of the last vector of n > 0 floats.
+    #[inline(always)]
+    fn tail(n: usize) -> __mmask16 {
+        0xffff >> (VEC - 1 - (n - 1) % VEC)
+    }
+
+    /// NF frames by NV vectors of output channels; `last` masks the last vector.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn tile<const NF: usize, const NV: usize>(y: *mut f32, x: *const f32, w: *const f32, ci: usize, co: usize, last: __mmask16) {
+        let mask = |v: usize| if v + 1 == NV { last } else { 0xffff };
+        let mut acc = [[_mm512_setzero_ps(); NV]; NF];
+        for f in 0..NF {
+            for v in 0..NV {
+                acc[f][v] = _mm512_maskz_loadu_ps(mask(v), y.add(f * co + v * VEC));
+            }
+        }
+        for i in 0..ci {
+            let mut wr = [_mm512_setzero_ps(); NV];
+            for v in 0..NV {
+                wr[v] = _mm512_loadu_ps(w.add((i * NV + v) * VEC));
+            }
+            for f in 0..NF {
+                let a = _mm512_set1_ps(*x.add(f * ci + i));
+                for v in 0..NV {
+                    acc[f][v] = _mm512_fmadd_ps(a, wr[v], acc[f][v]);
+                }
+            }
+        }
+        for f in 0..NF {
+            for v in 0..NV {
+                _mm512_mask_storeu_ps(y.add(f * co + v * VEC), mask(v), acc[f][v]);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    unsafe fn frames<const NF: usize>(y: *mut f32, x: *const f32, w: *const f32, ci: usize, co: usize) {
+        for c0 in (0..co).step_by(TILE) {
+            let n = TILE.min(co - c0);
+            let (y, w) = (y.add(c0), w.add(c0 * ci));
+            match n.div_ceil(VEC) {
+                3 => tile::<NF, 3>(y, x, w, ci, co, tail(n)),
+                2 => tile::<NF, 2>(y, x, w, ci, co, tail(n)),
+                _ => tile::<NF, 1>(y, x, w, ci, co, tail(n)),
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    unsafe fn dense(y: &mut [f32], x: &[f32], w: &[f32], ci: usize, co: usize) {
+        let n = x.len() / ci;
+        for f in (0..n).step_by(FRAMES) {
+            let (y, x, w) = (y.as_mut_ptr().add(f * co), x.as_ptr().add(f * ci), w.as_ptr());
+            match n - f {
+                1 => frames::<1>(y, x, w, ci, co),
+                2 => frames::<2>(y, x, w, ci, co),
+                3 => frames::<3>(y, x, w, ci, co),
+                4 => frames::<4>(y, x, w, ci, co),
+                5 => frames::<5>(y, x, w, ci, co),
+                6 => frames::<6>(y, x, w, ci, co),
+                7 => frames::<7>(y, x, w, ci, co),
+                _ => frames::<FRAMES>(y, x, w, ci, co),
+            }
+        }
+    }
+
+    // elementwise: plain loops, which the compiler vectorizes (512 bits wide when the build's target CPU prefers it)
+    #[target_feature(enable = "avx512f")]
+    unsafe fn muladd(y: &mut [f32], x: &[f32], w: &[f32]) {
+        for ((y, &x), &w) in y.iter_mut().zip(x).zip(w) {
+            *y = x.mul_add(w, *y);
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    unsafe fn muladd3(y: &mut [f32], x: [&[f32]; 3], w: [&[f32]; 3]) {
+        let n = y.len();
+        let ([x0, x1, x2], [w0, w1, w2]) = (x.map(|s| &s[..n]), w.map(|s| &s[..n]));
+        for k in 0..n {
+            y[k] = x2[k].mul_add(w2[k], x1[k].mul_add(w1[k], x0[k].mul_add(w0[k], y[k])));
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    unsafe fn leaky(y: &mut [f32]) {
+        for v in y {
+            *v = if *v < 0.0 { *v * 0.1 } else { *v };
+        }
+    }
+}
+
 pub struct Kernels {
     pub name: &'static str,
     pub axpy4: Axpy4,
+    pub conv: Option<Conv>,
 }
 
 fn pick() -> Kernels {
     let want = std::env::var("GLADOS_KERNEL").unwrap_or_default();
-    let portable = Kernels { name: "portable", axpy4: axpy4_portable };
+    let portable = Kernels { name: "portable", axpy4: axpy4_portable, conv: None };
     if want == "portable" {
         return portable;
     }
@@ -64,11 +226,15 @@ fn pick() -> Kernels {
     {
         let avx2 = std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
         let avx = std::arch::is_x86_feature_detected!("avx");
-        if avx2 && (want.is_empty() || want == "avx2") {
-            return Kernels { name: "avx2+fma", axpy4: axpy4_avx2 };
+        let avx512 = avx2 && std::arch::is_x86_feature_detected!("avx512f");
+        if avx512 && (want.is_empty() || want == "avx512") {
+            return Kernels { name: "avx512", axpy4: axpy4_avx2, conv: Some(avx512::CONV) };
         }
-        if avx && (want.is_empty() || want == "avx" || want == "avx2") {
-            return Kernels { name: "avx", axpy4: axpy4_avx };
+        if avx2 && (want.is_empty() || want == "avx2" || want == "avx512") {
+            return Kernels { name: "avx2+fma", axpy4: axpy4_avx2, conv: None };
+        }
+        if avx && (want.is_empty() || want == "avx" || want == "avx2" || want == "avx512") {
+            return Kernels { name: "avx", axpy4: axpy4_avx, conv: None };
         }
     }
     portable

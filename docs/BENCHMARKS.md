@@ -24,7 +24,25 @@ build and kernel has to stay above 40 dB SNR, and the ones listed as bit-exact g
 
 The AVX2+FMA kernel (picked on CPUs from Haswell, 2013, on) can't run on this Xeon. Its accuracy was checked on the
 release binary under qemu's AVX2 emulation: 49.4 dB minimum SNR over the 15 lines. Fused multiply-add rounds
-differently, so it isn't bit-exact. Its speed on real AVX2 hardware hasn't been measured yet.
+differently, so it isn't bit-exact.
+
+### AVX2 and AVX-512 on a Ryzen 9 9950X
+
+Machine: AMD Ryzen 9 9950X (Zen 5, 2024), Linux 7.3, Rust 1.100.1, otherwise idle. The same bench set, best of 5 passes,
+one thread; the kernels forced with `GLADOS_KERNEL`. Measured 2026-12-13.
+
+| Build | Kernel | Real time | of which decoder | First audio (median) | vs reference (min SNR) |
+|---|---|---|---|---|---|
+| `--cpu portable` (glibc) | avx | 1.53% | 0.93% | 87 ms | bit-exact |
+| `--cpu portable` (glibc) | avx2+fma | 1.50% | 0.91% | 90 ms | 49.4 dB |
+| `--cpu portable` (glibc) | **avx512** | **0.73%** | 0.16% | 45 ms | 49.9 dB |
+| `--cpu native` | avx | 1.06% | 0.57% | 60 ms | bit-exact |
+| `--cpu native` | avx2+fma | 1.02% | 0.54% | 58 ms | 49.4 dB |
+| `--cpu native` | **avx512** | **0.61%** | 0.15% | 38 ms | 49.9 dB |
+
+The AVX-512 version runs whole layers as a register-blocked matrix product over repacked weights (`Conv` in
+`engine/webtts/src/kern.rs`) and needs only `avx512f`. The head and iSTFT ("render") are now the largest stage, 0.29% of
+real time on the native build.
 
 ## Apple silicon: the macOS system voice and CLI (`engine/apple`)
 

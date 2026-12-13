@@ -28,7 +28,7 @@ finished.
 ### 1. Install
 
 **Prebuilt (Linux, x86-64 or arm64).** Static binaries with the voice built in. They run on any distribution, and on
-x86-64 they pick AVX or AVX2 code at start-up when the CPU has it.
+x86-64 they pick AVX, AVX2 or AVX-512 code at start-up when the CPU has it.
 
 ```console
 curl -LO https://github.com/R2D2FISH/glados-tts/releases/download/v2.0.0-preview.1/glados-wyoming-x86_64-linux   # or ...-aarch64-linux
