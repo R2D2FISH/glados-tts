@@ -1,4 +1,4 @@
-//! PhonemeNet for webtts on x86: a copy of ttsrun's phon.rs (the board's, shared with pitchsim) with the same
+//! PhonemeNet for webtts on x86 and aarch64: a copy of ttsrun's phon.rs (the board's, shared with pitchsim) with the same
 //! arithmetic laid out for vectors. phon.rs stays the reference: the portable kernel set runs it, and the golden
 //! reference comes from that. Everything here gives the same bits.
 //!
@@ -255,6 +255,56 @@ mod avx {
     }
 }
 
+/// block and recur in NEON (vmulq + vaddq, never the fused vfmaq): the same operations in the same order.
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::{H, LP};
+    use std::arch::aarch64::*;
+
+    #[inline]
+    pub unsafe fn block(x: &[f32], ic: usize, w: &[f32], k: usize, f: usize) -> [[f32; 8]; 8] {
+        let mut acc = [[vdupq_n_f32(0.0); 2]; 8];
+        for j in 0..k {
+            let col = f + j + 1 - k / 2;
+            assert!((ic - 1) * LP + col + 8 <= x.len() && (j + 1) * ic * 8 <= w.len());
+            let (xp, wp) = (x.as_ptr().add(col), w.as_ptr().add(j * ic * 8));
+            for i in 0..ic {
+                let (x0, x1) = (vld1q_f32(xp.add(i * LP)), vld1q_f32(xp.add(i * LP + 4)));
+                for r in 0..8 {
+                    let wr = vld1q_dup_f32(wp.add(i * 8 + r));
+                    acc[r][0] = vaddq_f32(acc[r][0], vmulq_f32(wr, x0));
+                    acc[r][1] = vaddq_f32(acc[r][1], vmulq_f32(wr, x1));
+                }
+            }
+        }
+        core::mem::transmute(acc)
+    }
+
+    #[inline]
+    pub unsafe fn recur(wt: &[f32], h: &[f32; H]) -> [f32; 4 * H] {
+        assert!(wt.len() >= H * 4 * H);
+        let mut out = [0.0f32; 4 * H];
+        for g0 in (0..4 * H).step_by(64) {
+            let mut acc = [vdupq_n_f32(0.0); 16];
+            for (k, &hk) in h.iter().enumerate() {
+                let (hv, row) = (vdupq_n_f32(hk), wt.as_ptr().add(k * 4 * H + g0));
+                for v in 0..16 {
+                    acc[v] = vaddq_f32(acc[v], vmulq_f32(vld1q_f32(row.add(v * 4)), hv));
+                }
+            }
+            for v in 0..16 {
+                vst1q_f32(out.as_mut_ptr().add(g0 + v * 4), acc[v]);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn run_neon(p: &PhonX, bf: &mut Bufs, tok: &[u16], cl: usize, dur: &mut [u32], fb: &mut [f32]) {
+    run_body(|x, ic, w, k, f| unsafe { neon::block(x, ic, w, k, f) }, |wt, h| unsafe { neon::recur(wt, h) }, p, bf, tok, cl, dur, fb)
+}
+
 #[inline(always)]
 fn sigmoid(a: f32) -> f32 {
     1.0 / (1.0 + libm::expf(-a))
@@ -364,6 +414,10 @@ fn pick() -> Option<Run> {
         "avx2+fma" | "avx512" => return Some(run_avx2),
         _ => {}
     }
+    #[cfg(target_arch = "aarch64")]
+    if crate::kern::get().name == "neon" {
+        return Some(run_neon);
+    }
     None
 }
 
@@ -438,6 +492,8 @@ mod tests {
                 runs.push(("avx2", run_avx2));
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        runs.push(("neon", run_neon));
         for (name, run) in runs {
             let mut px = PhonX::parse_with(bytes, run).unwrap();
             for (l, cl) in [(1usize, 0usize), (7, 3), (8, 0), (9, 3), (37, 0), (64, 3), (MAX_TOK, 0)] {

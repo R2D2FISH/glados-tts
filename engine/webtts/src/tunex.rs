@@ -1,4 +1,4 @@
-//! TuneGRU for webtts on x86: a copy of ttsrun's pitch.rs TuneG (the board's) with its matrices transposed at load,
+//! TuneGRU for webtts on x86 and aarch64: a copy of ttsrun's pitch.rs TuneG (the board's) with its matrices transposed at load,
 //! so each matrix-vector product runs across the outputs (and vectorizes) instead of along each output's dot product.
 //! Every output still adds its terms from 0 in input order and then the bias, as pitch.rs's `dot(..) + b` does: the
 //! same bits. pitch.rs stays the reference (the portable kernel set runs it); like phonx.rs, a change to its
@@ -170,6 +170,11 @@ fn pick() -> Option<Run> {
         "avx2+fma" | "avx512" => return Some(tune_avx2),
         _ => {}
     }
+    // aarch64: NEON is the baseline, so the plain build of the loops vectorizes
+    #[cfg(target_arch = "aarch64")]
+    if crate::kern::get().name == "neon" {
+        return Some(tune_base);
+    }
     None
 }
 
@@ -201,6 +206,7 @@ mod tests {
         let bytes: &'static mut [u8] = unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, b.len()) };
         bytes.copy_from_slice(&b);
         let reference = crate::pitch::TuneG::parse(bytes);
+        #[allow(unused_mut)] // only x86 adds versions
         let mut runs: Vec<(&str, Run)> = vec![("base", tune_base)];
         #[cfg(target_arch = "x86_64")]
         {

@@ -3,7 +3,8 @@
 //! native.rs (F0Net, the decoder: most of the CPU time) calls these instead of looping itself. Each kernel has a
 //! portable version, which is the reference, and may have versions for particular instruction sets, chosen at run time
 //! by CPU feature detection (so one binary runs everywhere). `GLADOS_KERNEL=portable|avx|avx2|avx512` forces a choice (the
-//! bench uses it to make the golden reference).
+//! bench uses it to make the golden reference). On aarch64 the default set is `neon`: the portable decoder and head
+//! kernels, with webtts's vector copies of PhonemeNet and TuneGRU (phonx.rs, tunex.rs) in place of the board's.
 //!
 //! Adding a version for a machine (optimize/PROMPT.md walks an agent through it): write it here behind the right
 //! `cfg(target_arch)` and `#[target_feature]`, add it to `pick()`, and check it with `glados-bench --golden` (SNR
@@ -371,6 +372,11 @@ fn pick() -> Kernels {
         if avx && (want.is_empty() || want == "avx" || want == "avx2" || want == "avx512") {
             return Kernels { name: "avx", axpy4: axpy4_avx, conv: Some(avx::CONV), render: head::render_avx };
         }
+    }
+    // NEON is part of every aarch64 CPU: no detection
+    #[cfg(target_arch = "aarch64")]
+    if want.is_empty() || want == "neon" {
+        return Kernels { name: "neon", ..portable };
     }
     portable
 }
