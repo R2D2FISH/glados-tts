@@ -125,6 +125,8 @@ pub fn dot2x8_i8(px: *const f32, xs: usize, r0: *const i8, r1: *const i8, ws: us
 }
 
 // ---- TuneGRU ----
+// webtts on x86 runs a copy laid out for vectors, engine/webtts/src/tunex.rs: a change to TuneG's arithmetic here
+// has to be made there too (its test and glados-bench --golden catch a difference).
 const MAX_CH: usize = 64;
 const MAX_P: usize = 256;
 const N_FEAT: usize = 6;

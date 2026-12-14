@@ -4,7 +4,7 @@ A small, fast GLaDOS voice for Home Assistant, the desktop, a Mac and a microcon
 
 A compact student model, distilled from a large GLaDOS-tuned teacher and fine-tuned on the real lines, speaks with
 five delivery presets and a word-level melody tuned to the A440 grid like the original performance. The whole voice
-is 9.6 MB, and it runs on a CPU at about 3% of real time.
+is 9.6 MB, and it runs on a CPU at about 2% of real time.
 
 > **Preliminary release.** The engine, the Wyoming server and the voice are ready to use. The per-platform packaging
 > and the technical report are still in progress.
@@ -15,7 +15,7 @@ is 9.6 MB, and it runs on a CPU at about 3% of real time.
 | | |
 |---|---|
 | **Voices** | `sarcasm` (default), `deadpan`, `announcer`, `taunt`, `rant` |
-| **Speed** | about 3% of real time on one core of a 2013 Xeon; ~180 ms to first audio ([benchmarks](docs/BENCHMARKS.md)) |
+| **Speed** | about 2% of real time on one core of a 2013 Xeon; ~125 ms to first audio ([benchmarks](docs/BENCHMARKS.md)) |
 | **Size** | one ~11 MB binary with the voice built in |
 | **Runs on** | Linux x86-64 and arm64, macOS (Apple silicon, Neural Engine), the browser (WebAssembly), Sipeed Maix Dock (K210) |
 

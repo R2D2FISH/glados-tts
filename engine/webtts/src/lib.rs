@@ -18,6 +18,8 @@ pub mod native;
 pub mod melody;
 pub mod kern;
 pub mod head;
+mod phonx;
+mod tunex;
 
 use k210::kpu;
 use kpu_emu::{Chain, Scratch};
@@ -129,7 +131,9 @@ pub trait Accel: Send {
 pub struct Engine {
     pub accel: Option<Box<dyn Accel>>,
     phon: phon::Phon,
+    phonx: Option<phonx::PhonX>, // phon.rs laid out for this machine's vectors (same bits); None: phon runs
     tune: pitch::TuneG,
+    tunex: Option<tunex::TuneX>, // pitch.rs's TuneGRU laid out for vectors (same bits); None: pitch runs
     f0nets: Vec<Option<F0Net>>,
     dec: Chain,
     halo: usize,
@@ -220,7 +224,9 @@ impl Engine {
         Engine {
             accel: None,
             phon: phon::Phon::parse(file("PHONW.BIN").expect("PHONW.BIN")),
+            phonx: phonx::PhonX::parse(file("PHONW.BIN").expect("PHONW.BIN")),
             tune: pitch::TuneG::parse(file("TUNEG.BIN").expect("TUNEG.BIN")),
+            tunex: tunex::TuneX::parse(file("TUNEG.BIN").expect("TUNEG.BIN")),
             f0nets, dec, halo, zp, inv_scale: 1.0 / scale, inv_out, in_f0, dec_ins, iq_scale, iq_zp,
             head: head::Head::new(&fs(d0, CH * 3), fs(d0 + CH * 12, CH), hdown, hq, fs(s0, OUT), fs(s0 + OUT * 4, OUT)), scratch: Scratch::default(), f0_map: vec![], raw: vec![],
             wf0: (0..N_PRESETS).map(|c| file(&format!("WF0P{c}.BIN")).map(native::Net::parse)).collect(),
@@ -245,7 +251,14 @@ impl Engine {
         assert!(tok.len() <= phon::MAX_TOK);
         let mut dur = vec![0u32; tok.len()];
         self.timing.start();
-        let feats = self.phon.run(tok, cl, &mut dur);
+        let fx;
+        let feats: &[f32] = match self.phonx.as_mut() {
+            Some(p) => {
+                fx = p.run(tok, cl, &mut dur);
+                &fx
+            }
+            None => self.phon.run(tok, cl, &mut dur),
+        };
         let (mut nf, mut ph) = (vec![0u32; phon::MAX_TOK], vec![0u16; 4 * MAX_T]); // room for a too-long line: Err below
         let td = maps::frames(&dur, SR, HOP, &mut nf, &mut ph);
         if td > MAX_T {
@@ -345,12 +358,16 @@ impl Engine {
             let (dec_ins, iq_scale, iq_zp) = (&self.dec_ins, self.iq_scale, self.iq_zp);
             let codes = &mut self.codes;
             codes.clear();
-            self.tune.tune(|i, out| {
+            let mut code = |i: usize, out: &mut [u8]| {
                 for (c, v) in out.iter_mut().enumerate() {
                     *v = pitch::quant_in(feat(c, i), dec_ins[c], iq_scale, iq_zp);
                 }
                 codes.extend_from_slice(out);
-            }, &mut f0e, t);
+            };
+            match &self.tunex {
+                Some(tx) => tx.tune(&mut code, &mut f0e, t),
+                None => self.tune.tune(&mut code, &mut f0e, t),
+            }
             self.timing.lap(3);
             let di = wd.c_in;
             let mut xd = vec![0.0f32; t * di];

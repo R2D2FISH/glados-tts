@@ -6,6 +6,9 @@
 //! zero, the k=3 convs' padding. Convs and the LSTM's input projections run 8 tokens at a time through dot2x8_i8;
 //! the LSTM's recurrence is one token at a time. Three buffers ping-pong: the embedding and the conv blocks between
 //! A and B (ending in A), the LSTM A -> B (the features, kept), the duration branch in C and A.
+//!
+//! webtts on x86 runs a copy laid out for vectors, engine/webtts/src/phonx.rs: a change to the arithmetic here has to be
+//! made there too (its test and glados-bench --golden catch a difference).
 
 use crate::pitch::dot2x8_i8;
 

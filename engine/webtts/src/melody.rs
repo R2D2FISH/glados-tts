@@ -68,6 +68,11 @@ impl Rd<'_> {
         self.o += 4 * n;
         v
     }
+    /// a [n_out][n_in] matrix, stored transposed ([n_in][n_out]) for lin
+    fn m(&mut self, n_out: usize, n_in: usize) -> Vec<f32> {
+        let w = self.f(n_out * n_in);
+        (0..n_in * n_out).map(|i| w[(i % n_out) * n_in + i / n_out]).collect()
+    }
 }
 
 enum Blk {
@@ -97,13 +102,16 @@ pub struct Melody {
     head_b: Vec<f32>,
 }
 
-/// y [n_out] = W [n_out][n_in] x + b
-fn lin(w: &[f32], b: Option<&[f32]>, x: &[f32], n_out: usize) -> Vec<f32> {
-    let n_in = x.len();
-    (0..n_out).map(|o| {
-        let row = &w[o * n_in..(o + 1) * n_in];
-        row.iter().zip(x).fold(b.map_or(0.0, |b| b[o]), |a, (w, x)| a + w * x)
-    }).collect()
+/// y [n_out] = W x + b, W stored transposed ([n_in][n_out], Rd::m). Each output adds its terms in input order, as a
+/// dot product over W's row would; the loop runs over the outputs so that it vectorizes.
+fn lin(wt: &[f32], b: Option<&[f32]>, x: &[f32], n_out: usize) -> Vec<f32> {
+    let mut y = b.map_or_else(|| vec![0.0f32; n_out], |b| b[..n_out].to_vec());
+    for (row, &xk) in wt.chunks_exact(n_out).zip(x) {
+        for (y, &w) in y.iter_mut().zip(row) {
+            *y += w * xk;
+        }
+    }
+    y
 }
 
 fn ln(x: &[f32], p: &(Vec<f32>, Vec<f32>)) -> Vec<f32> {
@@ -130,21 +138,21 @@ impl Melody {
         let g = r.f(3);
         let np = r.u();
         let presets = (0..np).map(|_| (r.u(), r.f(16))).collect();
-        let (inp_w, inp_b) = (r.f(d * in_dim), r.f(d));
+        let (inp_w, inp_b) = (r.m(d, in_dim), r.f(d));
         let ln0 = (r.f(d), r.f(d));
         let mut blocks = vec![];
         for _ in 0..nb {
             blocks.push(if r.u() == 1 {
-                Blk::Attn { ln1: (r.f(d), r.f(d)), ln2: (r.f(d), r.f(d)), in_w: r.f(3 * d * d), in_b: r.f(3 * d), out_w: r.f(d * d), out_b: r.f(d),
-                            f0w: r.f(hidden * d), f0b: r.f(hidden), f2w: r.f(d * hidden), f2b: r.f(d) }
+                Blk::Attn { ln1: (r.f(d), r.f(d)), ln2: (r.f(d), r.f(d)), in_w: r.m(3 * d, d), in_b: r.f(3 * d), out_w: r.m(d, d), out_b: r.f(d),
+                            f0w: r.m(hidden, d), f0b: r.f(hidden), f2w: r.m(d, hidden), f2b: r.f(d) }
             } else {
                 Blk::Rwkv { ln1: (r.f(d), r.f(d)), ln2: (r.f(d), r.f(d)), mk: r.f(d), mv: r.f(d), mr: r.f(d), decay: r.f(d), first: r.f(d),
-                            k: r.f(d * d), v: r.f(d * d), r: r.f(d * d), o: r.f(d * d), fmk: r.f(d), fmr: r.f(d),
-                            fk: r.f(hidden * d), fv: r.f(d * hidden), fr: r.f(d * d) }
+                            k: r.m(d, d), v: r.m(d, d), r: r.m(d, d), o: r.m(d, d), fmk: r.f(d), fmr: r.f(d),
+                            fk: r.m(hidden, d), fv: r.m(d, hidden), fr: r.m(d, d) }
             });
         }
         let ln_out = (r.f(d), r.f(d));
-        let (head_w, head_b) = (r.f(n_codes * d), r.f(n_codes));
+        let (head_w, head_b) = (r.m(n_codes, d), r.f(n_codes));
         assert_eq!(r.o, b.len(), "MELO size");
         Melody { in_dim, d, hidden, n_codes, heads, first, bin: g[0], range: g[1], gain: g[2], presets, inp_w, inp_b, ln0, blocks, ln_out, head_w, head_b }
     }

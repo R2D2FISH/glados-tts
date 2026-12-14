@@ -11,14 +11,21 @@ machine (run-to-run spread about ±10%).
 
 | Build | Kernel picked at run time | Real time | First audio (median) | vs reference |
 |---|---|---|---|---|
-| `--cpu portable` (glibc) | avx | 3.0% | 181 ms | bit-exact |
-| `./build.sh` (`--cpu native`, glibc) | avx | 2.9% | 176 ms | bit-exact |
+| `--cpu portable` (glibc) | avx | 2.0% | 121 ms | bit-exact |
+| `./build.sh` (`--cpu native`, glibc) | avx | 2.1% | 125 ms | bit-exact |
 
 Before the AVX `Conv` kernels and the batched head (2026-12-11): 5.4% and 303 ms for the static musl release binary,
 4.4% and 268 ms for the native build. `./build.sh --pgo` no longer gains anything measurable.
 
-Where the time goes (native build): decoder 1.8%, head + iSTFT ("render") 0.36%, PhonemeNet + maps 0.36%, melody
-0.17%, TuneGRU 0.12%, F0Net 0.07%, G2P 0.01%.
+Where the time goes (native build): decoder 1.5%, head + iSTFT ("render") 0.31%, PhonemeNet + maps 0.13%, F0Net
+0.06%, TuneGRU 0.05%, melody 0.05%, G2P 0.01%. Before the vectorized prep stages below: PhonemeNet 0.31%, melody 0.14%,
+TuneGRU 0.10%, 2.4% in all and 148 ms to first audio.
+
+PhonemeNet and TuneGRU are the board's code (`engine/ttsrun/src/phon.rs`, `pitch.rs`). On x86 webtts runs copies of
+them (`engine/webtts/src/phonx.rs`, `tunex.rs`) with the weights expanded to f32 and laid out at load so the products
+run across outputs: 8 rows x 8 tokens for the convolutions, all 384 gates at once for the LSTM recurrence. The melody
+model's matrices are stored transposed for the same reason. Each output adds the same terms in the same order, so
+all of them are bit-exact, and `GLADOS_KERNEL=portable` still runs the board's code.
 
 The AVX version of the decoder's `Conv` kernels blocks 6 frames x 16 output channels in 12 of the 16 ymm registers
 (4 x 24 measured the same; 5 x 16, 4 x 16 and 3 x 32 were slower). It multiplies and adds separately in input-channel
