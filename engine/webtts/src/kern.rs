@@ -3,8 +3,9 @@
 //! native.rs (F0Net, the decoder: most of the CPU time) calls these instead of looping itself. Each kernel has a
 //! portable version, which is the reference, and may have versions for particular instruction sets, chosen at run time
 //! by CPU feature detection (so one binary runs everywhere). `GLADOS_KERNEL=portable|avx|avx2|avx512` forces a choice (the
-//! bench uses it to make the golden reference). On aarch64 the default set is `neon`: the portable decoder and head
-//! kernels, with webtts's vector copies of PhonemeNet and TuneGRU (phonx.rs, tunex.rs) in place of the board's.
+//! bench uses it to make the golden reference). On aarch64 the default set is `neon`: register-blocked dense layers with
+//! fused multiply-adds (not bit-exact, like avx2+fma), the portable head, and webtts's vector copies of PhonemeNet and
+//! TuneGRU (phonx.rs, tunex.rs, bit-exact) in place of the board's.
 //!
 //! Adding a version for a machine (optimize/PROMPT.md walks an agent through it): write it here behind the right
 //! `cfg(target_arch)` and `#[target_feature]`, add it to `pick()`, and check it with `glados-bench --golden` (SNR
@@ -338,6 +339,130 @@ ymm_conv!(avx, "avx", |a, w, y| _mm256_add_ps(y, _mm256_mul_ps(a, w)), |x: f32, 
 #[cfg(target_arch = "x86_64")]
 ymm_conv!(avx2, "avx2,fma", |a, w, y| _mm256_fmadd_ps(a, w, y), |x: f32, w: f32, y: f32| x.mul_add(w, y));
 
+/// NEON (every aarch64 CPU): PR #23's register-blocked dense layer in 128-bit vectors. A block of 6 frames x 16 output
+/// channels stays in 24 of the 32 q registers over all the input channels (4 more hold the weights, 1 the input);
+/// within a pack_dense tile the 16-column chunks are walked in turn. Fused multiply-adds (fmla), as the AVX2 set uses:
+/// each output adds its terms in input-channel order, but with one rounding per term, so not bit-exact.
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::{Conv, TILE, VEC};
+    use std::arch::aarch64::*;
+
+    pub const CONV: Conv = Conv { dense, muladd, muladd3, leaky };
+    const FRAMES: usize = 6;
+    const V: usize = 4;
+    const CH: usize = 4 * V;
+
+    /// n of 4 lanes from p (the rest zero); the last vector of a row may be short, and nothing past it may be touched
+    #[inline(always)]
+    unsafe fn ld(p: *const f32, n: usize) -> float32x4_t {
+        if n == V {
+            vld1q_f32(p)
+        } else {
+            let mut t = [0.0f32; V];
+            core::ptr::copy_nonoverlapping(p, t.as_mut_ptr(), n);
+            vld1q_f32(t.as_ptr())
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn st(p: *mut f32, n: usize, v: float32x4_t) {
+        if n == V {
+            vst1q_f32(p, v)
+        } else {
+            let mut t = [0.0f32; V];
+            vst1q_f32(t.as_mut_ptr(), v);
+            core::ptr::copy_nonoverlapping(t.as_ptr(), p, n);
+        }
+    }
+
+    /// NF frames x NV vectors of output channels; the last vector has `nlast` lanes. `ws` is the packed row stride.
+    #[inline(always)]
+    unsafe fn chunk<const NF: usize, const NV: usize>(y: *mut f32, x: *const f32, w: *const f32, ci: usize, co: usize, ws: usize, nlast: usize) {
+        let n = |v: usize| if v + 1 == NV { nlast } else { V };
+        let mut acc = [[vdupq_n_f32(0.0); NV]; NF];
+        for f in 0..NF {
+            for v in 0..NV {
+                acc[f][v] = ld(y.add(f * co + v * V), n(v));
+            }
+        }
+        for i in 0..ci {
+            let mut wr = [vdupq_n_f32(0.0); NV];
+            for v in 0..NV {
+                // the packed rows are padded to whole 16-column chunks: a full load is always inside them
+                wr[v] = vld1q_f32(w.add(i * ws + v * V));
+            }
+            for f in 0..NF {
+                let a = vld1q_dup_f32(x.add(f * ci + i));
+                for v in 0..NV {
+                    acc[f][v] = vfmaq_f32(acc[f][v], a, wr[v]);
+                }
+            }
+        }
+        for f in 0..NF {
+            for v in 0..NV {
+                st(y.add(f * co + v * V), n(v), acc[f][v]);
+            }
+        }
+    }
+
+    unsafe fn frames<const NF: usize>(y: *mut f32, x: *const f32, w: *const f32, ci: usize, co: usize) {
+        for c0 in (0..co).step_by(TILE) {
+            let n = TILE.min(co - c0);
+            let ws = n.next_multiple_of(VEC);
+            let wt = w.add(c0 * ci);
+            for cc in (0..n).step_by(CH) {
+                let m = CH.min(n - cc);
+                let nv = m.div_ceil(V);
+                let nlast = m - (nv - 1) * V;
+                let (y, w) = (y.add(c0 + cc), wt.add(cc));
+                match nv {
+                    4 => chunk::<NF, 4>(y, x, w, ci, co, ws, nlast),
+                    3 => chunk::<NF, 3>(y, x, w, ci, co, ws, nlast),
+                    2 => chunk::<NF, 2>(y, x, w, ci, co, ws, nlast),
+                    _ => chunk::<NF, 1>(y, x, w, ci, co, ws, nlast),
+                }
+            }
+        }
+    }
+
+    unsafe fn dense(y: &mut [f32], x: &[f32], w: &[f32], ci: usize, co: usize) {
+        let n = x.len() / ci;
+        for f in (0..n).step_by(FRAMES) {
+            let (y, x, w) = (y.as_mut_ptr().add(f * co), x.as_ptr().add(f * ci), w.as_ptr());
+            match n - f {
+                1 => frames::<1>(y, x, w, ci, co),
+                2 => frames::<2>(y, x, w, ci, co),
+                3 => frames::<3>(y, x, w, ci, co),
+                4 => frames::<4>(y, x, w, ci, co),
+                5 => frames::<5>(y, x, w, ci, co),
+                _ => frames::<FRAMES>(y, x, w, ci, co),
+            }
+        }
+    }
+
+    // elementwise: plain loops, which the compiler vectorizes; mul_add is one fmla on aarch64
+    unsafe fn muladd(y: &mut [f32], x: &[f32], w: &[f32]) {
+        for ((y, &x), &w) in y.iter_mut().zip(x).zip(w) {
+            *y = x.mul_add(w, *y);
+        }
+    }
+
+    unsafe fn muladd3(y: &mut [f32], x: [&[f32]; 3], w: [&[f32]; 3]) {
+        let n = y.len();
+        let ([x0, x1, x2], [w0, w1, w2]) = (x.map(|s| &s[..n]), w.map(|s| &s[..n]));
+        for k in 0..n {
+            y[k] = x2[k].mul_add(w2[k], x1[k].mul_add(w1[k], x0[k].mul_add(w0[k], y[k])));
+        }
+    }
+
+    unsafe fn leaky(y: &mut [f32]) {
+        for v in y {
+            *v = if *v < 0.0 { *v * 0.1 } else { *v };
+        }
+    }
+}
+
 pub struct Kernels {
     pub name: &'static str,
     pub axpy4: Axpy4,
@@ -376,7 +501,7 @@ fn pick() -> Kernels {
     // NEON is part of every aarch64 CPU: no detection
     #[cfg(target_arch = "aarch64")]
     if want.is_empty() || want == "neon" {
-        return Kernels { name: "neon", ..portable };
+        return Kernels { name: "neon", conv: Some(neon::CONV), ..portable };
     }
     portable
 }

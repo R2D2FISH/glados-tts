@@ -26,7 +26,8 @@ copies of them (`engine/webtts/src/phonx.rs`, `tunex.rs`) with the weights expan
 products run across outputs: 8 rows x 8 tokens for the convolutions, all 384 gates at once for the LSTM recurrence
 (AVX or NEON). The melody model's matrices are stored transposed for the same reason. Each output adds the same terms
 in the same order, so all of them are bit-exact, and `GLADOS_KERNEL=portable` still runs the board's code. On arm64
-these copies are what the default kernel set, `neon`, adds; the decoder and head keep the portable kernels there.
+the default kernel set, `neon`, runs these copies, and the decoder's dense layers as NEON register blocks (6 frames x 16
+output channels, fused multiply-adds, so not bit-exact); the head keeps the portable kernel there.
 
 The AVX version of the decoder's `Conv` kernels blocks 6 frames x 16 output channels in 12 of the 16 ymm registers
 (4 x 24 measured the same; 5 x 16, 4 x 16 and 3 x 32 were slower). It multiplies and adds separately in input-channel
